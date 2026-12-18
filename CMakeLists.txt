@@ -3,10 +3,11 @@ project(Pluto VERSION 1.31.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Keep C++ flags away from the Windows icon resource compiler.
 if(MSVC)
-  add_compile_options(/utf-8 /W4)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4>")
 else()
-  add_compile_options(-Wall -Wextra -Wpedantic)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-Wall;-Wextra;-Wpedantic>")
 endif()
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)

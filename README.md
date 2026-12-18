@@ -11,6 +11,8 @@
 ![C++](https://img.shields.io/badge/C%2B%2B-20-5b68a4)
 ![Qt](https://img.shields.io/badge/Qt-6.5%2B-297650)
 
+[Website](https://complex1.github.io/Pluto-animation-app/) · [Handbook](docs/README.md) · [Pluto University](https://complex1.github.io/Pluto-animation-app/#/university) · [Sample projects](https://complex1.github.io/Pluto-animation-app/#/projects)
+
 [macOS](docs/SETUP.md#macos) · [Windows](docs/SETUP.md#windows) · [Linux](docs/SETUP.md#linux) · [Troubleshooting](docs/SETUP.md#troubleshooting)
 
 <img src="website/media/ui/docs/p8.4/ik.webp" alt="Pluto animating a character on a mountain bridge with IK controls, layers and the timeline visible">
@@ -28,7 +30,22 @@
 | --- | --- |
 | ![Brush menu with stroke samples above the layer stack](website/media/ui/docs/p8.4/brush-picker.webp) | ![Animated lighting adjustments in a lantern scene](website/media/ui/docs/p8.4/grade.webp) |
 
+## Try Pluto
+
+[Watch the showreel](https://complex1.github.io/Pluto-animation-app/media/reel.mp4) or start with one of the 29 [editable projects](docs/README.md#sample-projects). Unzip a download, choose **File → Open folder** in Pluto and select the entire `.celproj` folder. Save a working copy before experimenting.
+
+| [Golden hour](https://complex1.github.io/Pluto-animation-app/#/projects/golden-hour) | [Stride](https://complex1.github.io/Pluto-animation-app/#/projects/stride) | [Afterglow](https://complex1.github.io/Pluto-animation-app/#/projects/afterglow) |
+| --- | --- | --- |
+| ![Paper plane at sunset](website/media/projects/golden-hour.jpg) | ![Hiker on a mountain bridge](website/media/projects/stride.jpg) | ![Lantern over a river](website/media/projects/afterglow.jpg) |
+| [Draw your first glint](docs/university/animation.md#animate-your-first-glint) | [Build a two-bone rig](docs/university/rigging.md#draw-a-two-bone-arm-rig) | [Animate an effect](docs/handbook/effects.md) |
+
+The [artist handbook](docs/README.md) contains **80 tool guides** and **22 practical lessons**. Learn to [reuse symbols](docs/university/symbols.md), [edit exposures](docs/handbook/timeline.md) or [sync a sound to a frame](docs/university/audio.md#sync-a-sound-to-a-frame).
+
 ## Install and build
+
+**Mac preview** · [Download 1.31.0 for Apple silicon](https://complex1.github.io/Pluto-animation-app/downloads/Pluto-1.31.0-mac-arm64.zip) · [SHA-256 checksum](website/downloads/SHA256SUMS) · [Qt notices](website/licenses/qt/README.txt)
+
+The preview requires macOS 26 or later. It is locally signed and has not been notarized by Apple, so macOS may block it. It includes the Qt runtime. Install FFmpeg separately for movie workflows.
 
 Clone the repository and follow the instructions for your operating system. Building Pluto requires a C++20 compiler, CMake 3.22+, a Qt 6.5+ desktop kit and zlib.
 
@@ -45,6 +62,28 @@ cd Pluto-animation-app
 
 [Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) build Windows and Linux configurations and run selected offscreen tests. Physical tablet, audio and native display behavior on these systems still need hands-on testing.
 
+### Setup helper
+
+After [installing dependencies](docs/SETUP.md#what-to-install), run the included setup helper from the repository root. It builds the editor, runs two smoke tests and optionally extracts the sample projects into `dist/`. It skips existing project folders.
+
+```sh
+# macOS or Linux
+python3 setup.py --samples
+```
+
+```powershell
+# Windows, in Developer PowerShell with QTDIR and VCPKG_ROOT set
+py -3 setup.py --samples
+```
+
+For a custom Qt installation, pass `--qt` followed by the desktop kit directory. If you already have the app, extract only the projects you want with `python3 tools/unpack_samples.py golden-hour stride`.
+
 ## Development
 
 The editor and compositor are in [src](src). [Tests](tests) run through CTest. [Tools](tools) include sample generators, media checks and performance probes. See [build and test instructions](docs/SETUP.md#testing) for the full suite.
+
+The [website source](website/README.md) uses HTML, CSS and JavaScript. Open `website/index.html` locally or use the [published site](https://complex1.github.io/Pluto-animation-app/). See [website maintenance](website/README.md#hosting) for checks and deployment.
+
+### Project and third-party terms
+
+The repository does not currently grant an open-source license for Pluto or its original artwork. [Third-party notices](website/licenses/) cover the bundled fonts, icons and Qt components. The Mac preview uses Qt Base 6.12.1 under LGPLv3. See the [Qt runtime notice](website/licenses/qt/README.txt) for source and library replacement information.

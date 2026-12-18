@@ -1,0 +1,182 @@
+<!-- Generated from website/data by node tools/handbook.cjs -->
+
+# Layers
+
+[Artist handbook](../README.md) · [Tool reference](../README.md#tool-reference) · [Pluto University](../README.md#pluto-university) · [Setup](../SETUP.md)
+
+## In this chapter
+
+- [Timeline and artwork layers](#timeline-and-artwork-layers)
+- [Layer groups](#layer-groups)
+- [Blending and opacity](#blending-and-opacity)
+- [Masks and clipping](#masks-and-clipping)
+- [Pixel transform](#pixel-transform)
+- [Cut, copy and paste pixels](#cut-copy-and-paste-pixels)
+
+## Timeline and artwork layers
+
+Choose between a whole scene track and a layer inside one drawing.
+
+Shortcut `⌘ / Ctrl + F` · [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/layers)
+
+![Pluto editor · Timeline and artwork layers](../../website/media/ui/docs/p8.4/layers-1.webp)
+
+### Choose the right level
+
+Timeline lists scene rows across time. Artwork lists the components of the current drawing, such as ink, paint and highlights.
+
+1. Move the playhead to a drawing. Select its row under Timeline, then switch to Artwork to edit one component.
+2. Click + to add a layer above the selection, or use the duplicate icon to make a copy. Double-click its name or press F2 to rename it.
+3. Use eyes for visibility and locks to protect artwork. Check parent locks when an edit is unavailable.
+
+### Find and move artwork
+
+Press Cmd/Ctrl+F to search the current list. Return selects the first match. Escape clears the filter.
+
+1. Clear the search, then drag a row or use the arrows to change its order. Select several siblings with Shift or Cmd/Ctrl.
+2. Use the three-dot menu to copy layers and paste them above another layer in the same tab.
+
+> [!TIP]
+> When paint appears on several frames at once, those frames may share a drawing. Split the hold before changing the artwork.
+
+**Practice** · [Animate your first glint](../university/animation.md#animate-your-first-glint)
+
+[Back to chapter contents](#in-this-chapter)
+
+## Layer groups
+
+Organize related artwork, move several rows together and control their shared visibility.
+
+[Read online](https://complex1.github.io/Pluto-animation-app/#/docs/groups)
+
+![Pluto editor · Layer groups](../../website/media/ui/docs/p8.1/layer-search.webp)
+
+### Create a group
+
+Group siblings that belong to the same parent. A scene group can carry a shared transform or effect. An artwork group lives inside one drawing.
+
+1. Select sibling layers in Layers. Open Group and move layers and choose Group selected siblings.
+2. Rename the group and use the disclosure arrow to collapse or expand it. Add a layer while the group is expanded to place it inside.
+3. Drag a row onto the middle of the group or use Move into group above or below. Use Move out of group to move it one level up.
+
+### Inspect the composite
+
+A group’s visibility and lock affect its children. Pass through lets the children interact with the underlying scene.
+
+1. Toggle the group eye to check all its children at once. Set group opacity to fade them together.
+2. Check for masks, effects and motion before choosing Ungroup. An image filter isolates a pass-through group during rendering.
+
+> [!TIP]
+> For coordinated movement without changing the layer order, use a transform parent. A group also changes how the layers composite.
+
+[Back to chapter contents](#in-this-chapter)
+
+## Blending and opacity
+
+Preview a blend mode and adjust transparency on one or several layers.
+
+[Read online](https://complex1.github.io/Pluto-animation-app/#/docs/blend-modes)
+
+![Pluto editor · Blending and opacity](../../website/media/ui/docs/p8.1/layers.webp)
+
+### Preview the blend
+
+Select a layer and open Blend. Hover over a mode to see it against the layers below. Click to apply or press Escape to dismiss.
+
+1. Use Multiply for shadows that darken the colors beneath. Try Screen on a light texture to lift the highlights.
+2. Drag Opacity to blend the result. Click the percentage, enter a number from 0 to 100 and press Return. Escape cancels an unfinished edit.
+
+### Match multiple layers
+
+Select several sibling rows. Mixed indicates different blend modes. A dash can mean their opacity values differ.
+
+1. Choose a shared mode or value. Undo once to roll back a single slider drag.
+2. Enable Lock alpha for the timeline layer or artwork when repainting an existing silhouette. Disable it before painting into transparent areas.
+
+> [!TIP]
+> In Moon tide, try Screen at 85% on Bioluminescence. Compare it with Normal at the same opacity to isolate the effect of blending.
+
+[Back to chapter contents](#in-this-chapter)
+
+## Masks and clipping
+
+Restrict artwork to a silhouette while keeping the source paint editable.
+
+[Read online](https://complex1.github.io/Pluto-animation-app/#/docs/masks)
+
+![Pluto editor · Masks and clipping](../../website/media/ui/docs/p8.4/drawer-masks.webp)
+
+### Clip to a painted base
+
+Place the content immediately above the shape you want it to follow. Both should be siblings in the same layer scope.
+
+1. Select the upper layer and open Masks. Enable Clip to layer below. The drawer previews the mask silhouette.
+2. Choose Show to include the source paint in the image or Hide to keep only its transparency as the mask. Invert reveals the opposite area and hides the source.
+3. Check the stack after reordering. Consecutive clipped siblings can share the same painted base.
+
+### Build a mask from a selection
+
+Select an unlocked pixel artwork layer. Use V or the wand to mark the region you want to keep.
+
+1. Choose From selection in Masks. Edit the resulting artwork mask to refine the boundary.
+2. Turn off clipping on a single row to detach it. Release mask detaches every row using that mask and keeps the mask artwork.
+
+> [!TIP]
+> In Golden hour, inspect Window beneath Flight and Alpine dusk. Both use the same circular opening. Hiding its artwork preserves the cutout.
+
+[Back to chapter contents](#in-this-chapter)
+
+## Pixel transform
+
+Move, rotate, skew or change the perspective of pixels within a held drawing.
+
+Shortcut `⌘ / Ctrl + T` · [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/transform)
+
+![Pluto editor · Pixel transform](../../website/media/ui/docs/p8.4/drawer-transform.webp)
+
+### Position the artwork
+
+Make a pixel selection to limit the edit or leave it empty for the entire active artwork layer. Press Cmd/Ctrl+T and check the drawing’s frame span in the drawer.
+
+1. Drag inside the box to move. Drag the crosshair to reposition the pivot or the blue dot to rotate. Enter exact values in the drawer.
+2. Normal preserves the current proportions. Free lets you pull a side or set width and height independently.
+3. Skew slides an edge using its diamond. Perspective moves one corner at a time. Keep the corners from crossing.
+
+### Commit the result
+
+Combine modes on the same preview. The magnet snaps movement to whole pixels, rotation to 15° and scale to 5% steps.
+
+1. Use Bilinear for smooth edges or Nearest for hard pixel boundaries. Check the canvas edges because pixels beyond them are trimmed on Apply.
+2. Press Escape during a drag to restore the previous pose. Reset restores the initial shape. Return on the canvas or Apply commits pixels and selection in one edit.
+
+> [!TIP]
+> Apply before playing or changing frames. For movement that changes over time, press K to work with motion keys.
+
+[Back to chapter contents](#in-this-chapter)
+
+## Cut, copy and paste pixels
+
+Move part of a drawing to another artwork layer or merge a copy into existing paint.
+
+[Read online](https://complex1.github.io/Pluto-animation-app/#/docs/pixel-clipboard)
+
+![Pluto editor · Cut, copy and paste pixels](../../website/media/ui/docs/p6.1/lasso.webp)
+
+### Copy a region
+
+Focus the canvas on an unlocked painted drawing. A pixel selection limits the affected region.
+
+1. Use the lasso or wand. Press Cmd/Ctrl+C to copy or Cmd/Ctrl+X to remove the selected paint and copy it.
+2. Choose the destination and press Cmd/Ctrl+V to paste as new artwork. Pasting on an empty frame creates a drawing.
+
+### Merge or clear
+
+The pixel, layer and timeline drawing clipboards are separate within the editor.
+
+1. Use Cmd/Ctrl+Shift+V to merge into the active artwork. Paste as a separate layer first when you need independent positioning.
+2. Backspace or Delete with selected pixels clears the region while preserving the clipboard. Use Cmd/Ctrl+D to deselect.
+
+> [!TIP]
+> Check that the canvas has focus before pressing Backspace. With no pixel selection the shortcut can delete the drawing.
+
+[Back to chapter contents](#in-this-chapter)

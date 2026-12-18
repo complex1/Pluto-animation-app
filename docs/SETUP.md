@@ -14,7 +14,13 @@ Pluto is a native C++20 and Qt Widgets application. Start in the source folder t
 | Python 3.9 or newer | Run the sample extraction script and enable additional media tests. Install it before configuring CMake if you want those tests. |
 | [FFmpeg tools](https://ffmpeg.org/download.html) | Enable media import, movie export and, on Windows and Linux, audio preview. These are separate runtime executables. |
 
-**Platform status.** Pluto 1.31.0 has been built and tested on Apple silicon with Qt 6.12.1. The Windows and Linux instructions describe source builds. Native build, display, audio and physical pen behavior still need verification on those platforms. Microphone recording is currently available on macOS only.
+**Platform status.** Pluto 1.31.0 has been built and tested on Apple silicon with Qt 6.12.1. See [desktop build results](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) for the Windows and Linux source builds. The automated checks run offscreen. Native display, audio and physical pen behavior still need verification on those platforms. Microphone recording is currently available on macOS only.
+
+## Setup helper
+
+After installing the dependencies for your platform, you can use the [setup helper](../setup.py) in place of the manual CMake build and smoke tests. Run it from the root of the checkout. The helper uses an existing compiler, CMake, desktop Qt kit and zlib. It never installs packages or changes your system settings.
+
+On Linux or macOS run `python3 setup.py --samples`. If Qt is installed in a custom location, set `QTDIR` as shown below or pass `--qt /path/to/kit`. On Windows use `py -3 setup.py --samples` in Developer PowerShell with `QTDIR`, `VCPKG_ROOT` and the runtime paths configured below. Install zlib with vcpkg first. Omit `--samples` to skip extraction. Use `-j 2` to reduce peak memory. See `python3 setup.py --help` for all options.
 
 ## macOS
 
