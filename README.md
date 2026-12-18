@@ -54,13 +54,13 @@ git clone https://github.com/complex1/Pluto-animation-app.git
 cd Pluto-animation-app
 ```
 
-| Platform | How to run | Compatibility |
+| Platform | How to run | Verified configuration |
 | --- | --- | --- |
-| [macOS](docs/SETUP.md#macos) | Apple Clang and Qt | Tested on Apple silicon, macOS 26.5.1 and Qt 6.12.1. Native audio output and microphone capture. |
-| [Windows x64](docs/SETUP.md#windows) | Visual Studio 2022, Qt MSVC and vcpkg | Build from source. Audio preview uses ffplay. Microphone capture is unavailable. |
-| [Linux x86-64](docs/SETUP.md#linux) | GCC, Qt Widgets and zlib | Build from source. Audio preview uses ffplay. Microphone capture is unavailable. |
+| [macOS](docs/SETUP.md#macos) | Download the preview or build with Apple Clang | Apple silicon, macOS 26.5.1, Qt 6.12.1. All 134 tests passed at 1× and 2×. |
+| [Windows x64](docs/SETUP.md#windows) | Build with Visual Studio 2022, Qt MSVC and vcpkg | Windows Server 2022, MSVC 19.44, Qt 6.8.3. Editor built and four offscreen tests passed. |
+| [Linux x86-64](docs/SETUP.md#linux) | Build with GCC, Qt Widgets and zlib | Ubuntu 24.04, GCC 13.3, Qt 6.8.3. Editor built and four offscreen tests passed. |
 
-[Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) build Windows and Linux configurations and run selected offscreen tests. Physical tablet, audio and native display behavior on these systems still need hands-on testing.
+[Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) cover motion, transforms, the brush picker and inspector drawers. Windows and Linux use `ffplay` for audio preview. Native microphone capture is available on macOS only. Physical tablet, audio and display behavior on Windows and Linux still need hands-on testing.
 
 ### Setup helper
 

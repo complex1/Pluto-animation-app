@@ -14,7 +14,15 @@ Pluto is a native C++20 and Qt Widgets application. Start in the source folder t
 | Python 3.9 or newer | Run the sample extraction script and enable additional media tests. Install it before configuring CMake if you want those tests. |
 | [FFmpeg tools](https://ffmpeg.org/download.html) | Enable media import, movie export and, on Windows and Linux, audio preview. These are separate runtime executables. |
 
-**Platform status.** Pluto 1.31.0 has been built and tested on Apple silicon with Qt 6.12.1. See [desktop build results](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) for the Windows and Linux source builds. The automated checks run offscreen. Native display, audio and physical pen behavior still need verification on those platforms. Microphone recording is currently available on macOS only.
+### Tested configurations for 1.31.0
+
+| System | Toolchain | Result |
+| --- | --- | --- |
+| macOS 26.5.1 on Apple silicon | Apple Clang, Qt 6.12.1 | All 134 tests in a clean build passed at both 1× and 2×. |
+| Windows Server 2022 x64 | MSVC 19.44, Qt 6.8.3, vcpkg zlib | Editor built and all four selected offscreen tests passed. |
+| Ubuntu 24.04 x86-64 | GCC 13.3, Qt 6.8.3, system zlib | Editor built and all four selected offscreen tests passed. |
+
+The [Windows and Linux checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) exercise motion, transforms, the brush picker and inspector drawers. They use the manual CMake commands. Native display, audio and physical pen behavior still need verification on those platforms. The Debian steps below are provided for users of distribution packages and have not been tested on a Debian desktop.
 
 ## Setup helper
 
@@ -54,7 +62,7 @@ These steps use **x64 Developer PowerShell for Visual Studio 2022** and the Visu
 4. Open Developer PowerShell at the Pluto source root. Adjust the three example locations to match your installations. `QTDIR` should contain both `bin` and `lib\cmake\Qt6`.
 
 ```powershell
-$env:QTDIR = 'C:\Qt\6.12.1\msvc2022_64'
+$env:QTDIR = 'C:\Qt\6.8.3\msvc2022_64'
 $env:VCPKG_ROOT = 'C:\Tools\vcpkg'
 $ffmpegBin = 'C:\Tools\ffmpeg\bin'
 & "$env:VCPKG_ROOT\vcpkg.exe" install zlib:x64-windows
@@ -96,7 +104,7 @@ sudo apt install build-essential cmake ninja-build zlib1g-dev python3 ffmpeg \
   libgl-dev libopengl-dev libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
   libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 \
   libxcb-xkb1 libfontconfig1 fonts-dejavu-core
-export QTDIR="$HOME/Qt/6.12.1/gcc_64"
+export QTDIR="$HOME/Qt/6.8.3/gcc_64"
 cmake -S . -B build/dev -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_PREFIX_PATH="$QTDIR"
 cmake --build build/dev --target Pluto --parallel 4
