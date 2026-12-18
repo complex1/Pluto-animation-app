@@ -1,0 +1,25 @@
+# Local builds, packaging and personal projects
+/build*/
+/dist/
+/results/
+/generated_images/
+*.user
+*.celproj/
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/
+.env
+.env.*
+.vscode/
+.idea/
+*.local.md
+/.venv/
+
+# Keep private validation traces and legacy development snapshots local.
+/docs/p[0-9]*/
+/docs/pluto/
+/docs/ToonSquid*
+/docs/website/*.log
+/docs/website/SHA256SUMS
+/website/tools/.screenshots/

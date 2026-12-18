@@ -1,0 +1,50 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/desktop.yml', 'CMakeLists.txt', 'src/**', 'tools/**', 'tests/**', 'assets/**']
+  pull_request:
+    paths: ['.github/workflows/desktop.yml', 'CMakeLists.txt', 'src/**', 'tools/**', 'tests/**', 'assets/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zlib1g-dev libgl-dev libopengl-dev fonts-dejavu-core
+      - name: Install Qt desktop
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.8.3'
+          cache: true
+      - name: Configure Linux
+        if: runner.os == 'Linux'
+        run: cmake -S . -B build/dev -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Configure Windows with zlib
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install zlib:x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S . -B build/dev -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+      - name: Build editor and selected tests
+        run: cmake --build build/dev --target Pluto motion_tests brush_picker_tests transform_tests --config Release --parallel 4
+      - name: Test motion, painting controls, transforms and inspector drawers
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure -R "^(motion|brush_picker|transform|drawer_workspace)$"
