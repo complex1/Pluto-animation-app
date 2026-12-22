@@ -195,12 +195,14 @@ function docsPage(d) {
           <h1>${esc(d.title)}</h1><p class="lead">${esc(d.summary)}</p>
           ${d.shortcut ? `<div class="shortcuts"><span>Shortcut</span><kbd>${esc(d.shortcut)}</kbd></div>`:''}
           ${d.image?still(uiSrc(d.image),d.title+' in the editor',true):''}
+          ${d.practice ? `<p><a href="${esc(d.practice)}" class="btn secondary" download>${icon('download',18)}Download Sunset study</a></p>
+          <p class="note">Unzip the project and choose File → Open folder. Select Sunset.celproj and open Paths to edit the shapes.</p>` : ''}
           ${d.sections.map((s,i)=>`<section id="section-${i}"><h2>${esc(s.heading)}</h2>
           ${s.body?`<p>${esc(s.body)}</p>`:''}
           ${s.steps?.length ? `<ol>${s.steps.map(step=>`<li>${esc(step)}</li>`).join('')}</ol>`:''}
           </section>`).join('')}
           ${tipBox(d.tip)}
-          <p class="note">Pluto 1.31.0 · ${screenshotNote}</p>
+          <p class="note">This guide covers the <a href="https://github.com/complex1/Pluto-animation-app/blob/main/docs/SETUP.md">current source build</a>. The 1.31.0 Mac preview has fewer tools. ${screenshotNote}</p>
           ${neighbors(docs,d,'docs')}
        </article>
        <aside class="doc-aside"><h3>On this page</h3>

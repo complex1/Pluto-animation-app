@@ -1,4 +1,4 @@
-// Pluto 1.31.0 tool reference. Screenshots are addressed by their original project paths.
+// Pluto source build tool reference. Screenshots are addressed by their original project paths.
 window.PLUTO_DOCS = [
   {
     "id": "getting-started",
@@ -42,12 +42,13 @@ window.PLUTO_DOCS = [
         "steps": [
           "Extract the downloaded ZIP. In Pluto, choose File → Open folder and select the entire .celproj folder.",
           "Choose File → Save as and give your working copy a new name. Make changes there to keep the sample intact.",
-          "Press Cmd/Ctrl+S. Check for Saved next to the project name before closing."
+          "Press Cmd/Ctrl+S. Check for Saved next to the project name before closing.",
+          "Large projects can contain up to 4,320 distinct image tiles and reference images. Identical tiles count once. Pluto uses a newer project format above 2,048 objects. If you share work with someone on an earlier build, keep a separate copy before expanding the project."
         ]
       },
       {
         "heading": "Recover a session",
-        "body": "Pluto backs up changed work every 30 seconds when the editor is idle. Backed up means a local recovery copy exists. Saved confirms that Pluto wrote the named project.",
+        "body": "Pluto checks for changes every 30 seconds between strokes. You can keep drawing while it writes a recovery copy in the background. Backed up means the local copy includes the current edit. If you add a stroke during a backup, the status stays Unsaved until a later backup or save includes it. Saved confirms that Pluto wrote the named project.",
         "steps": [
           "After an interruption, choose File → Open project and inspect the recovery copies next to recent projects.",
           "Open the recovered shot, check the latest drawing and save it to a fresh folder. If another writer changed the original, keep both versions."
@@ -218,6 +219,9 @@ window.PLUTO_DOCS = [
         "heading": "Tune the stroke",
         "body": "Drag Strength to control ink coverage. Raise Smooth if small hand movements make an uneven line.",
         "steps": [
+          "Open the wrench and type your own Max size in Brush Studio, up to 16,384 px. Set Min size to the same value for a fixed width. The Size slider and bracket keys stay within this brush’s range.",
+          "Type an exact size beside the canvas slider. For large brushes, Brush Studio shows the preview and sketchpad at a reduced scale. The canvas uses the full size.",
+          "Use Dynamics → Size to control how pressure changes each stamp. Save a new preset or update your brush, then apply it to keep the settings.",
           "For a stylus, choose Draw → Pressure curve to tune light and heavy contact. Compare a soft entrance and a firm finish on the same line.",
           "Try Draw → Blend in linear light when layering translucent colors. Hold Option/Alt to sample nearby paint and X to swap inks."
         ]
@@ -240,6 +244,14 @@ window.PLUTO_DOCS = [
           "Draw a simple star on the Sketchpad. In Tip, choose Use sketch as tip. You can also load an image. White applies paint and black leaves gaps.",
           "Set Size to 60 px and Spacing to 115%. Clear the Sketchpad and drag a line to see separate stars.",
           "Select Follow stroke direction to turn the tip as you draw a curve. Try a lower spacing for a continuous ribbon."
+        ]
+      },
+      {
+        "heading": "Make a flat marker",
+        "body": "In Pluto Live, select Rectangle under Tip or Dynamics → Shape. The tip is twice as wide as it is tall. You can use it for either stamp in a dual brush.",
+        "steps": [
+          "Try a size of 32 px and spacing of 3%. Draw a broad stroke, then set Angle to 90° to turn the tip sideways.",
+          "Adjust Compression or Stretch in Dynamics → Shape to make the tip narrower or longer."
         ]
       },
       {
@@ -411,12 +423,51 @@ window.PLUTO_DOCS = [
         "heading": "Fix leaks and seams",
         "body": "Hold to preview the region. Drag right to include more shades or left for fewer. Release to apply or press Escape to cancel.",
         "steps": [
+          "In Pluto Live, press G on a pixel layer. Drag Threshold in the sidebar or type a value from 0 to 255. Start at 0 for an exact match and increase it to include similar neighboring colors.",
           "If color leaks through a break in the line, increase the “Close gaps up to” value by a pixel or two. Check narrow spaces around the outline.",
           "Use Expand to tuck the fill under the ink. Use Soften edges for a gradual transition."
         ]
       }
     ],
     "tip": "In Ready for takeoff, select Pip → Color and use Pip’s Ink artwork as the boundary. This keeps each color change separate from the linework."
+  },
+  {
+    "id": "shapes",
+    "title": "Shapes",
+    "category": "Drawing",
+    "summary": "Draw straight lines, three-point arcs and closed shapes directly on a pixel or vector layer in Pluto Live.",
+    "shortcut": "Shift + S",
+    "image": "docs/shapes/arc.png",
+    "practice": "downloads/Sunset.zip",
+    "sections": [
+      {
+        "heading": "Choose a shape",
+        "body": "Press Shift+S or choose Draw → Shapes. You can also click the overlapping square and circle in the tool strip. The shape controls appear above Layers.",
+        "steps": [
+          "Choose Line, Arc, Rectangle, Square, Ellipse, Circle, Triangle or Polygon. Right-click the Shapes button to switch from a menu.",
+          "Drag between opposite corners for a closed shape. Hold Shift to keep a rectangle square, make an ellipse circular or give a triangle equal sides. Polygon supports 3 to 32 sides. Hold Shift for a regular polygon.",
+          "Choose Outline or Fill for the primary color. Fill + outline uses the secondary color inside and the primary color around the edge. Set Size for the outline and Strength for the paint."
+        ]
+      },
+      {
+        "heading": "Draw a three-point arc",
+        "body": "The first drag sets the two ends. The third point sits on the curve.",
+        "steps": [
+          "Choose Arc. Drag a line and release. Hold Shift during this drag to snap the line to 45° increments.",
+          "Move your mouse or hover the pen to preview the curve. Click or tap to set the bend. You can also press, drag and release to place it.",
+          "Press Escape to discard the preview. Undo removes the finished shape in a single step."
+        ]
+      },
+      {
+        "heading": "Choose the layer",
+        "body": "Pixel layers paint the current drawing. Vector layers keep editable paths.",
+        "steps": [
+          "On a pixel layer, pick a brush for the outline. A textured brush shows the geometry during a drag and applies its texture when you pause or release. Selections and alpha lock limit the painted area.",
+          "On a vector layer, draw with a solid outline or fill. Open Paths to adjust the resulting nodes and style."
+        ]
+      }
+    ],
+    "tip": "For a freehand start, press B and hold at the end of a stroke to use Shape Assist."
   },
   {
     "id": "shape-assist",
@@ -741,7 +792,9 @@ window.PLUTO_DOCS = [
         "body": "Press Cmd/Ctrl+F to search the current list. Return selects the first match. Escape clears the filter.",
         "steps": [
           "Clear the search, then drag a row or use the arrows to change its order. Select several siblings with Shift or Cmd/Ctrl.",
-          "Use the three-dot menu to copy layers and paste them above another layer in the same tab."
+          "Use the three-dot menu to copy layers and paste them above another layer in the same tab.",
+          "In Pluto Live, right-click a row or open the three-dot menu. Merge down combines the selection with the next layer under the same parent. Rasterize turns editable content into pixel drawings. Timeline operations cover the animation. Artwork operations affect the current drawing, including its held frames.",
+          "Check the result before saving. Undo restores the original layers. Hover over disabled commands to see which lock, mask or dependency needs attention."
         ]
       }
     ],
@@ -769,6 +822,7 @@ window.PLUTO_DOCS = [
         "body": "A group’s visibility and lock affect its children. Pass through lets the children interact with the underlying scene.",
         "steps": [
           "Toggle the group eye to check all its children at once. Set group opacity to fade them together.",
+          "In Pluto Live, right-click a group and choose Transform group to move, scale or rotate it with its children intact. A timeline group moves across all frames. Rasterize group replaces its layers with pixel drawings.",
           "Check for masks, effects and motion before choosing Ungroup. An image filter isolates a pass-through group during rendering."
         ]
       }
@@ -852,7 +906,7 @@ window.PLUTO_DOCS = [
         "body": "Combine modes on the same preview. The magnet snaps movement to whole pixels, rotation to 15° and scale to 5% steps.",
         "steps": [
           "Use Bilinear for smooth edges or Nearest for hard pixel boundaries. Check the canvas edges because pixels beyond them are trimmed on Apply.",
-          "Press Escape during a drag to restore the previous pose. Reset restores the initial shape. Return on the canvas or Apply commits pixels and selection in one edit."
+          "Press Escape during a drag to restore the previous pose. Reset restores the initial shape. In Pluto Live, click Apply or Cancel below the bounding box. Return applies the change and Escape discards the preview when the pointer is idle."
         ]
       }
     ],
@@ -925,16 +979,25 @@ window.PLUTO_DOCS = [
         "heading": "Manage scenes",
         "body": "Use the top scene selector to switch shots. Scene commands let you create, duplicate, rename, reorder and delete scenes.",
         "steps": [
-          "Set Scene → Project frame rate before timing your shots. The rate applies across the project. Audio stays measured in seconds.",
           "Click the duration near playback or choose Scene → Scene duration. Enter frames or seconds and press Return.",
           "Extend with blank time or continue the last holds. Shortening playback leaves later drawings and keys editable in the dimmed area."
+        ]
+      },
+      {
+        "heading": "Change FPS and keep sound in sync",
+        "body": "Click the fps value beside the frame counter or choose Scene → Project frame rate. Enter a rate from 1 to 36 fps. The change applies to all scenes. When editing a symbol source, the control changes that symbol’s own rate.",
+        "steps": [
+          "Leave Keep duration checked to retime drawings, keyframes and cues. A 48-frame shot at 24 fps becomes 24 frames at 12 fps. Both last two seconds. Audio clips keep their original sample positions.",
+          "Check the new frame count and seconds in the timeline. Each scene rounds to the nearest whole frame. If fewer frames would remove drawings or keys, review the count and cancel to choose a higher rate.",
+          "Turn Keep duration off to leave frame numbers unchanged. The animation will play faster or slower and can drift away from sound.",
+          "Press Return or click the checkmark to apply. Escape cancels the edit. Undo restores the previous rate and timing together."
         ]
       },
       {
         "heading": "Move in a long scene",
         "body": "Press Cmd/Ctrl+G to jump to an exact frame. Extend and go adds time when the destination lies beyond the grid.",
         "steps": [
-          "Use Home and End for the playback boundaries. Shift-scroll pans the timeline. Cmd/Ctrl-scroll zooms around the pointer.",
+          "Use Home and End for the scene boundaries. In Pluto Live, the outer buttons beside Play jump to the first and last frames without changing the loop. The inner arrows step one frame at a time. Shift-scroll pans the timeline. Cmd/Ctrl-scroll zooms around the pointer.",
           "Press Shift+End to add one second and continue trailing holds. Check the new final pose and sound cues."
         ]
       }
@@ -1338,7 +1401,7 @@ window.PLUTO_DOCS = [
         "body": "Select a drawing layer or group and press Shift+B. Alternatively choose Symbols → New symbol for a blank source with its own canvas, timing and rate.",
         "steps": [
           "Open Symbols → Symbol library with Cmd/Ctrl+L to add another placement. Each instance can have its own position, blending and clipping.",
-          "Press U on an instance to edit the shared drawing or cycle. Press Cmd/Ctrl+Return to apply and move up one level. Linked placements update together.",
+          "Press U on an instance or right-click its row in Pluto Live and choose Edit symbol. Press Cmd/Ctrl+Return to apply and move up one level. Linked placements update together.",
           "Use the breadcrumbs to return through a nested symbol. Saving inside a source applies open source changes to the project."
         ]
       },
@@ -1844,12 +1907,22 @@ window.PLUTO_DOCS = [
   },
   {
     "id": "stylize",
-    "title": "Pixelate, halftone and turbulence",
+    "title": "Line Boil, pixelate, halftone and turbulence",
     "category": "Effects",
-    "summary": "Turn tones into graphic blocks or printed dots, or give a clean edge a moving shimmer.",
+    "summary": "Animate the lines of a held drawing, add a heat shimmer or turn tones into graphic blocks and printed dots.",
     "shortcut": "",
     "image": "docs/p7/turbulence.png",
     "sections": [
+      {
+        "heading": "Make a drawing boil",
+        "body": "Select a layer with a held drawing. Press Shift+F, click + and choose Line Boil in Distortion. Press Play. The default loop uses three variations held for two frames each, so it repeats every six frames without keyframes.",
+        "steps": [
+          "Set Amount to 1–2 px for a subtle wobble. Smaller Size values give lines a tighter wiggle. Larger values make broader bends.",
+          "Raise Hold frames to slow the changes. Set Variations to choose how many different shapes appear before the loop repeats. Try another Seed for a different pattern.",
+          "Apply Line Boil to a group to keep outlines and fills together. For moving outlines over still color, apply it to the ink layer alone.",
+          "Key Amount down to zero to settle on the original drawing. Use the effect’s eye to switch it off for both playback and export."
+        ]
+      },
       {
         "heading": "Simplify tone",
         "body": "Add Pixelate and set the block size. Its grid can follow the center of the visible layer bounds or a precise pixel pivot.",
@@ -1862,7 +1935,7 @@ window.PLUTO_DOCS = [
         "heading": "Create a moving edge",
         "body": "Use Turbulent Displace to vary the surface. Size sets the scale of the pattern. Intensity controls the displacement and Seed picks a different starting pattern.",
         "steps": [
-          "Choose Continuous for heat shimmer. For line boil, choose Discrete and set Frames per evolution to 2.",
+          "Choose Continuous for heat shimmer. Choose Discrete to change the pattern in steps and set Frames per evolution to control the timing.",
           "Use zero frames per evolution to stop automatic motion. Set Evolution cycle to zero to remove a repeating pattern."
         ]
       }

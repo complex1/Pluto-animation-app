@@ -76,7 +76,8 @@ function openDownload() {
     showDialog('compact-modal download-modal', `
         <img src="media/brand/icon.png" width="76" height="76" alt="">
         <h2 id="dialog-title">Pluto for Mac</h2>
-        <p>Version 1.31.0 · 26.8 MB</p>
+        <p>Preview 1.31.0 · 26.8 MB</p>
+        <p class="small">Shapes, Line Boil and timeline FPS editing require the newer source build linked below.</p>
         <div class="requirement">${icon('laptop',21)}<strong>Apple silicon · macOS 26 or later</strong></div>
         <p class="small">This preview build is locally signed and hasn’t been notarized by Apple. macOS may block it. Download only from a source you trust.</p>
         <a class="btn primary" href="downloads/Pluto-1.31.0-mac-arm64.zip" download>${icon('download')}Download ZIP</a>
