@@ -102,7 +102,10 @@ PixelSelection PixelClip::mappedSelection(QSize size, const QTransform &matrix, 
 
 std::optional<PixelLift> PixelLift::from(const Session &s, const PixelSelection &selection) {
     if (!s.artwork() || s.artwork()->stack.group) return {};
-    const auto &source = s.artwork()->pixels;
+    return fromSurface(s.artwork()->pixels,selection);
+}
+
+std::optional<PixelLift> PixelLift::fromSurface(const Surface &source, const PixelSelection &selection) {
     const auto &mask = selection.mask;
     if (!mask.isNull() && (mask.format() != QImage::Format_Alpha8 || mask.size() != source.size)) return {};
     QRect bounds;
@@ -112,6 +115,7 @@ std::optional<PixelLift> PixelLift::from(const Session &s, const PixelSelection 
     if (bounds.isEmpty()) return {};
     const auto area = bounds.adjusted(-1, -1, 1, 1);
     QImage pixels(area.size(), QImage::Format_ARGB32_Premultiplied);
+    if (pixels.isNull()) return {};
     pixels.fill(0);
     Surface remainder = source;
     QPainter composite(&pixels);
@@ -146,13 +150,17 @@ std::optional<PixelLift> PixelLift::from(const Session &s, const PixelSelection 
     return PixelLift{{bounds, source.size, std::move(pixels), selection}, std::move(remainder)};
 }
 
+bool PixelLift::placeInto(Surface &surface,const QTransform &matrix,bool bilinear) const {
+    surface = remainder;
+    return place(surface, clip, matrix, bilinear);
+}
+
 std::optional<Document> PixelLift::preview(const Session &s, const QTransform &matrix, bool bilinear) const {
     if (!s.artwork() || !s.blocked().isEmpty()) return {};
     auto next = s.project.doc;
     if (matrix.isIdentity()) return next;
     auto &surface = active(next, s.target).pixels;
-    surface = remainder;
-    if (!place(surface, clip, matrix, bilinear)) return {};
+    if (!placeInto(surface, matrix, bilinear)) return {};
     return next;
 }
 

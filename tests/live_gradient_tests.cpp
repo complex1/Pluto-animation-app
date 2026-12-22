@@ -138,6 +138,8 @@ void stops() {
     a.get<QDoubleSpinBox>("gradientEndX")->setValue(95);
     CHECK(a.g().end.x()==95);
     a.click("gradientStroke");
+    a.get<QDoubleSpinBox>("gradientStrokeWidth")->setValue(MaxBrushSize);
+    CHECK(a.path().width==MaxBrushSize);
     a.get<QDoubleSpinBox>("gradientStrokeWidth")->setValue(18);
     CHECK(a.path().width==18);
     a.click("gradientFill");

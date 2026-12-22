@@ -67,11 +67,16 @@ void portable() {
         pack.presets.append(p);
     }
     auto dual=defaultBrush(9);
+    dual.minSize=53;
     dual.wet=defaultBrush(7).wet;
     dual.dual.secondary.dynamics=defaultBrush(12).dynamics;
     dual.dynamics=defaultBrush(11).dynamics;
     dual.tip=dual.tip.copy(18,32,47,65); // Odd row width with alignment padding.
     pack.presets.append({dual,128,1}); // Duplicate names stay in order.
+    auto wide=defaultBrush(1);
+    wide.minSize=200;
+    wide.maxSize=MaxBrushSize;
+    pack.presets.append({wide,1250,100});
     roundTrip(pack);
 }
 
@@ -120,6 +125,18 @@ void malformed() {
     bad=single;bad["width"]="16";rejectItem(bad);
     bad=single;bad["strength"]=100.1;rejectItem(bad);
     bad=single;bad["width"]=129;rejectItem(bad);
+    auto limited=valid;
+    limited.brush.minSize=12;
+    limited.brush.maxSize=40;
+    bad=encodePreset(limited);
+    CHECK(decodePreset(bad)==limited);
+    for (const double width:{11.99,40.01}) {
+        bad["width"]=width;
+        rejectItem(bad);
+        limited.width=width;
+        CHECK(encodePreset(limited).isEmpty());
+        CHECK(encodePack({"Ink",{valid,limited}},error).isEmpty() && !error.isEmpty());
+    }
     auto invalid=valid;
     invalid.width=std::numeric_limits<double>::quiet_NaN();
     CHECK(encodePack({"Ink",{valid,invalid}},error).isEmpty() && !error.isEmpty());

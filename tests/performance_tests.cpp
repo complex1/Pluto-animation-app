@@ -2,6 +2,7 @@
 #include "playback_clock.h"
 #include <QApplication>
 #include <QColorSpace>
+#include <QMouseEvent>
 #include <iostream>
 #include <stdexcept>
 
@@ -151,6 +152,113 @@ void liveStroke() {
     CHECK(render(cache,doc,0,1,false,true,true)==last && cache.filters()==0);
 }
 
+void filteredBackdrop() {
+    auto doc=example();
+    auto &base=doc.layers.first();
+    base.motion={};
+    base.effects={makeEffect(Fx::Blur),makeEffect(Fx::Shadow)};
+    doc.layers.prepend(Layer{doc.nextId++,"Ink",true,false,{doc.blankDrawing(0,doc.length)}});
+    CHECK(doc.valid());
+
+    // Reuse the exact filtered image, never the finished canvas. Other
+    // transitions must invalidate even with identical output dimensions.
+    PreviewCache cache;
+    auto paint=[&](int frame,quint64 revision,int row) {
+        CHECK(render(cache,doc,frame,revision,false,true,false,row)==doc.stageImage(frame));
+    };
+    paint(0,0,0);
+    MeshPatch patch;
+    CHECK(cache.filter(1,doc.size,patch) && !patch.image.isNull());
+    const auto key=patch.image.cacheKey();
+    cache.advanceStroke(0,1,0);
+    QImage ink(doc.size,QImage::Format_ARGB32_Premultiplied);
+    ink.fill(Qt::transparent);
+    QPainter(&ink).fillRect(QRect(220,90,40,12),Qt::red);
+    doc.layers[0].drawings[0].artwork[0].pixels.importImage(ink);
+    paint(0,1,0);
+    CHECK(cache.pages()==0 && cache.filter(1,doc.size,patch) && patch.image.cacheKey()==key);
+    cache.seekBackdrop(doc,1,1,0);
+    paint(1,1,0);
+    CHECK(cache.filter(1,doc.size,patch) && patch.image.cacheKey()==key);
+    // Frame changes outside a verified manual seek still invalidate.
+    paint(2,1,0);
+    CHECK(cache.filter(1,doc.size,patch) && patch.image.cacheKey()!=key);
+    cache.advanceStroke(1,2,1);
+    CHECK(!cache.bytes());
+    paint(1,2,0);
+    cache.advanceStroke(3,4,0);
+    CHECK(!cache.bytes());
+    paint(0,2,0);
+    paint(0,2,1);
+    CHECK(cache.filters()==0);
+    CHECK(render(cache,doc,0,2)==doc.image(0) && cache.pages()==1);
+    cache.advanceStroke(2,3,0);
+    CHECK(!cache.bytes());
+
+    auto rejectSeek=[&](auto change) {
+        auto changed=doc;
+        change(changed.layers[1]);
+        PreviewCache check;
+        CHECK(render(check,changed,0,0,false,true,false,0)==changed.stageImage(0));
+        CHECK(check.filters()==1);
+        check.seekBackdrop(changed,1,0,0);
+        CHECK(!check.filters() && !check.bytes());
+        CHECK(render(check,changed,1,0,false,true,false,0)==changed.stageImage(1));
+    };
+    rejectSeek([](Layer &layer) {
+        CHECK(layer.split(1,1000));
+        layer.drawings.last().artwork.first().pixels.tiles.clear();
+    });
+    rejectSeek([](Layer &layer) {
+        layer.effects.first().params.first().keys={{0,{1.}},{1,{14.}}};
+    });
+    rejectSeek([](Layer &layer) {
+        layer.effects.last().colorKeys={{0,{Qt::red}},{1,{Qt::blue}}};
+    });
+    rejectSeek([](Layer &layer) {layer.effects={makeEffect(Fx::LineBoil)};});
+
+    Session s{Project{doc,{},0},{},{},{},{},{}};
+    Canvas c(s);
+    c.resize(500,350);
+    int partial=0,full=0;
+    c.prepare=c.monitor=[]{};
+    c.changed=[&] {++full;c.releasePreviews();};
+    c.pixelsChanged=[&] {++partial;};
+    auto checkPreview=[&] {
+        auto preview=c.navigatorPreview(doc.size);
+        preview.setColorSpace(QColorSpace::SRgb);
+        CHECK(preview==s.project.doc.stageImage(0));
+        CHECK(c.previewBytes()>0 && c.previewBytes()<=PreviewCache::EditLimit);
+    };
+    checkPreview();
+    c.brush=defaultBrush(1);
+    CHECK(c.brush.active());
+    const auto point=c.sceneTransform().map(QPointF(85,110));
+    for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+        QMouseEvent event(type,point,point,point,Qt::LeftButton,
+                          type==QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(&c,&event);
+        checkPreview();
+    }
+    CHECK(partial==2 && !full && s.dirty());
+    CHECK(s.history(true));
+    checkPreview();
+    CHECK(s.history(false));
+    checkPreview();
+    auto draft=s.project.doc;
+    draft.layers[1].effects.clear();
+    c.previewInspector(&draft);
+    auto preview=c.navigatorPreview(doc.size);
+    preview.setColorSpace(QColorSpace::SRgb);
+    CHECK(preview==draft.stageImage(0) && c.previewBytes()==0);
+    c.previewInspector(nullptr);
+    checkPreview();
+    s.project.doc.layers[0].effects.append(makeEffect(Fx::Shadow));
+    c.releasePreviews();
+    c.navigatorPreview(doc.size);
+    CHECK(!c.previewBytes());
+}
+
 void canvasPreview() {
     Session s{Project{example(),{},0},{},{},{},{},{}};
     Canvas c(s);
@@ -189,6 +297,7 @@ int main(int argc,char **argv) {
         invalidate();
         referenceIsolation();
         liveStroke();
+        filteredBackdrop();
         canvasPreview();
     } catch (const std::exception &e) {
         std::cerr<<e.what()<<'\n';

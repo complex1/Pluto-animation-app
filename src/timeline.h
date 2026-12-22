@@ -60,9 +60,9 @@ public:
     void revealPlayhead(bool centerIfOutside = true);
     void revealSelectedRow();
     void cancelDrag();
-    void resetSelection();
-    void setAudioRevision(quint64 revision) {
-        if (revision!=audioRevision || doc.activeScene!=audioScene) peaks.clear();
+    void resetSelection(bool preserveAudio=false);
+    void setAudioRevision(quint64 revision,bool pixelsOnly=false) {
+        if ((!pixelsOnly && revision!=audioRevision) || doc.activeScene!=audioScene) peaks.clear();
         audioRevision=revision;
         audioScene=doc.activeScene;
     }

@@ -39,7 +39,7 @@ void geometry() {
     invalid["shapes"]=QJsonArray{object};
     CHECK(!decodeVector(invalid));
     object=encodeVector(art)["shapes"].toArray().last().toObject();
-    object["width"]=4097;
+    object["width"]=MaxBrushSize+1;
     invalid["shapes"]=QJsonArray{object};
     CHECK(!decodeVector(invalid));
     auto sharp=doc.imageAtSize(0,{1280,720});

@@ -85,6 +85,8 @@ void foldersAndPacks() {
     CHECK(split.size()==79 && split.isValidUtf16());
     QString error="old error";
     auto draft=named("Rain",9);
+    draft.brush.minSize=12;
+    draft.brush.maxSize=44;
     draft.draft=true;
     const int index=lib.entries.size();
     CHECK(lib.appendPack({" Ink ",{draft,named("RAIN",7),named("Solid",11)}},error)==index);
@@ -130,6 +132,8 @@ void foldersAndPacks() {
     reject({"Invalid",{draft,invalid}});
     invalid=draft;invalid.strength=101;
     reject({"Invalid",{draft,invalid}});
+    invalid=draft;invalid.width=45;
+    reject({"Out of range",{draft,invalid}});
     reject({"Too many",QVector<Preset>(MaxLibraryBrushes-3,Preset{})});
     while (lib.folders.size()<MaxFolders) lib.folders.append(QString::number(lib.folders.size()));
     roundTrip(lib);
@@ -178,6 +182,7 @@ void invalidSave(QSettings &prefs) {
     bad=lib;bad.entries.last().recent=1;reject(bad);
     bad=lib;bad.entries.last().recent=-1;reject(bad);
     bad=lib;bad.entries.last().preset.width=0;reject(bad);
+    bad=lib;bad.entries.last().preset.brush.minSize=44;reject(bad);
     bad=lib;bad.entries.removeFirst();reject(bad);
     bad=lib;bad.entries.append(lib.entries.first());reject(bad);
     bad=lib;bad.entries.first().preset.brush.name="Missing";reject(bad);

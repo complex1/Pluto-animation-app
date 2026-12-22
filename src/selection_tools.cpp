@@ -27,6 +27,7 @@ bool polygonKey(int key) {
 }
 
 bool Canvas::event(QEvent *e) {
+    if (figureActive() && e->type()==QEvent::WindowDeactivate) cancelFigure();
     if (inspector && e->type()==QEvent::Leave) inspector->pointer(std::nullopt,0.);
     if (inspecting && (e->type()==QEvent::WindowDeactivate || e->type()==QEvent::UngrabMouse))
         cancelInspectorGesture();
@@ -47,6 +48,7 @@ bool Canvas::event(QEvent *e) {
                 key==Qt::Key_Enter || key==Qt::Key_Backspace || key==Qt::Key_Delete)) ||
             (editingShape() && (key==Qt::Key_Escape || key==Qt::Key_Return || key==Qt::Key_Enter ||
             (key>=Qt::Key_1 && key<=Qt::Key_6))) ||
+            (figureActive() && (key==Qt::Key_Escape || polygonKey(key) || press->matches(QKeySequence::Undo))) ||
             (polygonActive() && (polygonKey(key) || press->matches(QKeySequence::Undo))) ||
             ((hasSelection() || selectingPixels()) && (key==Qt::Key_Backspace || key==Qt::Key_Delete)) ||
             (selectingPixels() && key==Qt::Key_Escape)) {

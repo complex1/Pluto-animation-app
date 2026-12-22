@@ -23,7 +23,7 @@ bool colored(Fx type) {return type==Fx::Chroma || type==Fx::Stroke || type==Fx::
 QString fxName(Fx type) {
     static const QStringList names={"Gaussian blur","Adjustments","Pixelate","Chroma key","Sharpness",
         "Halftone","Turbulent Displace","Stroke","Drop shadow","Perspective","Warp",
-        "Noise","Orient Along Motion Path","Spin","Parallax"};
+        "Noise","Orient Along Motion Path","Spin","Parallax","Line Boil"};
     return names.value(int(type));
 }
 const QVector<FxParam> &fxParams(Fx type) {
@@ -53,7 +53,9 @@ const QVector<FxParam> &fxParams(Fx type) {
         {{"Offset",-360,360,0,1,"°"},options("At rest",{"Original rotation","Hold heading"})},
         {{"Speed",-3600,3600,90,1,"°/s"},{"Offset",-3600,3600,0,1,"°"},
          options("Direction",{"Clockwise","Counterclockwise","Classic"}),{"Speed",0,10,.25,3," turns/s"}},
-        {{"Depth",-200,200,50,1,"%"},{"Origin frame",1,MaxFrames,1,0}}
+        {{"Depth",-200,200,50,1,"%"},{"Origin frame",1,MaxFrames,1,0}},
+        {{"Amount",0,32,2,1," px"},{"Size",2,256,24,1," px"},{"Hold frames",1,24,2,0},
+         {"Variations",2,24,3,0},{"Seed",0,65535,17,0}}
     };
     static_assert(std::size(specs)==int(Fx::Count));
     static const Params none;
@@ -164,7 +166,8 @@ std::optional<Effects> decodeEffects(const QJsonArray &data,int schema) {
     for (const auto &v : data) {
         const auto entry=v.toObject();
         const auto type=Fx(entry["type"].toInt(-1));
-        if (type<Fx::Blur || type>=Fx::Count || !entry["enabled"].isBool()) return {};
+        if (type<Fx::Blur || type>=Fx::Count || (schema<16 && type==Fx::LineBoil) ||
+            !entry["enabled"].isBool()) return {};
         auto effect=makeEffect(type);
         effect.name=entry["name"].toString();
         effect.enabled=entry["enabled"].toBool();

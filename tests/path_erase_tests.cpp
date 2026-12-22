@@ -90,6 +90,10 @@ void strokeCuts() {
     roundTrip(art);
     CHECK(erasePaths(art,erase(40,{{0,100},{200,100}}),false)==EraseResult::Changed);
     CHECK(art.shapes.isEmpty());
+    art={{line}};
+    CHECK(erasePaths(art,erase(MaxBrushSize+1,{{100,100}}),false)==EraseResult::TooComplex);
+    CHECK(erasePaths(art,erase(MaxBrushSize,{{100,100}}),false)==EraseResult::Changed);
+    CHECK(art.shapes.isEmpty());
 }
 
 void curves() {

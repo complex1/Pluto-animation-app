@@ -1,5 +1,7 @@
 #include "layers.h"
 #include "layer_move.h"
+#include "layer_bake.h"
+#include "group_transform.h"
 #include "workspace_icons.h"
 #include "direct_slider.h"
 #include <QSpinBox>
@@ -16,6 +18,8 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QProgressDialog>
+#include <QElapsedTimer>
 #include <QSlider>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -450,6 +454,7 @@ Layers::Layers(Session &session) : s(session) {
     option(group, "Group selected siblings", Edit::Group);
     option(group, "Ungroup", Edit::Ungroup);
     option(group, "Collapse group", Edit::Collapse);
+    layerCommands(group,-1,true);
     group->addSeparator();
     option(group, "Move into group above", Edit::IntoAbove);
     option(group, "Move into group below", Edit::IntoBelow);
@@ -480,6 +485,7 @@ Layers::Layers(Session &session) : s(session) {
     option(more, "Duplicate layers", Edit::Duplicate);
     option(more, "Copy layers", Edit::Copy);
     option(more, "Paste above", Edit::Paste);
+    layerCommands(more);
 
     blend = new QPushButton;
     blend->setObjectName("layerBlend");
@@ -1330,6 +1336,104 @@ void Layers::updateActions() {
     displayOpacity(selection.roots);
 }
 
+void Layers::bake(bool artwork,bool mergeDown) {
+    QProgressDialog progress(mergeDown ? "Merging layers…" : "Rasterizing…","Cancel",0,100,window());
+    progress.setWindowModality(Qt::WindowModal);
+    progress.setMinimumDuration(350);
+    progress.setAutoReset(false);
+    const auto version=s.version;
+    const auto target=s.target;
+    const auto scene=s.project.doc.activeScene;
+    QElapsedTimer updates;
+    updates.start();
+    const auto error=layerops::bake(s,artwork,mergeDown,[&](int done,int total) {
+        if (done==0 || updates.elapsed()>=40) {
+            progress.setMaximum(total);
+            progress.setValue(done);
+            updates.restart();
+        }
+        return !progress.wasCanceled() && s.version==version && s.target.row==target.row &&
+               s.target.art==target.art && s.target.frame==target.frame && s.project.doc.activeScene==scene;
+    });
+    progress.hide();
+    if (error.isEmpty()) {
+        clearSelection();
+        const QSignalBlocker block(search);
+        search->clear();
+    }
+    if (changed) changed();
+    else sync();
+    if (!error.isEmpty() && notice) notice(error);
+}
+
+// The context menus and the persistent More menu use the same commands.
+// Resolve the target on opening, then guard against a changed scene while
+// the menu is up. The timeline always addresses rows, even in Artwork view.
+void Layers::layerCommands(QMenu *menu,int timelineRow,bool groupsOnly) {
+    const QString prefix=timelineRow>=0 ? "timelineLayer" : groupsOnly ? "groupMenu" : "layer";
+    auto *divider=menu->addSeparator();
+    auto make=[&](QString id,QString label,Glyph icon) {
+        auto *a=menu->addAction(workspaceIcon(icon),label);
+        a->setObjectName(prefix+id);
+        return a;
+    };
+    auto *symbol=make("EditSymbol","Edit symbol",Glyph::Symbols);
+    auto *transform=make("TransformGroup","Transform group",Glyph::Transform);
+    auto *merge=make("MergeDown","Merge down",Glyph::Down);
+    auto *raster=make("Rasterize","Rasterize",Glyph::Drawing);
+    menu->setToolTipsVisible(true);
+    connect(menu,&QMenu::aboutToShow,this,[=,this] {
+        const bool artwork=timelineRow<0 && children;
+        const auto selection=timelineRow<0 ? batch() : timelineBatch({timelineRow});
+        for (auto *a:{symbol,transform,merge,raster}) {
+            a->setVisible(false);
+            a->disconnect(this);
+        }
+        divider->setVisible(false);
+        if (selection.roots.size()!=1) return;
+        const int index=selection.roots.first();
+        auto at=s.target;
+        if (artwork) at.art=index;
+        else if (at.row!=index) at={index,at.frame,0};
+        const auto &row=s.project.doc.layers.at(at.row);
+        const bool folder=artwork ? s.drawing()->artwork.at(index).stack.group : row.stack.group;
+        if ((groupsOnly && !folder) || (!artwork && stackGuide(row))) return;
+        const auto version=s.version;
+        const int scene=s.project.doc.activeScene;
+        const int id=row.id;
+        auto enable=[=,this](QAction *a,QString warning,QString help) {
+            divider->setVisible(true);
+            a->setVisible(true);
+            a->setEnabled(warning.isEmpty());
+            a->setToolTip(warning.isEmpty() ? help : warning);
+            connect(a,&QAction::triggered,this,[=,this] {
+                if (prepare) prepare();
+                if (version!=s.version || scene!=s.project.doc.activeScene ||
+                    at.row>=s.project.doc.layers.size() || s.project.doc.layers.at(at.row).id!=id ||
+                    s.target.frame!=at.frame) return;
+                s.select(at);
+                if (a==symbol) { if (editSymbol) editSymbol(); }
+                else if (a==transform) { if (transformGroup) transformGroup(); }
+                else bake(artwork,a==merge);
+            });
+        };
+        if (!artwork && !row.instance.source.isEmpty() && editSymbol)
+            enable(symbol,{},"Edit the shared source on the canvas. Changes affect all its instances.");
+        if (folder && transformGroup)
+            enable(transform,canTransformGroup(s,artwork,index) ? "" : "Choose a visible, unlocked group with artwork on an original frame.",
+                   artwork ? "Transform every layer in this artwork group." : "Transform the group across all frames and keep its layers.");
+        const Session probe{s.project,at,{},{},{},{}};
+        if (!groupsOnly)
+            enable(merge,layerops::bakeWarning(probe,artwork,true),artwork ?
+                "Combine with the artwork layer below in this drawing." : "Combine both layers as raster drawings across the timeline.");
+        raster->setText(folder ? "Rasterize group" : "Rasterize");
+        if (folder || !artwork)
+            enable(raster,layerops::bakeWarning(probe,artwork,false),artwork ?
+                "Replace this group with one pixel layer in the current drawing." :
+                "Replace with editable pixel drawings across the timeline.");
+    });
+}
+
 void Layers::contextMenu(QPoint pos) {
     auto *item=list->itemAt(pos);
     if (!item) return;
@@ -1348,6 +1452,7 @@ void Layers::contextMenu(QPoint pos) {
     menu->addAction(actions[Edit::Duplicate]);
     menu->addAction(actions[Edit::Copy]);
     menu->addAction(actions[Edit::Paste]);
+    layerCommands(menu);
     menu->addSeparator();
     menu->addAction(actions[Edit::Group]);
     menu->addAction(actions[Edit::Ungroup]);
@@ -1381,6 +1486,7 @@ void Layers::showTimelineMenu(int row,QPoint globalPosition) {
     add("Duplicate","Duplicate layer",Glyph::Duplicate,Edit::Duplicate);
     add("Copy","Copy layer",Glyph::Copy,Edit::Copy);
     add("Paste",layer.stack.group && !layer.stack.collapsed?"Paste into group":"Paste above",Glyph::Paste,Edit::Paste);
+    layerCommands(menu,row);
     menu->addSeparator();
     add("Visibility",layer.visible?"Hide layer":"Show layer",layer.visible?Glyph::EyeOff:Glyph::Eye,Edit::Show);
     add("Lock",layer.locked?"Unlock layer":"Lock layer",layer.locked?Glyph::Unlock:Glyph::Lock,Edit::Lock);

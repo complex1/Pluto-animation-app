@@ -147,7 +147,8 @@ void edges() {
 }
 void limits() {
     const auto src=ramp(),baseline=src.copy(),empty=raster(16,16);
-    for (int i=0;i<=int(Fx::Shadow);++i) {
+    for (int i=0;i<int(Fx::Count);++i) {
+        if (!spatialEffect(Fx(i)) || Fx(i)==Fx::Perspective || Fx(i)==Fx::Warp) continue;
         auto effect=makeEffect(Fx(i));
         CHECK(filterImage(empty,effect,3)==empty);
         effect.enabled=false;
@@ -172,7 +173,7 @@ int main() {
         patterns();
         edges();
         limits();
-        std::cout<<"Nine filters passed neutral, animated, boundary, alpha and repeatability checks\n";
+        std::cout<<"Image filters passed neutral, animated, boundary, alpha and repeatability checks\n";
     } catch (const std::exception &e) {
         std::cerr<<e.what()<<"\n";
         return 1;

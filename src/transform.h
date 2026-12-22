@@ -28,6 +28,8 @@ struct PixelLift {
     PixelClip clip;
     Surface remainder;
     static std::optional<PixelLift> from(const Session &session, const PixelSelection &selection);
+    static std::optional<PixelLift> fromSurface(const Surface &, const PixelSelection &selection);
+    bool placeInto(Surface &, const QTransform &, bool bilinear) const;
     std::optional<Document> preview(const Session &session, const QTransform &matrix, bool bilinear) const;
 };
 

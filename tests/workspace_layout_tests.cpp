@@ -17,13 +17,13 @@ void builtins() {
     WorkspaceProfiles p;
     CHECK(p.names()==QStringList({"Standard","Drawing","Animation","Left-handed"}));
     CHECK(!p.modified() && p.current==WorkspaceLayout{});
-    CHECK(p.current.order.size()==15 && !p.current.order.contains("Set up bones…") && p.current.order.first()=="Brush");
+    CHECK(p.current.order.size()==16 && !p.current.order.contains("Set up bones…") && p.current.order.first()=="Brush");
     CHECK(p.current.order.last(2)==QStringList({"Navigator","Fit canvas"}));
     CHECK(!p.current.navigator && !p.current.navigatorFolded && p.current.navigatorWidth==274);
     CHECK(p.current.navigatorPosition==QPointF(1,0));
     for (const auto &name:p.names()) CHECK(!p.custom(name) && !p.remove(name) && !p.store(name));
     CHECK(p.select("Drawing") && p.current.inspectorWidth==318 && !p.current.timeline);
-    CHECK(p.current.order.mid(0,5)==QStringList({"Brush","Eraser","Color picker","Fill","Select"}));
+    CHECK(p.current.order.mid(0,6)==QStringList({"Brush","Eraser","Color picker","Fill","Shapes","Select"}));
     CHECK(p.current.hidden==QStringList{"Mesh deformation…"});
     p.current.hidden.clear();
     CHECK(p.modified() && p.select(p.active) && !p.modified() && p.current.hidden.size()==1);
@@ -97,6 +97,7 @@ void previousLayouts(const QString &path) {
         CHECK(p.select(preset));
         auto legacy=p.current.order;
         CHECK(legacy.removeOne("Navigator"));
+        CHECK(legacy.removeOne("Shapes"));
         const QJsonObject current{{"order",QJsonArray::fromStringList(legacy)}};
         const QJsonObject root{{"version",1},{"active",preset},{"current",current}};
         settings.setValue("workspace/profiles",QJsonDocument(root).toJson());

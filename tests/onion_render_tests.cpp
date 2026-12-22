@@ -1,9 +1,11 @@
 #include "canvas.h"
+#include "composite.h"
 #include "image_sequence.h"
 #include <QDir>
 #include <QTemporaryDir>
 #include <QApplication>
 #include <QMouseEvent>
+#include <QPaintEngine>
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -160,6 +162,90 @@ void registrationAndZoom() {
     CHECK(f.doc.image(5)==original && !f.s.dirty());
 }
 
+void strokeDamage() {
+    Shot f;
+    int local=0,full=0;
+    f.c.changed=[&]{++full;};
+    f.c.pixelsChanged=[&]{++local;};
+    f.c.onion=true;
+    f.click(250);
+    CHECK(local==2 && full==0);
+    // A registration can project a held copy of the same drawing elsewhere.
+    f.c.onions.before.pinned=6;
+    f.c.onions.before.registration.translate(12,24);
+    f.click(260);
+    CHECK(local==2 && full==2);
+    f.c.onions={};
+    f.doc.layers.first().effects.append(makeEffect(Fx::Shadow));
+    f.click(270);
+    CHECK(local==2 && full==4);
+    f.doc.layers.first().effects.clear();
+    f.s.select({0,20});
+    CHECK(!f.s.drawing());
+    f.click(280);
+    CHECK(f.s.drawing() && full==5 && local==3);
+}
+
+void dirtyRepaint() {
+    // A small physical update inside a zoomed-out HD stage must stay
+    // local even when the widget's logical clip covers the whole paper.
+    const QSize stage(1920,1080);
+    QImage backing(1024,768,QImage::Format_ARGB32_Premultiplied);
+    backing.setDevicePixelRatio(2);
+    QPainter p(&backing);
+    p.translate(20,16);
+    p.scale(.25,.25);
+    p.setClipRect(QRect({},stage));
+    p.paintEngine()->setSystemClip(QRect(280,220,12,8));
+    const auto damage=compositorBounds(p,stage);
+    CHECK(damage.contains(QRect(480,376,24,16)));
+    CHECK(damage.width()<=28 && damage.height()<=20);
+    p.paintEngine()->setSystemClip(QRect(0,0,8,8));
+    CHECK(compositorBounds(p,stage).isEmpty());
+    p.paintEngine()->setSystemClip({});
+    p.end();
+
+    // Shift both references over the x=256 tile seam, then repaint a
+    // narrow strip through their edges in a rotated, mirrored view.
+    Shot f;
+    f.c.onion=true;
+    f.c.previous.count=f.c.next.count=1;
+    f.c.onions.before.registration.translate(145,8);
+    f.c.onions.after.registration.translate(22,8);
+    f.c.rotate(90);
+    f.c.flip(true);
+    f.c.setViewScale(1.5);
+    const auto center=f.c.sceneTransform().map(QPoint(255,128));
+    const QRect dirty(center-QPoint(6,18),QSize(13,42));
+    for (const bool blur:{false,true}) {
+        if (blur) f.doc.layers[0].effects.append(makeEffect(Fx::Blur));
+        for (const int ratio:{1,2}) {
+            QImage full(f.c.size()*ratio,QImage::Format_ARGB32_Premultiplied);
+            full.setDevicePixelRatio(ratio);
+            f.c.render(&full);
+            QImage patch(full.size(),full.format());
+            patch.setDevicePixelRatio(ratio);
+            patch.fill(Qt::transparent);
+            f.c.render(&patch,dirty.topLeft(),QRegion(dirty));
+            const QRect pixels(dirty.topLeft()*ratio,dirty.size()*ratio);
+            CHECK(full.pixelColor(center*ratio)!=Qt::white);
+            // With a blur, Qt's smooth raster blend rounds a few edge pixels
+            // differently in narrow spans even with a full-sized source.
+            // Unfiltered marks must match exactly at both device scales.
+            const int tolerance=blur ? 1 : 0;
+            for (int y=pixels.top();y<=pixels.bottom();++y)
+                for (int x=pixels.left();x<=pixels.right();++x) {
+                    const auto a=patch.pixelColor(x,y),b=full.pixelColor(x,y);
+                    CHECK(a.alpha()==b.alpha());
+                    CHECK(std::abs(a.red()-b.red())<=tolerance);
+                    CHECK(std::abs(a.green()-b.green())<=tolerance);
+                    CHECK(std::abs(a.blue()-b.blue())<=tolerance);
+                }
+            CHECK(patch.pixelColor(pixels.topLeft()-QPoint(1,0))==Qt::transparent);
+        }
+    }
+}
+
 void exportIsolation() {
     Shot f;
     QTemporaryDir folder;
@@ -209,7 +295,7 @@ void groups() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
-        samples();rendering();sourceAndFlip();registrationAndZoom();groups();exportIsolation();
+        samples();rendering();sourceAndFlip();registrationAndZoom();strokeDamage();dirtyRepaint();groups();exportIsolation();
         std::cout<<"Onion reference lookup, projection, registration, quick flip and isolation passed.\n";
     } catch (const std::exception &error) {
         std::cerr<<error.what()<<'\n';return 1;

@@ -23,7 +23,8 @@ namespace layerops { enum class DropPosition; }
 class Layers final : public QWidget {
 public:
     explicit Layers(Session &session);
-    std::function<void()> prepare, changed;
+    std::function<void()> prepare, changed, editSymbol, transformGroup;
+    std::function<void(QString)> notice;
     std::function<QImage()> selectionMask;
     std::function<void()> openMasks;
     QWidget *maskPanel();
@@ -96,6 +97,8 @@ private:
     void setOpacity(int);
     void displayOpacity(const QVector<int> &roots);
     void contextMenu(QPoint);
+    void layerCommands(QMenu *,int timelineRow=-1,bool groupsOnly=false);
+    void bake(bool artwork,bool mergeDown);
     bool moveLayers(QTreeWidgetItem *,layerops::DropPosition,bool);
     bool eventFilter(QObject *,QEvent *) override;
 };

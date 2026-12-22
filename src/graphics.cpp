@@ -12,7 +12,7 @@ bool pointOK(QPointF p) {
 }
 bool validShape(const VectorShape &s) {
     if (s.path.isEmpty() || !s.fill.isValid() || !s.stroke.isValid() ||
-        !(s.width>=0 && s.width<=4096) ||
+        !(s.width>=0 && s.width<=MaxBrushSize) ||
         (s.cap!=Qt::RoundCap && s.cap!=Qt::SquareCap && s.cap!=Qt::FlatCap) ||
         (s.join!=Qt::RoundJoin && s.join!=Qt::BevelJoin && s.join!=Qt::MiterJoin && s.join!=Qt::SvgMiterJoin))
         return false;

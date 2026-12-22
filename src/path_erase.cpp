@@ -192,7 +192,7 @@ bool canPunch(const QPainterPath &source,const QPainterPath &dab) {
 EraseResult erasePaths(VectorArt &art,const Stroke &trace,bool whole) {
     using enum EraseResult;
     if (trace.points.isEmpty() || art.shapes.isEmpty()) return Unchanged;
-    if (!(trace.width>0 && trace.width<=4096) || trace.points.size()>10000 || !validVector(art))
+    if (!(trace.width>0 && trace.width<=MaxBrushSize) || trace.points.size()>10000 || !validVector(art))
         return TooComplex;
     const double radius=trace.width*.5;
     QRectF extent;

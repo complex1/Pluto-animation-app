@@ -38,7 +38,7 @@ bool bakeEffects(Session &session,QString &error) {
         layer.stack.mask=Mask::Show;
         layer.stack.clipped=false;
         layer.effects.removeIf([&](const Effect &fx){
-            return fx.type<=Fx::Warp || (fx.type==Fx::Noise && int(fx.value(0,layerFrame(doc,i,frame)))==Opacity);
+            return spatialEffect(fx.type) || (fx.type==Fx::Noise && int(fx.value(0,layerFrame(doc,i,frame)))==Opacity);
         });
     }
     rows[row].stack.blend=Blend::Normal;

@@ -1,4 +1,5 @@
 #include "model.h"
+#include "brush_tip.h"
 #include "paint_blend.h"
 #include <cmath>
 #include <algorithm>
@@ -67,9 +68,19 @@ QColor brushColor(const Stroke &s,quint32 seed,quint32 index) {
     const int val=std::clamp(color.value()+qRound(variation(4)*2.55*b.brightnessJitter),0,255);
     return QColor::fromHsv(hue,sat,val,color.alpha()).toRgb();
 }
+// The stroke owns immutable Grayscale8 images. Resolve their storage once
+// per tip and segment, preserving padding on odd-width or imported rows.
+struct TextureView {
+    const uchar *pixels;
+    qsizetype stride;
+    int width,height;
+    explicit TextureView(const QImage &image)
+        : pixels(image.constBits()),stride(image.bytesPerLine()),width(image.width()),height(image.height()) {}
+};
+
 // Tip coordinates are bounded. Paper coordinates wrap both ways, including
 // across the negative side of the canvas for a moving texture.
-double sample(const QImage &image,double u,double v,bool repeat) {
+double sample(const TextureView &image,double u,double v,bool repeat) {
     auto axis=[&](double t,int size,int &a,int &b) {
         t=t*size-.5;
         if (repeat) t-=std::floor(t/size)*size;
@@ -79,14 +90,15 @@ double sample(const QImage &image,double u,double v,bool repeat) {
         return t-a;
     };
     int x,x1,y,y1;
-    const double dx=axis(u,image.width(),x,x1),dy=axis(v,image.height(),y,y1);
-    const auto *a=image.constScanLine(y),*b=image.constScanLine(y1);
+    const double dx=axis(u,image.width,x,x1),dy=axis(v,image.height,y,y1);
+    const auto *a=image.pixels+y*image.stride,*b=image.pixels+y1*image.stride;
     return ((a[x]+dx*(a[x1]-a[x]))*(1.-dy)+(b[x]+dx*(b[x1]-b[x]))*dy)/255.;
 }
 // The two tips use exactly the same stamp sampler, including rotation,
 // fractional edge coverage, paper coordinates and moving grain anchors.
 struct Impression {
     const BrushStamp &b;
+    const TextureView &tipTexture,&grainTexture;
     const QPointF center,u,v,anchor;
     const double radius,grainW,grainH,contrast;
     const bool hasTip,grain,shaped,limited;
@@ -98,7 +110,7 @@ struct Impression {
         double coverage;
         if (hasTip) {
             if (dx<0 || dy<0 || dx>=1 || dy>=1) return 0;
-            coverage=sample(b.tip,b.flipTipX ? 1-dx : dx,b.flipTipY ? 1-dy : dy,false);
+            coverage=sample(tipTexture,b.flipTipX ? 1-dx : dx,b.flipTipY ? 1-dy : dy,false);
             if (b.invertTip) coverage=1.-coverage;
         } else if (!shaped) {
             coverage=std::clamp(radius+.5-std::sqrt(QPointF::dotProduct(q,q)),0.,1.);
@@ -118,7 +130,7 @@ struct Impression {
         if (grain) {
             const double gx=b.mode==GrainMode::Stamp ? (dx-.5)*100/b.scale+.5 : (p.x()-anchor.x())/grainW;
             const double gy=b.mode==GrainMode::Stamp ? (dy-.5)*100/b.scale+.5 : (p.y()-anchor.y())/grainH;
-            double value=sample(b.grain,b.flipGrainX ? 1-gx : gx,b.flipGrainY ? 1-gy : gy,true);
+            double value=sample(grainTexture,b.flipGrainX ? 1-gx : gx,b.flipGrainY ? 1-gy : gy,true);
             if (b.invertGrain) value=1.-value;
             value=std::clamp((value-.5)*contrast+.5+b.brightness*.01,0.,1.);
             coverage*=1.-b.depth*.01*(1-value);
@@ -198,6 +210,15 @@ template<class Visit> void eachTile(const Surface &surface,const QRect &bounds,V
 QColor pickup(const Surface &surface,const DabState &state,const QRect &bounds,const Impression &stamp,
               const QImage &selection,bool linear) {
     if (state.pickup.isEmpty()) return Qt::transparent;
+    if (state.pickup.size()<surface.tileCount()) {
+        // Only skip a wholly empty footprint. When pigment is present,
+        // missing tiles still contribute transparent weight to dilution.
+        bool present=false;
+        eachTile(surface,bounds,[&](int key,QRect,QRect){
+            if (!present && state.pickup.contains(key)) present=true;
+        });
+        if (!present) return Qt::transparent;
+    }
     Pickup sum;
     eachTile(surface,bounds,[&](int key,QRect tile,QRect clip){
         const auto source=state.pickup.constFind(key);
@@ -225,6 +246,8 @@ void addCoverage(quint16 &value,double target,double rate) {
 QRect deposit(Surface &surface,DabState &state,const Impression &stamp,int key,QRect tile,QRect clip,
               const QImage &selection,QColor color,PaintMode mode,bool constrain,bool linear) {
     QImage *dest=nullptr,*mask=nullptr;
+    const QRgb rgb=color.rgb();
+    const int opacity=color.alpha();
     if (stamp.limited) {
         mask=&state.coverage[key];
         if (mask->isNull()) {
@@ -248,16 +271,16 @@ QRect deposit(Surface &surface,DabState &state,const Impression &stamp,int key,Q
                 // Convert the coverage increment to a source-over alpha.
                 auto &value=used[x-tile.x()];
                 const int old=alpha8(value);
-                addCoverage(value,stamp.opacity*color.alpha()*fraction,weight*stamp.flow);
+                addCoverage(value,stamp.opacity*opacity*fraction,weight*stamp.flow);
                 const int delta=alpha8(value)-old;
                 if (!delta) continue;
                 alpha=qRound(delta*255./(255-old));
-            } else alpha=qRound(weight*color.alpha()*fraction);
+            } else alpha=qRound(weight*opacity*fraction);
             if (!alpha) continue;
             if (!dest) dest=&destination(surface,key,tile.size());
             if (!line) line=reinterpret_cast<QRgb *>(dest->scanLine(y-tile.y()));
             auto &pixel=line[x-tile.x()];
-            const auto result=blended(pixel,color.rgb(),alpha,mode,constrain,linear);
+            const auto result=blended(pixel,rgb,alpha,mode,constrain,linear);
             if (pixel!=result) {pixel=result;changed=true;}
         }
     }
@@ -269,6 +292,7 @@ QRect deposit(Surface &surface,DabState &state,const Impression &stamp,int key,Q
 void accumulate(DualTile &layer,const Impression &stamp,QRect clip,QRect tile,
                 const QImage &selection,bool second,QColor ink,bool vary) {
     auto &mask=second ? layer.secondary : layer.primary;
+    const QRgb rgba=ink.rgba();
     if (mask.isNull()) {
         mask=QImage(tile.size(),stamp.limited ? QImage::Format_Grayscale16 : QImage::Format_Alpha8);
         mask.fill(0);
@@ -287,7 +311,7 @@ void accumulate(DualTile &layer,const Impression &stamp,QRect clip,QRect tile,
             if (!colors && !stamp.limited && row[j]==255) continue;
             const double coverage=stamp.at(x,y);
             if (coverage<=0) continue;
-            if (colors) colors[j]=ink.rgba();
+            if (colors) colors[j]=rgba;
             if (stamp.limited)
                 addCoverage(reinterpret_cast<quint16 *>(row)[j],255*stamp.opacity,coverage*stamp.flow);
             else row[j]+=qRound((255-row[j])*coverage);
@@ -299,11 +323,13 @@ QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selectio
                     const QVector<int> &keys,DabState &state,QColor initial) {
     const bool constrain=locked && !stroke.erase;
     const auto mode=stroke.erase ? PaintMode::Erase : PaintMode::Front;
+    const QRgb initialInk=initial.rgba();
     QRect dirty;
     for (const int key:keys) {
         auto &layer=state.dual[key];
         const QRect clip=layer.changed,tile=surface.tileRect(key);
         layer.changed={};
+        bool changed=false;
         QImage *dest=nullptr;
         for (int y=clip.top();y<=clip.bottom();++y) {
             const int line=y-tile.y();
@@ -325,7 +351,7 @@ QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selectio
                 const int first=a(j),second=b(j);
                 if (!first && !second) continue;
                 const int combined=dualAlpha(first,second,stroke.brush.dual.mode);
-                const QRgb color=colors && first ? colors[j] : initial.rgba();
+                const QRgb color=colors && first ? colors[j] : initialInk;
                 const int alpha=qRound(combined*qAlpha(color)*(selected ? selected[x]/255. : 1.)/255.);
                 const QRgb source=base ? base[j] : 0;
                 const QRgb result=alpha ? blended(source,color|0xff000000u,alpha,mode,constrain,stroke.linearBlend) : source;
@@ -334,9 +360,10 @@ QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selectio
                     if (!dest) dest=&destination(surface,key,tile.size());
                     out=reinterpret_cast<QRgb *>(dest->scanLine(line));
                 }
-                if (out[j]!=result) {out[j]=result;dirty|=clip;}
+                if (out[j]!=result) {out[j]=result;changed=true;}
             }
         }
+        if (changed) dirty|=clip;
     }
     return dirty;
 }
@@ -349,7 +376,7 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
     const auto &brush=stroke.brush;
     if (i<0 || i>=stroke.points.size() || surface.edge<=0 || surface.size.isEmpty() ||
         (!selection.isNull() && (selection.size()!=surface.size || selection.format()!=QImage::Format_Alpha8))
-        || !validBrush(brush) || !(stroke.width>0 && stroke.width<=MaxDimension)) return {};
+        || !validBrush(brush) || !(stroke.width>0 && stroke.width<=MaxBrushSize)) return {};
     const auto &a=stroke.points[std::max<qsizetype>(0,i-1)],&z=stroke.points[i];
     const QPointF delta=z.position-a.position;
     const double length=std::hypot(delta.x(),delta.y());
@@ -390,11 +417,12 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
         const auto first=i ? qint64(std::floor(prior/step+1.e-9))+1 : 0;
         const auto last=i ? qint64(std::floor((prior+length)/step+1.e-9)) : 0;
         const double direction=b.follow ? tangent : 0.;
-        const double grainW=std::max(1.,b.grain.width()*b.scale*.01);
-        const double grainH=std::max(1.,b.grain.height()*b.scale*.01);
+        const TextureView tipTexture(b.tip),grainTexture(b.grain);
+        const double grainW=std::max(1.,grainTexture.width*b.scale*.01);
+        const double grainH=std::max(1.,grainTexture.height*b.scale*.01);
         const double contrast=1+b.contrast/(b.contrast>0 ? 50. : 100.);
         const bool hasTip=!b.tip.isNull(),grain=!b.grain.isNull() && b.depth>0;
-        const double aspect=hasTip ? double(b.tip.width())/b.tip.height() : 1.;
+        const double aspect=hasTip ? double(tipTexture.width)/tipTexture.height : 1.;
         for (auto d=first;d<=last;++d) {
             const double t=i ? std::clamp((d*step-prior)/length,0.,1.) : 0;
             const double pressure=stroke.device=="mouse" ? 1. :
@@ -422,8 +450,8 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                 const auto position=copy.map(point);
                 auto fixed=[](double x){return std::round(x*65536.)/65536.;};
                 const QPointF center(fixed(position.x()),fixed(position.y()));
-                const double width=std::max(1.,2*radius*std::min(1.,aspect)*(1+dyn.stretch*.01)*spread);
-                const double height=std::max(1.,2*radius*std::min(1.,1./aspect)*(1-dyn.compression*.01)*spread);
+                const auto extent=tipExtent(2*radius,aspect,dyn);
+                const double width=extent.width(),height=extent.height();
                 const auto u=(copy.map(axis)-zero)/width;
                 const auto v=(copy.map(normal)-zero)/height;
                 const double padding=shaped ? .5*std::hypot(width,height)+1 : (hasTip ? 1.415 : 1.)*radius+1;
@@ -431,7 +459,7 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                 if (bounds.isEmpty() && !wet) continue;
                 auto color=stroke.erase ? QColor(Qt::white) : brushColor(stroke,seed,index);
                 const auto anchor=b.mode==GrainMode::Stroke ? origin+(center-origin)*(b.movement/100.) : QPointF{};
-                const Impression stamp{b,center,u,v,anchor,shaped ? .5*std::min(width,height) : radius,
+                const Impression stamp{b,tipTexture,grainTexture,center,u,v,anchor,shaped ? .5*std::min(width,height) : radius,
                                        grainW,grainH,contrast,hasTip,grain,shaped,limited,feather,opacity,flow};
                 if (wet) {
                     const double tx=std::lerp(a.tiltX,z.tiltX,t),ty=std::lerp(a.tiltY,z.tiltY,t);

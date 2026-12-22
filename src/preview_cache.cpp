@@ -1,5 +1,6 @@
 #include "preview_cache.h"
 #include "composite.h"
+#include <algorithm>
 
 namespace cel {
 namespace {
@@ -17,6 +18,48 @@ void PreviewCache::clear() {
     symbols={};
     state.reset();
     used=0;
+}
+
+void PreviewCache::advanceStroke(quint64 previous,quint64 revision,int row) {
+    // A stroke context never stores completed pages or the active row.
+    // Its isolated filters below the ink are independent of this edit.
+    if (!state) return;
+    if (row<0 || state->playing || state->through || state->strokeRow!=row ||
+        state->revision!=previous || !frames.isEmpty()) {
+        clear();
+        return;
+    }
+    state->revision=revision;
+}
+
+void PreviewCache::seekBackdrop(const Document &doc,int frame,quint64 revision,int row) {
+    if (!state || state->playing || state->through || state->scene!=doc.activeScene ||
+        state->revision!=revision || state->strokeRow!=row || !frames.isEmpty()) {
+        clear();
+        return;
+    }
+    // Keep only isolated, static filters whose source is still the same
+    // held drawing. Some effects (e.g. Line Boil) vary even without keys.
+    for (auto it=patches.begin();it!=patches.end();) {
+        const int index=it.key().first;
+        if (index<=row || index>=doc.layers.size()) {
+            clear();
+            return;
+        }
+        const auto &layer=doc.layers.at(index);
+        const bool held=layer.at(state->editFrame)==layer.at(frame);
+        const bool fixed=std::all_of(layer.effects.cbegin(),layer.effects.cend(),[](const Effect &effect) {
+            if (!effect.enabled) return true;
+            return (effect.type==Fx::Blur || effect.type==Fx::Shadow) && effect.colorKeys.isEmpty() &&
+                   std::none_of(effect.params.cbegin(),effect.params.cend(),[](const Track &p){return !p.keys.isEmpty();});
+        });
+        if (held && fixed) ++it;
+        else {
+            used-=it.value().image.sizeInBytes();
+            it=patches.erase(it);
+        }
+    }
+    state->editFrame=frame;
 }
 
 qint64 PreviewCache::remaining() const {

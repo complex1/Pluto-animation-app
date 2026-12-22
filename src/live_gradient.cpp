@@ -567,7 +567,7 @@ struct LiveGradient::Panel {
         });
         bar=row(widthRow);
         bar->addWidget(new QLabel("Width"),1);
-        width=number(bar,"gradientStrokeWidth","Stroke width",0,4096);
+        width=number(bar,"gradientStrokeWidth","Stroke width",0,MaxBrushSize);
         width->setSuffix(" px");
         connect(width,&QDoubleSpinBox::valueChanged,&ui,[this](double n){
             edit([&](VectorShape &v){v.width=n;});

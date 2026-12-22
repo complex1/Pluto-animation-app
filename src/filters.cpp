@@ -537,6 +537,13 @@ QImage filterImage(const QImage &source,const Effect &fx,int frame,double scale,
     case Fx::Chroma: return chroma(src,fx.colorAt(frame),p(0),p(1),p(2)!=0);
     case Fx::Sharpness: return p(0)>0 ? softened(src,radius(1),true,p(0)*.01) : src;
     case Fx::Halftone: return halftone(src,std::max(1.,p(0)*scale),p(1),p(2),p(3)!=0);
+    case Fx::LineBoil: {
+        // Reuse the displacement field, sampling only whole variations.
+        // Layer-local time keeps the same pose on holds, seeks and exports.
+        const int hold=qRound(p(2)),variants=qRound(p(3));
+        const auto pose=Evolution::at(std::floor(double(frame)/hold),variants);
+        return turbulence(src,p(1)*scale,p(0)*scale,{},2,qRound(p(4)),pose);
+    }
     case Fx::Turbulence: {
         const int mode=qRound(p(9));
         Evolution evolution;

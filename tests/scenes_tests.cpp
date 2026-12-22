@@ -289,12 +289,12 @@ void importBudget() {
     auto doc = Document::create(false, {1,1});
     doc.layers.clear();
     int unique = 0;
-    while (unique < 2049) {
+    while (unique <= MaxObjects) {
         Layer layer{doc.nextId++, "Tiles", true, false, {}};
-        for (int i = 0; i < Frames && unique < 2049; ++i) {
+        for (int i = 0; i < Frames && unique <= MaxObjects; ++i) {
             auto pose = doc.blankDrawing(i, i+1);
             pose.artwork.clear();
-            while (pose.artwork.size() < MaxLayers && unique < 2049) {
+            while (pose.artwork.size() < MaxLayers && unique <= MaxObjects) {
                 Artwork art;
                 art.pixels.size = doc.size;
                 QImage image(doc.size, QImage::Format_ARGB32_Premultiplied);
@@ -307,9 +307,55 @@ void importBudget() {
         doc.layers.append(layer);
     }
     QString message;
-    CHECK(doc.valid() && !fitsStorage(doc, message) && message.contains("2048"));
+    CHECK(doc.valid() && !fitsStorage(doc, message) && message.contains(QString::number(MaxObjects)));
     doc.layers.last().drawings.last().artwork.last() = doc.layers.first().drawings.first().artwork.first();
     CHECK(fitsStorage(doc, message) && message.isEmpty());
+}
+
+void largeRevision(const QDir &folder) {
+    // Exercise the old reader boundary without allocating a 4K scene.
+    constexpr int limit=2048;
+    Project project{Document::create(false,{1,1},24,"Dense",limit+1),{},0};
+    auto &doc=project.doc;
+    auto &drawings=doc.layers.first().drawings;
+    drawings.clear();
+    for (int f=0;f<=limit;++f) {
+        auto pose=doc.blankDrawing(f,f+1);
+        QImage tile(doc.size,QImage::Format_ARGB32_Premultiplied);
+        tile.fill(0xff000000u+quint32(f%limit));
+        pose.artwork.first().pixels.tiles.insert(0,tile);
+        drawings.append(pose);
+    }
+    QString message;
+    const auto path=folder.filePath("manifest.json");
+    CHECK(save(folder.path(),project,message));
+    auto header=QJsonDocument::fromJson(read(path)).object();
+    // Two independently allocated tiles have identical pixels.
+    CHECK(header["schema"].toInt()==16 && !header.contains("baseSchema"));
+
+    drawings.last().artwork.first().pixels.tiles[0].fill(0xff000000u+limit);
+    CHECK(save(folder.path(),project,message));
+    const auto current=read(path);
+    header=QJsonDocument::fromJson(current).object();
+    CHECK(header["schema"].toInt()==21 && header["baseSchema"].toInt()==16);
+    const auto loaded=load(folder.path(),message);
+    CHECK(loaded && !loaded->recovered && loaded->revision==2);
+    CHECK(loaded->doc.image(limit)==doc.image(limit) && loaded->doc.image(limit)!=doc.image(0));
+
+    // An unsupported format must never reopen the stale first revision.
+    header["baseSchema"]=22;
+    write(path,QJsonDocument(header).toJson(QJsonDocument::Compact));
+    CHECK(!load(folder.path(),message) && message.contains("Unsupported"));
+    write(path,current);
+
+    drawings.removeLast();
+    CHECK(save(folder.path(),project,message));
+    header=QJsonDocument::fromJson(read(path)).object();
+    CHECK(header["schema"].toInt()==16 && !header.contains("baseSchema"));
+    write(path,"{");
+    const auto recovered=load(folder.path(),message);
+    CHECK(recovered && recovered->recovered && recovered->revision==2);
+    CHECK(recovered->doc.image(limit)==loaded->doc.image(limit));
 }
 
 void schemaTwo(const QDir &folder) {
@@ -390,6 +436,7 @@ int main(int argc, char **argv) {
         CHECK(folder.isValid());
         editing();
         importBudget();
+        largeRevision(QDir(folder.filePath("Dense.celproj")));
         motionBudget();
         ranges();
         storage(QDir(folder.filePath("Three scenes.celproj")));

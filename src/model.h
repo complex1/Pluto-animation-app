@@ -1,4 +1,5 @@
 #pragma once
+#include "canvas_limits.h"
 #include "motion.h"
 #include "spacing.h"
 #include "references.h"
@@ -27,10 +28,6 @@ inline constexpr int MaxVideoBytes=256*1024*1024, MaxVideoFrames=4320;
 inline constexpr int MaxFps = 36;
 inline constexpr int MaxFrames = 100000;
 inline constexpr int MaxDimension = 4096, MaxLayers = 32, TileEdge = 256;
-// Drawing space may span several camera widths. Bound the total area for
-// editing operations that require a contiguous image (such as flood fill).
-inline constexpr int MaxCanvasDimension=16384;
-inline constexpr qint64 MaxCanvasPixels=32ll*1024*1024;
 inline constexpr int MaxScenes = 32, SampleRate = 44100, MaxClipSamples = SampleRate * 120;
 inline constexpr int MaxAudioAssets=64, MaxAssetFolders=64;
 inline constexpr int MaxSymbols = 32, MaxMarkers = 256;

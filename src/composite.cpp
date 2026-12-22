@@ -469,7 +469,7 @@ void compositeTimeline(QPainter &p, const Document &doc, int frame, const QTrans
         auto &row=rows[i];
         auto &pose=poses[i];
         if (pose.local<0 || !std::any_of(row.effects.cbegin(),row.effects.cend(),
-            [](const Effect &e){return e.enabled && e.type<=Fx::Warp;})) continue;
+            [](const Effect &e){return e.enabled && spatialEffect(e.type);})) continue;
         const auto isolateGroup=[&] {
             if (!row.stack.group) return;
             if (row.stack.blend==Blend::PassThrough) row.stack.blend=Blend::Normal;
@@ -493,7 +493,7 @@ void compositeTimeline(QPainter &p, const Document &doc, int frame, const QTrans
         }
         isolateGroup();
         for (const auto &fx : std::as_const(row.effects)) {
-            if (!fx.enabled || fx.type>Fx::Warp) continue;
+            if (!fx.enabled || !spatialEffect(fx.type)) continue;
             if (fx.type==Fx::Perspective || fx.type==Fx::Warp) image=distortImage(image,fx,pose.local);
             else image=filterImage(image,fx,pose.local,scale,pose.matrix,doc.fps);
         }

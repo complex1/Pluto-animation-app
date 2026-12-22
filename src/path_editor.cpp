@@ -1,4 +1,5 @@
 #include "path_editor.h"
+#include "brush.h"
 #include <QtWidgets>
 #include <algorithm>
 #include <cmath>
@@ -969,11 +970,11 @@ QComboBox *combo(QString name,QStringList items) {
     box->addItems(items);
     return box;
 }
-QDoubleSpinBox *measure(QString name) {
+QDoubleSpinBox *measure(QString name,double maximum=4096) {
     auto *input=new QDoubleSpinBox;
     input->setAccessibleName(name);
     input->setObjectName(name);
-    input->setRange(0,4096);
+    input->setRange(0,maximum);
     input->setKeyboardTracking(false);
     input->setSuffix(" px");
     input->setDecimals(2);
@@ -1110,7 +1111,7 @@ bool editPaths(QWidget *parent,VectorArt &art,QSize page,const QImage &backdrop,
     auto *fill=button("Fill","pathFill");
     auto *stroke=button("Stroke","pathStroke");
     auto *none=button("Off","pathNoStroke","Remove the outline");
-    auto *width=measure("pathWidth");
+    auto *width=measure("pathWidth",MaxBrushSize);
     auto *cap=combo("pathCap",{"Round","Flat","Square"});
     auto *join=combo("pathJoin",{"Round","Bevel","Miter"});
     form->addRow("Fill",kind);

@@ -245,6 +245,69 @@ void artwork() {
           a.s.drawing()->artwork.size()==2);
 }
 
+void layerCommands() {
+    Inspector a;
+    int transformed=-1,edited=-1;
+    a.pane.transformGroup=[&]{transformed=a.s.target.row;};
+    a.pane.editSymbol=[&]{edited=a.s.target.row;};
+    auto close=[] {
+        if (auto *m=QApplication::activePopupWidget()) m->close();
+        QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    };
+    auto timeline=[&](int row) {
+        a.pane.showTimelineMenu(row,{12,10});
+        QApplication::processEvents();
+        return a.get<QMenu>("timelineLayerMenu");
+    };
+    auto *group=timeline(1);
+    CHECK(!group->findChild<QAction *>("timelineLayerRasterize")->isEnabled()); // Locked child.
+    auto *command=group->findChild<QAction *>("timelineLayerTransformGroup");
+    CHECK(command->isVisible() && command->isEnabled());
+    command->trigger();
+    CHECK(transformed==1 && !a.s.dirty());
+    close();
+    a.doc.layers[3].locked=false;
+    a.pane.sync();
+    a.click("layerMore");
+    CHECK(a.get<QAction>("layerTransformGroup")->isVisible());
+    auto *raster=a.get<QAction>("layerRasterize");
+    CHECK(raster->isEnabled() && raster->text()=="Rasterize group");
+    raster->trigger();
+    close();
+    CHECK(!a.s.row().stack.group && a.doc.layers.size()==3 && a.s.row().name=="Sky");
+    a.undo();
+    a.click("layerGroup");
+    CHECK(a.get<QAction>("groupMenuRasterize")->isEnabled());
+    close();
+    auto *merge=timeline(0)->findChild<QAction *>("timelineLayerMergeDown");
+    CHECK(merge->isEnabled());
+    merge->trigger();
+    close();
+    CHECK(a.s.target.row==0 && a.doc.layers.size()==2 && a.s.row().name=="Sky");
+    a.undo();
+
+    a.s.select({0,12,0});
+    a.pane.sync();
+    a.click("layerArtwork");
+    a.click("layerMore");
+    CHECK(!a.get<QAction>("layerEditSymbol")->isVisible() && !a.get<QAction>("layerTransformGroup")->isVisible());
+    a.get<QAction>("layerMergeDown")->trigger();
+    close();
+    CHECK(a.s.drawing()->artwork.size()==1 && a.s.artwork()->name=="Foam" && a.doc.layers.size()==5);
+    a.undo();
+
+    const auto leaf=Document::create(false,a.doc.size,24,"Actor",2);
+    a.doc.symbols={{"leaf",leaf,a.doc.size,24}};
+    a.doc.layers.last().drawings.clear();
+    a.doc.layers.last().instance.source="leaf";
+    CHECK(a.doc.valid());
+    auto *symbol=timeline(4)->findChild<QAction *>("timelineLayerEditSymbol");
+    CHECK(symbol->isEnabled() && symbol->isVisible());
+    symbol->trigger();
+    close();
+    CHECK(edited==4 && a.s.target.row==4 && !a.s.dirty());
+}
+
 void reorder() {
     Inspector a;
     a.drag(a.tree->topLevelItem(0),a.tree->topLevelItem(1),0);
@@ -327,6 +390,7 @@ int main(int argc,char **argv) {
         levels();
         compositing();
         artwork();
+        layerCommands();
         reorder();
         thumbnails();
         return 0;

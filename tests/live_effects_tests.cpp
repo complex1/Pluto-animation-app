@@ -99,6 +99,49 @@ void previewAndKeys() {
     CHECK(a.fx().params[1].keys[23].ease==Ease::Hold);
 }
 
+void lineBoil() {
+    Studio a;
+    const auto &doc=a.s.project.doc;
+    QImage ink(doc.size,QImage::Format_ARGB32_Premultiplied);
+    ink.fill(Qt::transparent);
+    QPainter p(&ink);
+    p.setPen(QPen(Qt::black,4));
+    p.drawEllipse(40,30,240,140);
+    p.end();
+    a.s.pixels().importImage(ink);
+    const auto tiles=a.s.pixels().tiles;
+    const auto original=doc.image(11);
+    a.add("LineBoil");
+    CHECK(a.fx().type==Fx::LineBoil && a.fx().name=="Line Boil");
+    CHECK(a.get<QDoubleSpinBox>("fxValue2")->value()==2 && a.get<QDoubleSpinBox>("fxValue3")->value()==3);
+    a.capture("line-boil");
+
+    // A single held drawing animates immediately, without effect keys.
+    const auto first=doc.image(0),second=doc.image(2),third=doc.image(4);
+    CHECK(effectFrames(a.s.row().effects).isEmpty() && first!=original);
+    CHECK(first!=second && first!=third && second!=third);
+    CHECK(doc.image(1)==first && doc.image(3)==second && doc.image(5)==third);
+    CHECK(doc.image(6)==first && doc.image(11)==third);
+
+    auto *amount=a.get<QSlider>("fxSlider0");
+    const int start=a.commits;
+    amount->setSliderDown(true);
+    amount->setValue(0);
+    CHECK(a.preview && a.preview->image(11)==original && doc.image(11)==third);
+    amount->setSliderDown(false);
+    CHECK(!a.preview && a.commits==start+1 && doc.image(11)==original);
+    CHECK(a.fx().params[0].keys.contains(11) && doc.image(0)==first);
+    CHECK(a.s.history(true));
+    a.panel.sync();
+    CHECK(a.fx().params[0].keys.isEmpty() && doc.image(11)==third);
+
+    a.panel.setAutoKey(false);
+    a.get<QDoubleSpinBox>("fxValue2")->setValue(3);
+    a.get<QDoubleSpinBox>("fxValue3")->setValue(2);
+    CHECK(doc.image(2)==doc.image(0) && doc.image(3)!=doc.image(0) && doc.image(6)==doc.image(0));
+    CHECK(a.s.row().drawings.size()==1 && a.s.pixels().tiles==tiles);
+}
+
 void stackAndColor() {
     Studio a;
     a.add("Blur");
@@ -173,7 +216,8 @@ void catalog() {
     Studio a;
     const QStringList entries{"Blur","Adjustments","Pixelate","Chroma","Sharpness",
         "Halftone","Turbulence","Stroke","Shadow","Perspective","Warp","Noise",
-        "Orient","Spin","Parallax"};
+        "Orient","Spin","Parallax","LineBoil"};
+    CHECK(entries.size()==int(Fx::Count));
     for (int i=0;i<entries.size();++i) {
         a.add(entries[i]);
         CHECK(a.panel.index()==i && int(a.fx().type)==i);
@@ -183,6 +227,8 @@ void catalog() {
         a.seek(11);
     }
     CHECK(a.s.project.doc.valid());
+    CHECK(!a.get<QPushButton>("fxDuplicate")->isEnabled());
+    a.click("fxDelete");
     a.click("fxDuplicate");
     CHECK(a.s.row().effects.size()==MaxEffects && !a.get<QPushButton>("fxDuplicate")->isEnabled());
 }
@@ -192,6 +238,7 @@ int main(int argc,char **argv) {
     app.setStyle("Fusion");
     try {
         previewAndKeys();
+        lineBoil();
         stackAndColor();
         sourceFrames();
         catalog();

@@ -117,6 +117,53 @@ void duration() {
     a.checkLayout();
 }
 
+void rate() {
+    Studio a;
+    auto *keep=a.get<QCheckBox>("KeepDuration");
+    auto *summary=a.get<QLabel>("Summary");
+    auto *apply=a.get<QPushButton>("Apply");
+    a.inputs.open(Mode::Duration,0,48,48,24,{});
+    CHECK(!keep->isVisible());
+    a.inputs.openRate(48,24,true,3);
+    a.checkLayout();
+    CHECK(a.inputs.mode()==Mode::Rate && a.first()->value()==24 && a.first()->suffix()==" fps");
+    CHECK(a.first()->minimum()==1 && a.first()->maximum()==MaxFps);
+    CHECK(keep->isChecked() && keep->isVisible() && !a.get<QCheckBox>("Holds")->isVisible());
+    CHECK(!a.get<QDoubleSpinBox>("Seconds")->isVisible() && a.get<QLabel>("Title")->text()=="All 3 scenes");
+    a.type(a.first(),"12");
+    CHECK(!a.submissions && summary->text().contains("24 f") && summary->text().contains("2.000 s"));
+    a.key(a.first(),Qt::Key_Return);
+    CHECK(a.frames==12 && a.continued && a.submissions==1);
+    keep->click();
+    CHECK(summary->text().contains("48 f") && summary->text().contains("4.000 s"));
+    CHECK(summary->text().contains("Audio may drift"));
+    a.click("Apply");
+    CHECK(a.frames==12 && !a.continued && a.submissions==2);
+    a.inputs.openRate(49,24,false,1);
+    a.first()->setValue(12);
+    CHECK(keep->isChecked() && summary->text().contains("25 f") && summary->text().contains("Rounded"));
+    CHECK(!summary->text().contains("Audio") && !summary->text().contains("This scene"));
+    a.key(a.first(),Qt::Key_Escape);
+    CHECK(a.cancelled==1 && a.submissions==2);
+    a.inputs.openRate(1,MaxFps,false,1);
+    a.first()->setValue(1);
+    CHECK(summary->text().contains("1 f") && summary->text().contains("1.000 s"));
+    a.inputs.openRate(MaxFrames,1,true,MaxScenes);
+    a.first()->setValue(MaxFps);
+    a.checkLayout();
+    CHECK(!apply->isEnabled() && summary->text().contains(QString::number(MaxFrames)));
+    a.key(a.first(),Qt::Key_Return);
+    CHECK(a.submissions==2);
+    keep->click();
+    CHECK(apply->isEnabled());
+    keep->click();
+    a.inputs.open(Mode::Jump,9,48,48,24,{});
+    a.checkLayout();
+    CHECK(apply->isEnabled() && !keep->isVisible() && a.first()->suffix().isEmpty());
+    a.click("Apply");
+    CHECK(a.submissions==3 && a.frames==10 && !a.continued);
+}
+
 void loop() {
     Studio a;
     a.inputs.open(Mode::Loop,19,100,72,24,{9,60,true});
@@ -176,6 +223,7 @@ int main(int argc,char **argv) {
     try {
         jump();
         duration();
+        rate();
         loop();
         offsets();
         return 0;

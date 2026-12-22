@@ -1,5 +1,8 @@
 #include "canvas.h"
+#include "figure_paint.h"
+#include "brush_tip.h"
 #include "canvas_inspector.h"
+#include "composite.h"
 #include "spacing_paint.h"
 #include "rig.h"
 #include "effect_preview.h"
@@ -37,6 +40,11 @@ Canvas::Canvas(Session &session) : guide(session.project.doc.guide),symmetry(ses
     shapeTimer.setSingleShot(true);
     shapeTimer.setTimerType(Qt::PreciseTimer);
     connect(&shapeTimer,&QTimer::timeout,this,[this]{recognizeNow();});
+    figureTexture.setSingleShot(true);
+    connect(&figureTexture,&QTimer::timeout,this,[this]{
+        if (currentFigure()) previewFigure();
+        else cancelFigure();
+    });
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMinimumSize(320, 220);
     setAcceptDrops(true);
@@ -105,6 +113,7 @@ bool Canvas::configureFill() {
     mode->setCurrentIndex(int(fillOptions.mode));
     form.addRow("Apply", mode);
     auto *threshold = integerField(form, "Threshold", fillOptions.threshold, 255);
+    threshold->setObjectName("fillSettingsThreshold");
     auto *gap = integerField(form, "Close gaps up to", fillOptions.closeGap, 16);
     auto *expand = integerField(form, "Expand", fillOptions.expand, 32);
     auto *feather = integerField(form, "Soften edges", fillOptions.feather, 16);
@@ -333,7 +342,7 @@ void Canvas::resizeEvent(QResizeEvent *event) {
 
 bool Canvas::acceptsNavigation() const {
     return !playing && !cameraPreview && onions.flipFrame<0 && traceImage.isNull() &&
-           !panning && !pendingStroke && !selecting && !filling && !picker.active() &&
+           !panning && !pendingStroke && !figureActive() && !selecting && !filling && !picker.active() &&
            !inspecting && !effectDrag && !rulerDrag && !handles.dragging() &&
            (adjustment ? !adjustment->dragging() : !tracing);
 }
@@ -443,13 +452,23 @@ void Canvas::updateCursor() {
         setCursor(panning ? Qt::ClosedHandCursor : Qt::OpenHandCursor);
         return;
     }
-    if (tool == Tool::Picker || tool == Tool::Fill || tool == Tool::Select) {
+    if (tool == Tool::Picker || tool == Tool::Fill || tool == Tool::Select || tool == Tool::Figure) {
         setCursor(Qt::CrossCursor);
         return;
     }
     const auto map = artworkTransform();
-    const double span = brushSize() * std::max(std::hypot(map.m11(), map.m21()), std::hypot(map.m12(), map.m22()));
-    if (span < 5 || span > 100) {
+    const QTransform linear(map.m11(),map.m12(),map.m21(),map.m22(),0.,0.);
+    QPainterPath tip;
+    const bool flat=brush.tip==rectangleTip() && !s.project.doc.layers.isEmpty() && !s.row().vectorArt;
+    if (flat) {
+        const auto extent=tipExtent(brushSize(),double(brush.tip.width())/brush.tip.height(),brush.dynamics);
+        tip.addRect(-extent.width()/2.,-extent.height()/2.,extent.width(),extent.height());
+        tip=QTransform().rotate(brush.angle).map(tip);
+    } else tip.addEllipse(QPointF(),brushSize()/2.,brushSize()/2.);
+    const auto outline=linear.map(tip);
+    const auto bounds=outline.boundingRect();
+    const double span=std::max(bounds.width(),bounds.height());
+    if (span < 5 || span > (flat ? 160 : 100)) {
         setCursor(Qt::CrossCursor);
         return;
     }
@@ -458,12 +477,6 @@ void Canvas::updateCursor() {
     cursor.fill(Qt::transparent);
     QPainter p(&cursor);
     p.setRenderHint(QPainter::Antialiasing);
-    // Draw the actual screen footprint, including nested non-uniform scales.
-    QPainterPath circle;
-    const double r = brushSize() / 2.;
-    circle.addEllipse(QPointF(), r, r);
-    const QTransform linear(map.m11(), map.m12(), map.m21(), map.m22(), 0., 0.);
-    const auto outline = linear.map(circle);
     p.translate(cursor.width() / 2., cursor.height() / 2.);
     for (const auto &pen : {QPen(Qt::white, 2.5), QPen(Qt::black, 1)}) {
         p.setPen(pen);
@@ -473,12 +486,11 @@ void Canvas::updateCursor() {
     setCursor(QCursor(cursor));
 }
 
-namespace {
 // Conjugate each stage transform into the layer's coordinate system once
 // per stroke. Zoom, viewport flips and parent transforms stay out of the trace.
-QVector<QTransform> strokeCopies(const Session &s,const Symmetry &settings,bool bypass) {
-    const auto doc=bypass ? withoutEffects(s.project.doc) : s.project.doc;
-    auto copies=symmetryTransforms(settings,doc.size);
+QVector<QTransform> Canvas::drawingCopies() const {
+    const auto doc=bypassEffects ? withoutEffects(s.project.doc) : s.project.doc;
+    auto copies=symmetryTransforms(symmetry,doc.size);
     if (copies.size()>1) {
         const auto world=worldTransform(doc,doc.size,s.target.row,s.target.frame);
         bool ok=false;
@@ -488,7 +500,7 @@ QVector<QTransform> strokeCopies(const Session &s,const Symmetry &settings,bool 
     }
     return copies;
 }
-Stroke mappedStroke(Stroke stroke,const QTransform &t) {
+static Stroke mappedStroke(Stroke stroke,const QTransform &t) {
     if (!t.isIdentity()) for (auto &sample : stroke.points) sample.position=t.map(sample.position);
     return stroke;
 }
@@ -516,6 +528,7 @@ QRect stampCopies(Surface &surface,const Stroke &stroke,const QVector<QTransform
     }
     return dirty;
 }
+namespace {
 EraseResult eraseLayer(Layer &layer,const Stroke &stroke,bool whole,int frame,QString &error) {
     if (layer.morph.isEmpty()) return erasePaths(*layer.vectorArt,stroke,whole);
     // Work on the displayed pose for hit testing. A cut on a static path
@@ -804,6 +817,7 @@ bool Canvas::inspectPointer(bool start,bool end,bool pen,QPointF point,Qt::Keybo
 }
 
 void Canvas::finish() {
+    cancelFigure();
     if (inspecting || sampleReceiver) cancelInspectorGesture();
     cancelEffectDrag();
     cancelRulerDrag();
@@ -833,6 +847,10 @@ void Canvas::finish() {
 }
 
 bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::KeyboardModifiers modifiers) {
+    if (tool==Tool::Figure) {
+        figureEvent(start,stop,pen,point,modifiers);
+        return true;
+    }
     if (tool != Tool::Select && tool != Tool::Fill) return false;
     if (start && !canEditPixels(point)) return true;
     if (tool==Tool::Select) {
@@ -907,9 +925,38 @@ bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::Keyboar
     return true;
 }
 
+// A plain ink layer over independently filtered raster layers still
+// changes only the stamped pixels. Keep the conservative redraw path for
+// transformed artwork, masks, groups, animated parents and effects on ink.
+static bool filteredBackdrop(const Document &doc,int ink) {
+    bool found=false;
+    for (int i=0;i<doc.layers.size();++i) {
+        const auto &row=doc.layers.at(i);
+        if (row.special() || row.stack!=Stack{} || row.parentId || row.skeleton || row.mesh ||
+            row.playback || !row.motion.empty() || !row.parentOffset.isIdentity()) return false;
+        if (row.effects.isEmpty()) continue;
+        if (i<=ink) return false;
+        for (const auto &fx:row.effects)
+            if (fx.enabled && spatialEffect(fx.type)) found=true;
+    }
+    return found;
+}
+
+void Canvas::releasePreviews(bool seeking) {
+    if (seeking && !motion && !fx.active && !inspector && !activePreview() &&
+        filteredBackdrop(s.project.doc,s.target.row))
+        previews.seekBackdrop(s.project.doc,s.target.frame,s.version,s.target.row);
+    else previews.clear();
+}
+
 void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, double pressure,
                     double tx, double ty, std::optional<double> rotation, bool eraser) {
     if (start && !canEditPixels(pt)) return;
+    const bool wasPlaying=playing;
+    const auto previousVersion=s.version;
+    // A masked or textured stroke can create its cel on the first move
+    // that leaves a mark, later than the initial press.
+    const bool existing=(!start && !pendingStroke) || s.drawing();
     const auto transform = artworkTransform();
     auto pos = transform.inverted().map(pt);
     if (start) {
@@ -950,7 +997,7 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         priorInk.reset();
         if (shapeAssist && !strokeRuler && !curvedGuideStroke() && !erase && !vectorDrawing)
             priorInk=s.artwork() ? s.artwork()->pixels : Surface{TileEdge,{},s.project.doc.size};
-        copies=strokeCopies(s,symmetry,bypassEffects);
+        copies=drawingCopies();
         tracing = !pendingStroke;
         tablet = pen;
         QColor paint = color;
@@ -1061,8 +1108,18 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         const auto area = transform.mapRect(QRectF(dirty).adjusted(-1, -1, 1, 1));
         update(area.intersected(QRectF(rect())).toAlignedRect().adjusted(-2, -2, 2, 2));
     }
-    if (start || (!tracing && !pendingStroke)) changed();
-    else monitor();
+    if (start || (!tracing && !pendingStroke)) {
+        // A shifted copy of the current held drawing can be visible elsewhere.
+        // Filters, rigs and tool overlays can also affect pixels outside the dab.
+        const bool shifted=onion && (!onions.before.registration.isIdentity() ||
+                                     !onions.after.registration.isIdentity());
+        if (pixelsChanged && existing && !wasPlaying && !shifted && !fx.active &&
+            !motion && !inspector && !shapePreview && !adjustment && !restArtwork &&
+            (!needsTimeline(s.project.doc.layers) || filteredBackdrop(s.project.doc,s.target.row))) {
+            if (previousVersion!=s.version) previews.advanceStroke(previousVersion,s.version,s.target.row);
+            pixelsChanged();
+        } else changed();
+    } else monitor();
 }
 
 QImage Canvas::sampleLayer(const FillOptions &options) const {
@@ -1176,6 +1233,7 @@ void Canvas::mousePressEvent(QMouseEvent *event) {
         shapePointer(true,false,false,event->position(),event->modifiers(),event->timestamp(),1)) return;
     if (tracing || pendingStroke || selecting || filling) return;
     if (handles.dragging() || picker.active()) return;
+    if (figureActive() && event->button()==Qt::RightButton) {cancelFigure();return;}
     if (polygonActive() && event->button()==Qt::RightButton) {removeCorner();return;}
     if (event->button()==Qt::LeftButton && inspectPointer(true,false,false,event->position(),event->modifiers())) return;
     if (effectInput() && event->button()==Qt::LeftButton) {
@@ -1187,7 +1245,7 @@ void Canvas::mousePressEvent(QMouseEvent *event) {
     } else if (event->button() == Qt::LeftButton && tool == Tool::Hand) {
         panEvent(true,false,false,event->position());
     } else if (event->button() == Qt::LeftButton) {
-        if (tool == Tool::Picker || (tool != Tool::Select && event->modifiers().testFlag(Qt::AltModifier)))
+        if (tool == Tool::Picker || (!figureActive() && tool != Tool::Select && event->modifiers().testFlag(Qt::AltModifier)))
             beginPick(event->position(),false,event->modifiers());
         else if (!gesture(true, false, false, event->position(), event->modifiers()))
             sample(true, false, false, event->timestamp(), event->position(), 1);
@@ -1211,7 +1269,7 @@ void Canvas::mouseMoveEvent(QMouseEvent *event) {
     } else if (polygonActive()) {
         polygonHover=event->position();
         update();
-    } else if (event->buttons() & Qt::LeftButton) {
+    } else if (bendingArc() || (event->buttons() & Qt::LeftButton)) {
         if (!gesture(false, false, false, event->position(), event->modifiers()))
             sample(false, false, false, event->timestamp(), event->position(), 1);
     }
@@ -1262,7 +1320,7 @@ void Canvas::tabletEvent(QTabletEvent *event) {
         movePick(event->position(),true,stop);
         return;
     }
-    if (start && (tool == Tool::Picker || (tool != Tool::Select && event->modifiers().testFlag(Qt::AltModifier)))) {
+    if (start && (tool == Tool::Picker || (!figureActive() && tool != Tool::Select && event->modifiers().testFlag(Qt::AltModifier)))) {
         beginPick(event->position(),true,event->modifiers());
         return;
     }
@@ -1273,12 +1331,23 @@ void Canvas::tabletEvent(QTabletEvent *event) {
 }
 
 void Canvas::focusOutEvent(QFocusEvent *) {
-    const bool interrupted=selectingPixels();
+    const bool interrupted=selectingPixels() || filling;
     finish();
     if (interrupted && changed) changed();
 }
 
 void Canvas::keyPressEvent(QKeyEvent *event) {
+    if (figureActive()) {
+        if (event->key()==Qt::Key_Escape || event->key()==Qt::Key_Backspace ||
+            event->key()==Qt::Key_Delete || event->matches(QKeySequence::Undo)) {
+            cancelFigure();
+            return;
+        }
+        if (event->key()==Qt::Key_Return || event->key()==Qt::Key_Enter) {
+            if (bendingArc()) commitFigure();
+            return;
+        }
+    }
     if (event->key()==Qt::Key_Escape && cancelInspectorGesture()) return;
     if (!drawingWithDrawer && inspector && !inspector->allowsDrawing()) {
         if (!readOnlyPreview() && inspector->keyPress(event->key(),event->modifiers())) return;
@@ -1582,10 +1651,17 @@ void Canvas::paintGhosts(QPainter &painter,const Document &doc,int row,int direc
     auto &ghostLayer=isolated.layers.first();
     ghostLayer.stack={};
     ghostLayer.motion={};
-    ghostLayer.effects.removeIf([](const Effect &fx){return fx.type>=Fx::Noise;});
+    ghostLayer.effects.removeIf([](const Effect &fx){return !spatialEffect(fx.type);});
     ghostLayer.parentId=0;
+    // A pen move can damage only a few pixels of a full-stage drawing.
+    // Limit the scratch image and tint to that area, keeping a sampling
+    // border for smooth scaling. Filters still evaluate in stage space.
+    const auto damage=compositorBounds(painter,doc.size);
+    if (damage.isEmpty()) return;
     const QRect visible=painter.transform().inverted().mapRect(QRectF(rect()))
-        .intersected(QRectF({},doc.size)).toAlignedRect();
+        .intersected(QRectF({},doc.size)).toAlignedRect()
+        .intersected(damage.adjusted(-2,-2,2,2));
+    if (visible.isEmpty()) return;
     painter.save();
     // Farthest first ensures the nearest guide stays legible on overlaps.
     for (int i=int(refs.size())-1;i>=0;--i) {
@@ -1669,7 +1745,8 @@ const Document *Canvas::activePreview() const {
 }
 
 Document Canvas::previewDocument(const Document *preview) const {
-    const auto &base = preview ? *preview : shapePreview ? *shapePreview : fillPreview ? *fillPreview : s.project.doc;
+    const auto &base = preview ? *preview : figure && figure->preview ? *figure->preview :
+                       shapePreview ? *shapePreview : fillPreview ? *fillPreview : s.project.doc;
     auto doc=bypassEffects ? withoutEffects(base) : base;
     if (inspector && !playing && !cameraPreview) {
         const int rig=inspector->restRig();
@@ -1704,15 +1781,21 @@ void Canvas::paintVectorDraft(QPainter &p,const Document &doc) const {
 void Canvas::renderScene(QPainter &p,const Document &doc,bool through,bool references) const {
     // Draft documents and transient tool states may change many times inside
     // one undo step. Never let their pixels become a reusable scene frame.
-    if ((!playing && !tracing && !manualScale) ||
+    // Prime the lower filters on the first view. Use the same partial
+    // cache for idle canvas, Navigator, pen-down and release. Ordinary
+    // non-pixel editor refreshes still explicitly release the cache.
+    const bool backdrop=!playing && !tracing && !through && pixelsChanged && !motion &&
+                        !fx.active && filteredBackdrop(doc,s.target.row);
+    if ((!playing && !tracing && !manualScale && !backdrop) ||
         bypassEffects || restArtwork || (inspector && !playing && !cameraPreview) || activePreview() ||
-        shapePreview || fillPreview || adjustment || pendingStroke || vectorDrawing) {
+        figureActive() || shapePreview || fillPreview || adjustment || pendingStroke || vectorDrawing) {
         if (previews.bytes()) previews.clear();
         if (through) doc.render(p,s.target.frame,references);
         else doc.renderStage(p,s.target.frame,references);
         return;
     }
-    previews.render(p,doc,s.target.frame,s.version,through,references,playing,tracing ? s.target.row : -1);
+    previews.render(p,doc,s.target.frame,s.version,through,references,playing,
+                    tracing || backdrop ? s.target.row : -1);
 }
 
 // Render directly into the thumbnail in stage coordinates. The workspace
@@ -1855,6 +1938,7 @@ void Canvas::paintEvent(QPaintEvent *) {
     if (wand) wandPreview.paintOverlay(p,QColor("#1269b9"));
     else if (hasSelection() && !(inspector && inspector->transformsPixels())) selection.paintOverlay(p);
     if (adjustment) adjustment->paint(p,artworkTransform());
+    if (figureActive()) paintFigureGuides(p);
     if (polygonActive()) paintPolygon(p);
     if (selecting && !wand) {
         const auto hint = operation == SelectionOptions::Operation::Subtract ?

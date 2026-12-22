@@ -18,9 +18,10 @@ constexpr Legacy legacy[]={
     {Fx::Shadow,5,0}, {Fx::Perspective,8}, {Fx::Warp,32}, {Fx::Noise,6},
     {Fx::Orient,1,0}, {Fx::Spin,2,2}, {Fx::Parallax,2}
 };
-static_assert(std::size(legacy)==int(Fx::Count));
+static_assert(std::size(legacy)==int(Fx::Parallax)+1);
 
 void migration() {
+    CHECK(!decodeEffects(encodeEffects({makeEffect(Fx::LineBoil)}),15));
     Effects expected;
     QJsonArray old;
     for (const auto &[kind,count,mode]:legacy) {

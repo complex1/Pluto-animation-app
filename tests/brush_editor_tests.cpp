@@ -1,5 +1,6 @@
 #include "brush_editor.h"
 #include "brush_library.h"
+#include "model.h"
 #include <QtWidgets>
 #include <iostream>
 #include <type_traits>
@@ -201,6 +202,143 @@ void newBrush() {
         ui.click("brushDelete");
         library->setCurrentRow(0);
     }));
+}
+
+void sizeLimits(const QDir &dir) {
+    Trial trial;
+    CHECK(trial.visit([&](Controls ui){
+        auto *low=ui.get<QSpinBox>("brushMinSize");
+        auto *high=ui.get<QSpinBox>("brushMaxSize");
+        auto *width=ui.get<QDoubleSpinBox>("brushWidth");
+        auto *slider=ui.get<QSlider>("brushWidthSlider");
+        auto *list=ui.get<QListWidget>("brushPresets");
+        ui.click("brushNew");
+        ui.get<QLineEdit>("brushName")->setText("Marker");
+        CHECK(low->value()==1 && high->value()==128);
+        CHECK(low->maximum()==MaxBrushSize && high->maximum()==MaxBrushSize);
+        high->setValue(MaxBrushSize);
+        low->setValue(512);
+        CHECK(width->value()==512 && slider->minimum()==512 && slider->maximum()==MaxBrushSize);
+        width->setValue(MaxBrushSize);
+        CHECK(slider->value()==MaxBrushSize);
+        CHECK(!ui.get<QWidget>("brushPreview")->grab().isNull());
+        ui.draw();
+        ui.click("brushReset");
+        CHECK(width->value()==16 && low->value()==1 && high->value()==128);
+        low->setValue(40);
+        CHECK(width->value()==40 && width->minimum()==40 && slider->minimum()==40);
+        high->setValue(24);
+        CHECK(low->value()==24 && width->value()==24 && slider->maximum()==24);
+        low->setValue(28);
+        CHECK(high->value()==28 && width->value()==28);
+        high->setValue(72);
+        slider->setValue(90);
+        CHECK(width->value()==72);
+        width->setValue(1);
+        CHECK(width->value()==28);
+        high->setFocus();
+        high->selectAll();
+        for (const QChar digit:QString("2048")) {
+            QKeyEvent e(QEvent::KeyPress,digit.unicode(),Qt::NoModifier,QString(digit));
+            QApplication::sendEvent(high,&e);
+        }
+        high->interpretText();
+        CHECK(high->value()==2048 && slider->maximum()==2048);
+        width->setValue(575);
+        const int draft=list->currentRow();
+        list->setCurrentRow(0);
+        CHECK(slider->minimum()==1 && slider->maximum()==128);
+        list->setCurrentRow(draft);
+        CHECK(slider->minimum()==28 && slider->maximum()==2048 && width->value()==575);
+    }));
+    CHECK(trial.brush.minSize==28 && trial.brush.maxSize==2048 && trial.size==575);
+    Trial restored;
+    CHECK(restored.visit([&](Controls ui){
+        auto *list=ui.get<QListWidget>("brushPresets");
+        list->setCurrentRow(list->count()-1);
+        CHECK(ui.get<QLineEdit>("brushName")->text()=="Marker");
+        ui.get<QSpinBox>("brushMaxSize")->setValue(35);
+        ui.click("brushReset");
+        CHECK(ui.get<QSpinBox>("brushMinSize")->value()==28);
+        CHECK(ui.get<QSpinBox>("brushMaxSize")->value()==2048);
+        CHECK(ui.get<QDoubleSpinBox>("brushWidth")->value()==575);
+        ui.click("brushDelete");
+        list->setCurrentRow(0);
+        // A standalone brush contains no nominal width. Importing it with
+        // the previous brush's size must respect the incoming limits.
+        QFile raw(dir.filePath("marker.json"));
+        CHECK(raw.open(QIODevice::WriteOnly));
+        raw.write(QJsonDocument(encodeBrush(trial.brush)).toJson());
+        raw.close();
+        ui.get<QDoubleSpinBox>("brushWidth")->setValue(10);
+        ui.choose("brushImport",raw.fileName());
+    }));
+    CHECK(restored.size==28 && restored.brush==trial.brush);
+    CHECK(!restored.visit([](Controls ui){
+        ui.get<QSpinBox>("brushMaxSize")->setValue(30);
+    },false));
+    CHECK(restored.size==28 && restored.brush==trial.brush);
+}
+
+void rectangularTips(const QDir &dir) {
+    Trial trial;
+    const auto file=dir.filePath("rectangle.celbrush");
+    CHECK(trial.visit([&](Controls ui){
+        ui.get<QLineEdit>("brushName")->setText("Flat nib");
+        auto *tip=ui.get<QComboBox>("tipTexture");
+        auto *shape=ui.get<QComboBox>("tipShape");
+        ui.get<QSpinBox>("brushMinSize")->setValue(8);
+        ui.get<QSpinBox>("brushMaxSize")->setValue(96);
+        ui.get<QDoubleSpinBox>("brushWidth")->setValue(32);
+        CHECK(ui.get<QComboBox>("grainTexture")->findText("Rectangle")==-1);
+        tip->setCurrentText("Chalk");
+        ui.get<QCheckBox>("tipInvert")->click();
+        ui.tab(5);
+        ui.get<QComboBox>("dynamicsSection")->setCurrentText("Shape");
+        CHECK(shape->isVisible() && shape->currentText()=="Chalk");
+        const auto preview=ui.get<QWidget>("brushPreview")->grab().toImage();
+        shape->setCurrentText("Rectangle");
+        CHECK(tip->currentText()=="Rectangle" && !ui.get<QCheckBox>("tipInvert")->isEnabled());
+        CHECK(ui.get<QWidget>("brushPreview")->grab().toImage()!=preview);
+        ui.tab(0);
+        ui.capture("rectangle");
+        ui.tab(4);
+        ui.get<QCheckBox>("dualEnabled")->click();
+        ui.click("secondaryTip");
+        auto *second=ui.get<QComboBox>("dualTipTexture");
+        CHECK(second->currentText()=="Round");
+        second->setCurrentText("Rectangle");
+        CHECK(ui.get<QComboBox>("dualTipShape")->currentText()=="Rectangle");
+        ui.get<QDoubleSpinBox>("dualBrushAngle")->setValue(90);
+        ui.choose("brushExport",file);
+    }));
+    Trial loaded;
+    CHECK(loaded.visit([&](Controls ui){
+        ui.choose("brushImport",file);
+        CHECK(ui.get<QComboBox>("tipTexture")->currentText()=="Rectangle");
+        CHECK(ui.get<QComboBox>("dualTipShape")->currentText()=="Rectangle");
+    }));
+    CHECK(loaded.brush==trial.brush && loaded.brush.dual.enabled);
+
+    // Check actual ink, including the corners, rather than only the preview.
+    Stroke stroke;
+    stroke.points={{0,{32,32},1,0,0,{}}};
+    stroke.width=32;
+    stroke.brush=loaded.brush;
+    stroke.brush.dual.enabled=false;
+    auto checkDab=[&](QRect expected) {
+        Surface paper;
+        paper.size={64,64};
+        paper.replay(stroke);
+        const auto tile=paper.tiles.value(0);
+        CHECK(tile.size()==paper.size);
+        for (int y=0;y<64;++y)
+            for (int x=0;x<64;++x)
+                CHECK(qAlpha(tile.pixel(x,y))==(expected.contains(x,y) ? 255 : 0));
+    };
+    checkDab({16,24,32,16});
+    static_cast<BrushStamp &>(stroke.brush)=loaded.brush.dual.secondary;
+    checkDab({24,16,16,32});
 }
 
 void draftSelectionAndSecondarySketch() {
@@ -780,6 +918,8 @@ int main(int argc,char **argv) {
     QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,local.path());
     try {
         newBrush();
+        sizeLimits(QDir(local.path()));
+        rectangularTips(QDir(local.path()));
         draftSelectionAndSecondarySketch();
         unavailableLibrary();
         library();

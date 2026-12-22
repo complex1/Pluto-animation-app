@@ -25,7 +25,8 @@ constexpr Item entries[]{
     {"Chroma",Fx::Chroma,Color,"green screen greenscreen remove color key matte","Make the selected color transparent."},
     {"Pixelate",Fx::Pixelate,Color,"pixel size blocks mosaic","Break the image into square blocks."},
     {"Halftone",Fx::Halftone,Color,"dots screen print comic","Turn shading into a field of dots."},
-    {"Turbulence",Fx::Turbulence,Distort,"turbulent displacement fractal noise line boil","Animate ripples or a hand-drawn line boil."},
+    {"LineBoil",Fx::LineBoil,Distort,"boiling effect lineboil lines hand-drawn wobble squiggle","Give a held drawing a subtle, looping hand-drawn wobble."},
+    {"Turbulence",Fx::Turbulence,Distort,"turbulent displacement fractal noise ripples heat shimmer","Animate ripples or a heat shimmer."},
     {"Perspective",Fx::Perspective,Distort,"corners pin skew","Adjust four corners to change perspective."},
     {"Warp",Fx::Warp,Distort,"grid bend deform","Bend artwork with a grid of sixteen points."},
     {"Noise",Fx::Noise,MotionGroup,"property noise jitter shake wiggle flicker random","Add seeded variation to a transform or opacity."},
@@ -50,7 +51,7 @@ void star(QPainter &p,QPointF pos,double size) {
 
 // A small original cel rendered once per entry. Filters and distortions use
 // the same pixel paths as the composition, independent of the open document.
-QImage planet() {
+QImage planet(bool lineArt=false) {
     QImage image({208,104},QImage::Format_ARGB32_Premultiplied);
     image.fill(0);
     QPainter p(&image);
@@ -58,6 +59,19 @@ QImage planet() {
     p.translate(104,52);
     p.rotate(-17);
     const QRectF ring(-69,-15,138,30);
+    if (lineArt) {
+        p.setPen(QPen(mint,4));
+        p.drawEllipse(ring);
+        p.setBrush(QColor("#28264d"));
+        p.setPen(QPen(QColor("#ffaf81"),5));
+        p.drawEllipse(QPointF(),37,37);
+        p.setPen(QPen(cream,4,Qt::SolidLine,Qt::RoundCap));
+        p.drawArc(QRectF(-27,-27,54,54),87*16,47*16);
+        p.setPen(QPen(mint,4));
+        p.drawArc(ring,180*16,180*16);
+        p.end();
+        return image;
+    }
     p.setPen(QPen(QColor("#f99cb2"),6));
     p.drawEllipse(ring);
     QPainterPath globe;
@@ -109,6 +123,7 @@ QImage thumbnail(const Item &item) {
             break;
         }
         case Fx::Halftone:set(0,7);break;
+        case Fx::LineBoil:sprite=planet(true);set(0,5);set(1,12);break;
         case Fx::Turbulence:set(0,26);set(1,15);break;
         case Fx::Perspective:set(0,20);set(1,30);set(5,5);set(6,-7);break;
         case Fx::Warp:set(8,6);set(11,-30);set(13,25);set(19,-24);set(21,25);break;

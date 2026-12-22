@@ -1,6 +1,8 @@
 #pragma once
 #include "canvas_inspector.h"
 #include "pixel_handles.h"
+#include "group_transform.h"
+#include "transform_actions.h"
 
 class QButtonGroup;
 class QDoubleSpinBox;
@@ -13,9 +15,10 @@ class Canvas;
 class LiveTransform final : public CanvasInspector {
 public:
     LiveTransform(Session &,Canvas &,QWidget *parent=nullptr);
+    std::function<QRect()> actionViewport;
     bool open();
     void closeTool();
-    bool active() const {return lift.has_value();}
+    bool active() const {return lift.has_value() || group.has_value();}
     bool apply();
     bool transformsPixels() const override {return active();}
     void sync() override;
@@ -30,7 +33,13 @@ private:
     Session &s;
     Canvas &canvas;
     PixelHandles handles;
+    TransformActions actionBox() const;
+    TransformActions::Action held=TransformActions::None;
+    bool pressing=false;
     std::optional<PixelLift> lift;
+    std::optional<GroupTransform> group;
+    QRectF bounds() const {return group ? group->bounds : QRectF(lift->clip.bounds);}
+    bool timelineGroup() const {return group && group->timeline;}
     std::optional<Document> draft;
     QTransform sampledMatrix;
     bool sampledBilinear=true;
@@ -47,7 +56,7 @@ private:
     void dismiss();
     void focusSource();
     bool eventFilter(QObject *,QEvent *) override;
-    QLabel *target,*frames,*message;
+    QLabel *target,*frames,*message,*samplingLabel;
     QDoubleSpinBox *x,*y,*angle,*widthPercent,*heightPercent;
     QButtonGroup *modes;
     QPushButton *flipX,*flipY,*snap,*applyButton;

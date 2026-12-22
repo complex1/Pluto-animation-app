@@ -47,6 +47,46 @@ void presets() {
     CHECK(mist.dynamics.gradation>0 && mist.dynamics.bleed>0 && mist.dynamics.flow.base<50);
 }
 
+void sizeLimits() {
+    for (const int index:{0,9,12}) {
+        auto b=defaultBrush(index);
+        const auto original=encodeBrush(b);
+        CHECK(!original.contains("minSize") && !original.contains("maxSize"));
+        CHECK(b.allowsSize(1) && b.allowsSize(128));
+        b.minSize=7;
+        b.maxSize=31;
+        CHECK(b.allowsSize(7) && b.allowsSize(31) && b.allowsSize(16.5));
+        CHECK(!b.allowsSize(6.99) && !b.allowsSize(31.01));
+        CHECK(b.active()==defaultBrush(index).active());
+        roundTrip(b,original["version"].toInt());
+        b.minSize=129;
+        b.maxSize=MaxBrushSize;
+        CHECK(b.allowsSize(512) && b.allowsSize(MaxBrushSize) && !b.allowsSize(MaxBrushSize+1));
+        roundTrip(b,original["version"].toInt());
+        b.maxSize=b.minSize;
+        CHECK(b.allowsSize(129) && !b.allowsSize(130));
+        roundTrip(b,original["version"].toInt());
+    }
+    Brush b;
+    b.minSize=7;
+    b.maxSize=31;
+    const auto data=encodeBrush(b);
+    for (const auto *field:{"minSize","maxSize"}) {
+        auto bad=data;
+        bad.remove(field);
+        CHECK(!decodeBrush(bad));
+        for (const auto &v:{QJsonValue(0),QJsonValue(MaxBrushSize+1),QJsonValue(10.5),QJsonValue("10")}) {
+            bad[field]=v;
+            CHECK(!decodeBrush(bad));
+        }
+    }
+    b.minSize=32;
+    CHECK(!validBrush(b) && encodeBrush(b).isEmpty());
+    auto reversed=data;
+    reversed["minSize"]=32;
+    CHECK(!decodeBrush(reversed));
+}
+
 void portable() {
     Brush b;
     CHECK(!b.active());
@@ -248,6 +288,7 @@ void malformed() {
 int main() {
     try {
         presets();
+        sizeLimits();
         portable();
         dynamics();
         invalidDynamics();

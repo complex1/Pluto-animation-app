@@ -3,6 +3,7 @@
 #include "preview_cache.h"
 #include "onion.h"
 #include "shape_adjust.h"
+#include "figure.h"
 #include <QTimer>
 #include "color_picker.h"
 #include "guides.h"
@@ -14,7 +15,8 @@
 namespace cel {
 class CanvasInspector;
 
-enum class Tool { Pen, Eraser, Picker, Hand, Fill, Select };
+enum class Tool { Pen, Eraser, Picker, Hand, Fill, Select, Figure };
+enum class FigureStyle { Outline, Fill, Both };
 
 struct Ghosts {
     QColor color;
@@ -70,6 +72,12 @@ public:
     bool recognizeNow();
     void applyShape();
     void restoreFreehand();
+    FigureKind figureKind=FigureKind::Rectangle;
+    FigureStyle figureStyle=FigureStyle::Outline;
+    int figureSides=6;
+    bool figureActive() const { return figure.has_value(); }
+    bool bendingArc() const { return figure && figure->placingBend; }
+    void cancelFigure();
     bool pressureShape=false,wholePathEraser=false;
     int penSize = 16, eraserSize = 35, strength = 100, smoothing = 0;
     double pressureExponent = 1;
@@ -91,13 +99,17 @@ public:
     void setMotionMode(bool enabled);
     bool canFlip() const {
         return !tracing && !panning && !pendingStroke && !filling && !playing && !cameraPreview &&
-               !editingShape() && !selectingPixels();
+               !editingShape() && !figureActive() && !selectingPixels();
     }
     bool motionMode() const { return motion; }
     // A pinned layer editor can stay visible while the brush owns input.
     bool drawingWithDrawer = false;
     void cancelMotion();
     bool configureFill();
+    std::optional<int> pendingFillThreshold() const {
+        if (filling) return previewThreshold;
+        return {};
+    }
     bool configureSelection();
     bool canEditPixels(QPointF point) const;
     const PixelSelection &pixelSelection() const {return selection;}
@@ -118,6 +130,8 @@ public:
     // Scene frames, nearest first. Also used by Quick Flip when skins are off.
     QVector<int> onionFrames(int direction) const;
     std::function<void()> prepare, changed, monitor;
+    // Existing flat raster cel. The sample already scheduled its own damage.
+    std::function<void()> pixelsChanged;
     // Keep navigation independent of artwork updates and edit history.
     std::function<void()> viewChanged, previewChanged;
     std::function<void(QColor)> picked, pickedSecondary;
@@ -161,9 +175,12 @@ public:
     void setAutoFit(bool enabled);
     bool autoFit() const { return !manualScale; }
     bool acceptsNavigation() const;
+    bool acceptsExternalEdit() const {
+        return acceptsNavigation() && !editingShape() && !polygonActive() && !activePreview() && !sampleReceiver;
+    }
     QSize navigationSize() const;
     QImage navigatorPreview(QSize pixels) const;
-    void releasePreviews() {previews.clear();}
+    void releasePreviews(bool seeking=false);
     qint64 previewBytes() const {return previews.bytes();}
     void updateCursor();
     QTransform sceneTransform() const;
@@ -223,6 +240,26 @@ private:
     void paintRulers(QPainter &p) const;
     bool curvedGuideStroke() const;
     bool vectorDrawing=false;
+    QVector<QTransform> drawingCopies() const;
+    struct FigureDraft {
+        Selection target;
+        quint64 revision;
+        bool pen,placingBend=false,pressed=true,constrain=false;
+        QPointF start,end;
+        std::optional<QPointF> bend;
+        VectorShape shape;
+        Stroke ink;
+        QVector<QTransform> transforms;
+        std::optional<Document> preview;
+        QString error;
+    };
+    std::optional<FigureDraft> figure;
+    QTimer figureTexture;
+    bool currentFigure() const;
+    void figureEvent(bool start,bool stop,bool pen,QPointF point,Qt::KeyboardModifiers modifiers);
+    void paintFigureGuides(QPainter &) const;
+    void previewFigure(bool moving=false);
+    void commitFigure();
     QVector<QTransform> copies;
     QVector<DabState> dabStates;
     std::optional<Surface> wetUnderlay;

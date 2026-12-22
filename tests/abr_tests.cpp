@@ -62,7 +62,7 @@ AbrImport accept(const QByteArray &data,int count=1) {
     CHECK(error.isEmpty() && result->presets.size()==count && !result->warnings.isEmpty());
     for (const auto &entry:result->presets) {
         CHECK(validBrush(entry.brush) && !entry.brush.tip.isNull());
-        CHECK(entry.width>=1 && entry.width<=128);
+        CHECK(entry.brush.allowsSize(entry.width));
         CHECK(decodeBrush(encodeBrush(entry.brush))==entry.brush);
     }
     return *result;
@@ -103,7 +103,24 @@ void oldFormats() {
 
     auto scaled=accept(word(2)+word(1)+legacy(bitmap(1024,4,QByteArray(4096,char(127)))));
     CHECK(scaled.presets.first().brush.tip.size()==QSize(512,2));
-    CHECK(scaled.presets.first().width==128 && scaled.warnings.join(" ").contains("512"));
+    CHECK(scaled.presets.first().width==1024 && scaled.warnings.join(" ").contains("512"));
+    CHECK(!scaled.warnings.join(" ").contains("Adjusted"));
+}
+
+void largeDiameters() {
+    const auto computed=[](double width) {
+        const auto tip=object("computedBrush",{id("Dmtr")+unit(width,"#Pxl")});
+        const auto desc=size32(16)+object("null",{id("Brsh")+"VlLs"+size32(1)+preset("Wash",tip)});
+        return accept(word(10)+word(2)+section("desc",desc));
+    };
+    const auto wide=computed(768.25);
+    CHECK(wide.presets.first().width==768.25 && wide.presets.first().brush.maxSize>=769);
+    CHECK(!wide.warnings.join(" ").contains("Adjusted"));
+    const auto limit=computed(MaxBrushSize);
+    CHECK(limit.presets.first().width==MaxBrushSize && !limit.warnings.join(" ").contains("Adjusted"));
+    const auto oversized=computed(MaxBrushSize+1.);
+    CHECK(oversized.presets.first().width==MaxBrushSize);
+    CHECK(oversized.warnings.join(" ").contains(QString("size (1–%1 px)").arg(MaxBrushSize)));
 }
 
 void sections() {
@@ -169,6 +186,7 @@ int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     try {
         oldFormats();
+        largeDiameters();
         sections();
         malformed();
         qInfo("ABR 1/2/6/7/9/10 samples, PackBits, descriptors, computed tips, size limits and malformed records passed");

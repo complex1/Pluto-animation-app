@@ -280,7 +280,8 @@ Brush defaultBrush(int index) {
     return library.value(index);
 }
 bool validBrush(const Brush &b) {
-    return !b.name.trimmed().isEmpty() && b.name.size()<=80 && validStamp(b) && validNumbers(b,colorNumbers) &&
+    return b.minSize>=1 && b.minSize<=b.maxSize && b.maxSize<=MaxBrushSize &&
+        !b.name.trimmed().isEmpty() && b.name.size()<=80 && validStamp(b) && validNumbers(b,colorNumbers) &&
         validNumbers(b.wet,wetNumbers) && b.dual.size>=10 && b.dual.size<=200 &&
         b.dual.mode>=DualMode::Multiply && b.dual.mode<DualMode::Count && validStamp(b.dual.secondary);
 }
@@ -294,6 +295,10 @@ QJsonObject encodeBrush(const Brush &b) {
     o["version"]=dynamic ? 3 : extended ? 2 : 1;
     o["name"]=b.name;
     o["perDab"]=b.perDab;
+    if (b.minSize!=1 || b.maxSize!=DefaultBrushMaxSize) {
+        o["minSize"]=b.minSize;
+        o["maxSize"]=b.maxSize;
+    }
     writeNumbers(o,b,colorNumbers);
     if (extended) {
         QJsonObject wet;
@@ -309,6 +314,12 @@ std::optional<Brush> decodeBrush(const QJsonObject &o) {
     if (version<1 || version>3) return {};
     Brush b;
     b.name=o["name"].toString();
+    // Legacy brushes omit both fields. Missing or noninteger endpoints
+    // decode as zero, so validBrush rejects incomplete ranges.
+    if (o.contains("minSize") || o.contains("maxSize")) {
+        b.minSize=o["minSize"].toInt();
+        b.maxSize=o["maxSize"].toInt();
+    }
     if (!o["perDab"].isBool() || !readNumbers(o,b,colorNumbers) || !readStamp(o,b,version==3)) return {};
     b.perDab=o["perDab"].toBool();
     if (version>=2) {

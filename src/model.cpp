@@ -105,7 +105,9 @@ std::optional<Stroke> Stroke::parse(const QJsonObject &o) {
         s.brush=*brush;
         s.variant=quint32(variant);
     } else if (version!=1 || o.contains("brush")) return {};
-    if (!s.color.isValid() || s.width<1 || s.width>128 ||
+    // Trace width records the actual stroke, independent of the current
+    // preset's slider bounds (including the eraser and legacy solid traces).
+    if (!s.color.isValid() || !(s.width>=1 && s.width<=MaxBrushSize) ||
         a.isEmpty() || a.size()>100000 || !o["erase"].isBool() ||
         (s.device!="pen" && s.device!="mouse" && s.device!="eraser")) return {};
     for (const auto &v : a) {
@@ -169,6 +171,7 @@ void Surface::importImage(const QImage &image) {
 }
 QRect Surface::paintSegment(const Stroke &s, qsizetype i,DabState *state) {
     if (s.brush.active()) return paintDabs(*this,s,i,{},false,-1,{},state);
+    if (!(s.width>0 && s.width<=MaxBrushSize)) return {};
     const auto &a=s.points[i>0 ? i-1 : i], &b=s.points[i];
     auto radius=[&](double pressure) {
         if (s.pressureExponent != 1. && s.device != "mouse")

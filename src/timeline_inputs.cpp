@@ -1,4 +1,5 @@
 #include "timeline_inputs.h"
+#include "frame_rate.h"
 #include "ui_theme.h"
 #include "workspace_icons.h"
 #include <QCheckBox>
@@ -76,6 +77,10 @@ TimelineInputs::TimelineInputs(QWidget *parent):QWidget(parent) {
     rewind->setObjectName("timelineRewind");
     rewind->setToolTip("Return to the playback start position when paused");
     bar->addWidget(rewind);
+    keepDuration=new QCheckBox("Keep duration");
+    keepDuration->setObjectName("timelineKeepDuration");
+    keepDuration->setToolTip("Retime drawings and keyframes to the nearest frame. Uncheck to keep frame numbers and change playback speed.");
+    bar->addWidget(keepDuration);
     summary=label("Summary");
     summary->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     bar->setStretchFactor(summary,1);
@@ -97,13 +102,16 @@ TimelineInputs::TimelineInputs(QWidget *parent):QWidget(parent) {
         refresh();
     });
     connect(last,&QSpinBox::valueChanged,this,[this](int n){
+        if (current!=Mode::Loop) return;
         if (n<first->value()) first->setValue(n);
         refresh();
     });
     connect(seconds,&QDoubleSpinBox::valueChanged,this,[this](double value){
+        if (current!=Mode::Duration) return;
         first->setValue(qRound(value*fps));
         refresh();
     });
+    connect(keepDuration,&QCheckBox::toggled,this,&TimelineInputs::refresh);
     connect(markIn,&QPushButton::clicked,this,[this]{
         last->interpretText();
         first->setValue(playheadValue());
@@ -128,6 +136,7 @@ int TimelineInputs::playheadValue() const {
 }
 
 void TimelineInputs::open(Mode mode,int frame,int end,int duration,int rate,Loop range) {
+    if (mode==Mode::Rate) return openRate(duration,rate,false,1);
     initial=frame;
     length=std::clamp(duration,1,MaxFrames);
     extent=std::clamp(end,length,MaxFrames);
@@ -151,6 +160,24 @@ void TimelineInputs::open(Mode mode,int frame,int end,int duration,int rate,Loop
     first->selectAll();
 }
 
+void TimelineInputs::openRate(int duration,int rate,bool hasAudio,int scenes,bool symbolSource) {
+    current=Mode::Rate;
+    length=std::clamp(duration,1,MaxFrames);
+    fps=std::clamp(rate,1,MaxFps);
+    rateHasAudio=hasAudio;
+    rateSource=symbolSource;
+    rateScenes=std::max(1,scenes);
+    {
+        QSignalBlocker a(first),b(keepDuration);
+        first->setRange(1,MaxFps);
+        first->setValue(fps);
+        keepDuration->setChecked(true);
+    }
+    showFields(rateSource ? "Symbol FPS" : rateScenes>1 ? QString("All %1 scenes").arg(rateScenes) : QString("Frame rate"));
+    first->setFocus(Qt::ShortcutFocusReason);
+    first->selectAll();
+}
+
 void TimelineInputs::openNumber(QString label,int value,int minimum,int maximum) {
     current=Mode::Number;
     {
@@ -166,13 +193,15 @@ void TimelineInputs::openNumber(QString label,int value,int minimum,int maximum)
 void TimelineInputs::showFields(QString label) {
     const bool loop=current==Mode::Loop;
     const bool duration=current==Mode::Duration;
-    const auto glyph=loop?Glyph::Loop:duration?Glyph::Frame:current==Mode::Number?Glyph::Move:Glyph::Target;
+    const bool rate=current==Mode::Rate;
+    const auto glyph=loop?Glyph::Loop:duration?Glyph::Frame:rate?Glyph::Timeline:current==Mode::Number?Glyph::Move:Glyph::Target;
     symbol->setPixmap(workspaceIcon(glyph,QColor(ui::accent)).pixmap(20,20));
     title->setToolTip(label);
     title->setText(title->fontMetrics().elidedText(label,Qt::ElideRight,340));
-    first->setSuffix(duration?" f":"");
+    first->setSuffix(duration?" f":rate?" fps":"");
     first->setKeyboardTracking(!loop);
-    first->setAccessibleName(loop?"First frame of loop":duration?"Scene length in frames":label);
+    first->setAccessibleName(loop?"First frame of loop":duration?"Scene length in frames":
+                             rate?(rateSource?"Symbol frame rate":"Project frame rate"):label);
     first->setToolTip(first->accessibleName());
     seconds->setVisible(duration);
     separator->setVisible(loop);
@@ -181,6 +210,7 @@ void TimelineInputs::showFields(QString label) {
     markOut->setVisible(loop);
     reset->setVisible(loop);
     rewind->setVisible(loop);
+    keepDuration->setVisible(rate);
     refresh();
 }
 
@@ -190,8 +220,26 @@ void TimelineInputs::refresh() {
     holds->setVisible(current==Mode::Duration || extending);
     holds->setEnabled(extending || value>length);
     const auto time=[this](int frames){return QString::number(double(frames)/fps,'f',3)+" s";};
-    QString hint,action;
+    QString hint,action,detail;
+    bool valid=true;
     switch (current) {
+    case Mode::Rate: {
+        const bool keep=keepDuration->isChecked();
+        const int frames=keep ? FrameScale{fps,value,length}.duration(length) : length;
+        const bool rounded=keep && frames*fps!=length*value;
+        valid=frames<=MaxFrames;
+        hint=QString("%1 f · %2 s").arg(frames).arg(double(frames)/value,0,'f',3);
+        if (rateScenes>1) hint.prepend("This scene · ");
+        if (rounded) hint+=" · Rounded";
+        if (!valid) hint=QString("Exceeds the %1 frame limit").arg(MaxFrames);
+        else if (rateHasAudio && value!=fps)
+            hint+=keep ? " · Audio unchanged" : " · Audio may drift";
+        detail=rateSource?"This rate applies to this symbol source.":"The project frame rate applies to all scenes.";
+        if (keep) detail+=" Durations are rounded to whole frames.";
+        if (rateHasAudio) detail+=" Audio stays at the same times in seconds.";
+        action=rateSource?"Set symbol frame rate":"Set project frame rate";
+        break;
+    }
     case Mode::Duration: {
         QSignalBlocker guard(seconds);
         seconds->setValue(double(value)/fps);
@@ -219,19 +267,22 @@ void TimelineInputs::refresh() {
         break;
     }
     summary->setText(hint);
-    summary->setToolTip(hint);
+    summary->setToolTip(detail.isEmpty()?hint:hint+"\n"+detail);
+    apply->setEnabled(valid);
     apply->setAccessibleName(action);
     apply->setToolTip(action+" (Return)");
 }
 
 void TimelineInputs::submit() {
     first->interpretText();
+    if (!apply->isEnabled()) return;
     if (current==Mode::Loop) {
         last->interpretText();
         if (rangeAccepted) rangeAccepted({first->value()-1,last->value()-1,rewind->isChecked()});
     } else {
         if (current==Mode::Duration) seconds->interpretText();
-        if (accepted) accepted(first->value(),current!=Mode::Number && holds->isChecked());
+        const bool option=current==Mode::Rate ? keepDuration->isChecked() : current!=Mode::Number && holds->isChecked();
+        if (accepted) accepted(first->value(),option);
     }
 }
 

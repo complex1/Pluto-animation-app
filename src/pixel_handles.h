@@ -2,6 +2,7 @@
 #include "transform.h"
 
 namespace cel {
+struct TransformActions;
 enum class TransformMode { Normal, Free, Skew, Perspective };
 
 // The pose lives in artwork pixels. The view includes both layer placement
@@ -14,6 +15,7 @@ public:
 
     void reset(QRectF bounds);
     void paint(QPainter &, const QTransform &view) const;
+    TransformActions actions(const QTransform &view, QRect viewport) const;
     Qt::CursorShape cursorAt(QPointF point, const QTransform &view) const;
     bool press(QPointF point, const QTransform &view, Qt::KeyboardModifiers);
     void move(QPointF point, const QTransform &view, Qt::KeyboardModifiers, bool final);

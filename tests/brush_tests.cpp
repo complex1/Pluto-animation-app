@@ -1,4 +1,5 @@
 #include "canvas.h"
+#include "brush_tip.h"
 #include "paint.h"
 #include <QtWidgets>
 #include <stdexcept>
@@ -92,6 +93,73 @@ void portable() {
     bad=o;
     bad["version"]=1;
     check(!Stroke::parse(bad),"v2 trace misread as v1");
+}
+
+void paddedTextures() {
+    // Imported textures may have more padding than Qt's own allocations.
+    QByteArray storage(5*16,'\0');
+    QImage padded(reinterpret_cast<uchar *>(storage.data()),7,5,16,QImage::Format_Grayscale8);
+    for (int y=0;y<padded.height();++y)
+        for (int x=0;x<padded.width();++x)
+            padded.scanLine(y)[x]=uchar(40+20*x+15*y);
+    const auto packed=padded.copy();
+    check(packed.bytesPerLine()!=padded.bytesPerLine(),"texture stride fixture");
+    for (int id:{2,7,9}) {
+        auto s=line(id);
+        auto texture=[&](const QImage &image) {
+            s.brush.tip=s.brush.grain=image;
+            if (s.brush.dual.enabled) {
+                auto &second=s.brush.dual.secondary;
+                second.tip=second.grain=image;
+            }
+            return rendered(s);
+        };
+        const auto reference=texture(packed);
+        check(texture(padded)==reference,"texture sampling depends on scanline padding");
+    }
+}
+
+void largeBrushStrokes() {
+    for (bool textured:{false,true}) {
+        auto s=line(0);
+        s.brush.maxSize=MaxBrushSize;
+        if (textured) s.brush.tip=rectangleTip();
+        for (const int width:{512,5000,MaxBrushSize}) {
+            s.width=width;
+            // Place the right edge at x=544 even for a tip larger than the
+            // canvas. A silently clamped stamp would miss the test pixels.
+            s.points={{0,{544.-width/2.,136.},1,0,0,{}}};
+            const auto trace=exchange(s.toJson());
+            const auto restored=Stroke::parse(trace);
+            check(restored && restored->width==width,"large brush trace width");
+            if (textured) check(restored->brush==s.brush,"large tip settings lost in replay");
+            const auto pixels=rendered(*restored);
+            check(pixels.pixelColor(530,136)==s.color && !pixels.pixel(550,136),"large stamp edge");
+            if (width==512) check(bool(pixels.pixel(530,14))==textured,"rectangle lost its corners");
+            check(rendered(s)==pixels,"replaying the large stroke changed its pixels");
+            const auto other=rendered(s,37);
+            if (textured) check(other==pixels,"large stamp depends on tile size");
+            else if (other!=pixels) {
+                // Qt clips a very large antialiased ellipse separately for
+                // each tile. Rounding can differ only at its subpixel edge.
+                for (int y=0;y<pixels.height();++y) for (int x=0;x<pixels.width();++x) {
+                    const auto a=pixels.pixel(x,y),b=other.pixel(x,y);
+                    if (a==b) continue;
+                    const auto radius=QLineF(s.points.first().position,QPointF(x+.5,y+.5)).length();
+                    check(std::abs(radius-width*.5)<1. && qAbs(qAlpha(a)-qAlpha(b))<=2 &&
+                          qAbs(qRed(a)-qRed(b))<=2 && qAbs(qGreen(a)-qGreen(b))<=2 &&
+                          qAbs(qBlue(a)-qBlue(b))<=2,"solid brush tile seam");
+                }
+            }
+        }
+        for (double invalid:{0.,-1.,MaxBrushSize+1.}) {
+            s.width=invalid;
+            check(!Stroke::parse(exchange(s.toJson())),"invalid trace width accepted");
+            Surface blank{TileEdge,{},page};
+            blank.replay(s);
+            check(blank.tiles.isEmpty(),"invalid brush allocated surface tiles");
+        }
+    }
 }
 
 void distribution() {
@@ -201,6 +269,15 @@ void wetAndDual() {
         }
         small.replay(*Stroke::parse(exchange(stroke.toJson())));
         check(flatten(small)==result,"stored stroke, tile layout or pickup order changed pixels");
+        if (stroke.brush.wetActive()) {
+            // x=178 is the edge of the paint stripe and a tile boundary.
+            // Pickup must dilute identically with missing or clear neighbors.
+            auto sparse=stripe(89);
+            for (int key=0;key<sparse.tileCount();++key)
+                if (sparse.tileRect(key).left()>=178) sparse.tiles.remove(key);
+            sparse.replay(stroke);
+            check(flatten(sparse)==result,"wet pickup changed across absent tiles");
+        }
         stroke.points.clear();
         for (int x=28;x<=540;x+=4) stroke.points.append({quint64(x),{double(x),132.},1,0,0,{}});
         auto split=stripe();
@@ -278,6 +355,21 @@ void live() {
     c.secondary=QColor(100,160,215,128);
     c.strength=50;
     c.penSize=34;
+    c.brush.tip=rectangleTip();
+    auto footprint=[&] {
+        c.updateCursor();
+        const auto image=c.cursor().pixmap().toImage();
+        QRect bounds;
+        for (int y=0;y<image.height();++y)
+            for (int x=0;x<image.width();++x)
+                if (image.pixelColor(x,y).alpha()) bounds|=QRect(x,y,1,1);
+        return bounds.size();
+    };
+    const auto flat=footprint();
+    c.brush.angle=90;
+    const auto upright=footprint();
+    check(flat.height()>0 && flat.width()>flat.height() && upright==flat.transposed(),
+          "rectangular brush cursor lost the tip angle");
     c.brush=defaultBrush(2);
     auto send=[&](QEvent::Type type,QPointF point) {
         const auto pos=c.sceneTransform().map(point);
@@ -345,6 +437,8 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
         portable();
+        paddedTextures();
+        largeBrushStrokes();
         distribution();
         colorAndMasks();
         wetAndDual();

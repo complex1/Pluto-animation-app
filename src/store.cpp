@@ -8,12 +8,19 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QSemaphore>
+#include <QThread>
+#include <QThreadPool>
 #include <QUuid>
+#include <memory>
 
 namespace cel {
 namespace {
 // Standard projects stay readable by P6.9. A stage with a smaller camera
 // needs its own version so an older app cannot silently discard the crop.
+// Earlier readers treat an unknown schema as unsupported, whereas running
+// out of image objects looks like damage and can expose a stale previous.json.
+constexpr int LargeSchema=21, PreviousMaxObjects=2048;
 constexpr int StandardSchema=16, CanvasSchema=17, ToolsSchema=18, SpacingSchema=19, ReferenceSchema=20;
 QJsonArray rectData(QRect rect) {return {rect.x(),rect.y(),rect.width(),rect.height()};}
 QRect readRect(const QJsonValue &data,QSize bounds) {
@@ -62,10 +69,15 @@ QString objectPath(const QDir &d,const QString &key) {return d.filePath("objects
 constexpr int MaxTileBytes=512*1024;
 int referenceBytes(QSize size) {return MaxTileBytes+5*size.width()*size.height();}
 
-bool readPng(const QDir &dir,const QString &key,QSize size,int limit,QMap<QString,QImage> &cache) {
+struct ImageCache {
+    int maxObjects;
+    QMap<QString,QImage> images;
+};
+
+bool readPng(const QDir &dir,const QString &key,QSize size,int limit,ImageCache &cache) {
     if (key.size()!=64 || QByteArray::fromHex(key.toLatin1()).toHex()!=key.toLatin1()) return false;
-    if (!cache.contains(key)) {
-        if (cache.size()>=MaxObjects) return false;
+    if (!cache.images.contains(key)) {
+        if (cache.images.size()>=cache.maxObjects) return false;
         auto data=read(objectPath(dir,key),limit);
         if (data.isEmpty() || digest(data)!=key) return false;
         QBuffer input(&data);
@@ -73,12 +85,12 @@ bool readPng(const QDir &dir,const QString &key,QSize size,int limit,QMap<QStrin
         QImageReader reader(&input,"png");
         reader.setAutoDetectImageFormat(false);
         if (reader.size()!=size) return false;
-        cache.insert(key,reader.read().convertToFormat(QImage::Format_ARGB32_Premultiplied));
+        cache.images.insert(key,reader.read().convertToFormat(QImage::Format_ARGB32_Premultiplied));
     }
-    return cache.value(key).size()==size;
+    return cache.images.value(key).size()==size;
 }
 
-bool decodeTiles(const QDir &dir, const QJsonValue &refs, Surface &pixels, QMap<QString,QImage> &cache) {
+bool decodeTiles(const QDir &dir, const QJsonValue &refs, Surface &pixels, ImageCache &cache) {
     if (!refs.isArray() || refs.toArray().size() > pixels.tileCount()) return false;
     for (const auto ref : refs.toArray()) {
         const auto pair = ref.toArray();
@@ -88,12 +100,12 @@ bool decodeTiles(const QDir &dir, const QJsonValue &refs, Surface &pixels, QMap<
         const auto size = pixels.tileRect(index).size();
         if (size.isEmpty() || pixels.tiles.contains(index) ||
             !readPng(dir,key,size,MaxTileBytes,cache)) return false;
-        pixels.tiles.insert(index,cache[key]);
+        pixels.tiles.insert(index,cache.images.value(key));
     }
     return true;
 }
 
-bool readReferences(const QDir &dir,const QJsonValue &value,ReferenceBoards &refs,QMap<QString,QImage> &cache) {
+bool readReferences(const QDir &dir,const QJsonValue &value,ReferenceBoards &refs,ImageCache &cache) {
     const auto data=value.toObject();
     const auto boards=data["boards"].toArray();
     refs.active=data["active"].toInt(-1);
@@ -120,7 +132,7 @@ bool readReferences(const QDir &dir,const QJsonValue &value,ReferenceBoards &ref
                 !image["visible"].isBool() || !image["locked"].isBool()) return false;
             const auto key=image["source"].toString();
             if (!readPng(dir,key,size,referenceBytes(size),cache)) return false;
-            board.images.append({image["name"].toString(),cache.value(key),
+            board.images.append({image["name"].toString(),cache.images.value(key),
                 {center[0].toDouble(-1),center[1].toDouble(-1)},image["size"].toDouble(),
                 image["angle"].toDouble(-181),image["opacity"].toInt(-1),image["mirror"].toBool(),
                 image["gray"].toBool(),image["visible"].toBool(),image["locked"].toBool(),
@@ -291,13 +303,16 @@ int projectExtent(const Document &doc) {
 
 std::optional<Project> decode(const QDir &dir,const QByteArray &bytes,QString *unsupported = nullptr) {
     const auto root=QJsonDocument::fromJson(bytes).object();
-    const int schema = root["schema"].toInt(-1);
+    const int version=root["schema"].toInt(-1);
+    const bool large=version==LargeSchema;
+    const int schema=large ? root["baseSchema"].toInt(-1) : version;
     const bool legacy = schema == 1;
-    if (root.contains("schema") && (schema < 1 || schema > ReferenceSchema)) {
+    if (root.contains("schema") && (schema < (large ? StandardSchema : 1) || schema > ReferenceSchema)) {
         if (unsupported) *unsupported = "Unsupported project version. The original was left intact.";
         return {};
     }
     const int extent = root["frames"].toInt(-1);
+    if (!large && root.contains("baseSchema")) return {};
     if (!root.contains("schema") || (schema<7 && extent!=Frames) || extent<Frames || extent>MaxFrames ||
         root["tile"].toInt()!=TileEdge) return {};
     Project out;
@@ -330,7 +345,7 @@ std::optional<Project> decode(const QDir &dir,const QByteArray &bytes,QString *u
     out.id=root["project"].toString();
     out.revision=root["revision"].toInt();
     if(QUuid(out.id).isNull() || out.revision<1 || out.revision>1000000000) return {};
-    QMap<QString,QImage> cache;
+    ImageCache cache{large ? MaxObjects : PreviousMaxObjects,{}};
     if (schema>=ReferenceSchema) {
         if (!readReferences(dir,root["references"],out.doc.references,cache)) return {};
     } else if (root.contains("references")) return {};
@@ -621,6 +636,18 @@ std::optional<Project> decode(const QDir &dir,const QByteArray &bytes,QString *u
     return out;
 }
 
+QByteArray pngBytes(const QImage &image) {
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer,"PNG")) return {};
+    return bytes;
+}
+
+struct PendingTile {
+    QSemaphore ready;
+    QByteArray bytes;
+};
+
 struct ImageWriter {
     QDir dir;
     Fault fault;
@@ -628,8 +655,10 @@ struct ImageWriter {
     QMap<qint64,QString> encoded;
     QSet<QString> keys;
     bool preview;
+    std::unique_ptr<QThreadPool> pool{};
 
-    bool writePng(const QImage &image,QString &key,bool reference) {
+    bool writePng(const QImage &image,QString &key,bool reference,
+                  const std::shared_ptr<PendingTile> &pending={}) {
         // Split holds and repeated placements share immutable images.
         const auto imageId=image.cacheKey();
         if (encoded.contains(imageId)) {
@@ -637,18 +666,18 @@ struct ImageWriter {
             return true;
         }
         QByteArray bytes;
-        QBuffer buffer(&bytes);
-        buffer.open(QIODevice::WriteOnly);
-        bool saved=false;
         if (reference) {
             // Serialize just the pixels. Imported image metadata may contain
             // private source paths or location information.
             const auto pixels=image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
             QImage clean(pixels.constBits(),pixels.width(),pixels.height(),pixels.bytesPerLine(),pixels.format());
-            saved=clean.save(&buffer,"PNG");
-        } else saved=image.save(&buffer,"PNG");
+            bytes=pngBytes(clean);
+        } else if (pending) {
+            pending->ready.acquire();
+            bytes=std::move(pending->bytes);
+        } else bytes=pngBytes(image);
         const int limit=reference?referenceBytes(image.size()):MaxTileBytes;
-        if (!saved || bytes.size()>limit) {
+        if (bytes.isEmpty() || bytes.size()>limit) {
             message="PNG encoding failed.";
             return false;
         }
@@ -668,14 +697,47 @@ struct ImageWriter {
     }
 
     bool write(const Surface &pixels, QJsonArray &refs) {
-        for (auto it=pixels.tiles.cbegin(); it!=pixels.tiles.cend(); ++it) {
-            const auto &image=it.value();
-            if (image.isNull() || pixels.tileRect(it.key()).size()!=image.size()) {
+        // Only compression runs ahead. A single writer still verifies hashes,
+        // deduplicates and atomically publishes objects in the original order.
+        // Workers own their images and results, including on an early failure.
+        constexpr int window=8;
+        const bool parallel=pixels.tiles.size()>=window && QThread::idealThreadCount()>=4;
+        if (parallel && !pool) {
+            pool=std::make_unique<QThreadPool>();
+            pool->setMaxThreadCount(3);
+            pool->setThreadPriority(QThread::LowPriority);
+        }
+        QMap<qint64,std::shared_ptr<PendingTile>> pending;
+        auto next=pixels.tiles.cbegin();
+        auto valid=[&](auto tile) {
+            if (tile.value().isNull() || pixels.tileRect(tile.key()).size()!=tile.value().size()) {
                 message="Invalid tile.";
                 return false;
             }
+            return true;
+        };
+        for (auto it=pixels.tiles.cbegin(); it!=pixels.tiles.cend(); ++it) {
+            while (parallel && next!=pixels.tiles.cend() && pending.size()<window) {
+                if (!valid(next)) return false;
+                const auto &image=next.value();
+                const auto id=image.cacheKey();
+                if (!encoded.contains(id) && !pending.contains(id)) {
+                    auto tile=std::make_shared<PendingTile>();
+                    pending.insert(id,tile);
+                    pool->start([image,tile] {
+                        // Never leave a writer waiting if a codec throws.
+                        // An empty result takes the normal PNG failure path.
+                        try {tile->bytes=pngBytes(image);}
+                        catch (...) {tile->bytes.clear();}
+                        tile->ready.release();
+                    });
+                }
+                ++next;
+            }
+            if (!parallel && !valid(it)) return false;
+            const auto &image=it.value();
             QString key;
-            if (!writePng(image,key,false)) return false;
+            if (!writePng(image,key,false,pending.take(image.cacheKey()))) return false;
             refs.append(QJsonArray{it.key(),key});
         }
         return true;
@@ -861,6 +923,12 @@ bool encodeRevision(const Document &doc, const QString &id, int revision, const 
     if (hasReferences) data.insert("references",references);
     if (schema>=ToolsSchema) data.insert("drawingTools",encodeTools(doc));
     if (doc.expanded()) data.insert("cameraRect",rectData(doc.aperture()));
+    // Choose the format after content deduplication, preserving ordinary
+    // projects and held drawings even with thousands of tile references.
+    if (writer.keys.size()>PreviousMaxObjects) {
+        data.insert("schema",LargeSchema);
+        data.insert("baseSchema",schema);
+    }
     bytes = QJsonDocument(data).toJson(QJsonDocument::Compact);
     if(bytes.size()>MaxManifestBytes)
         return fail("Project metadata exceeds 4 MiB. Reduce the number of layers, drawings or keys before saving.");

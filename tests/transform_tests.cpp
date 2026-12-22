@@ -328,6 +328,77 @@ struct Workspace {
     }
 };
 
+void groupTransforms() {
+    Workspace w;
+    auto &s=w.f.s;
+    auto &doc=s.project.doc;
+    auto &rows=doc.layers;
+    const auto original=w.f.image();
+    const int ink=rows.first().id;
+    rows[0].stack.depth=1;
+    Layer group{doc.nextId++,"Actor",true,false,{}};
+    group.stack.group=group.stack.collapsed=true;
+    group.stack.blend=Blend::PassThrough;
+    rows.prepend(group);
+    s.select({0,3});
+    check(doc.valid() && w.f.image()==original,"Invalid group fixture");
+    w.open();
+    w.field("X")->setValue(-12);
+    check(w.draft && w.draft->image(3).pixelColor(222,81)==Qt::green &&
+          w.f.image()==original && !s.dirty(),"Group transform did not preview on the canvas");
+    w.key(Qt::Key_Escape);
+    check(!s.dirty() && !w.draft && !w.panel.active(),"Cancelled group edited the document");
+    w.open();
+    w.field("X")->setValue(-12);
+    check(w.panel.apply() && s.before.size()==1 && rows[0].stack.group && rows[1].id==ink &&
+          rows[0].motion.value(PositionX,3)==-12 && doc.image(9).pixelColor(222,81)==Qt::green,
+          "Applying a group transform lost its structure or only changed one frame");
+    check(s.history(true) && w.f.image()==original,"Undo did not restore the group");
+
+    auto &keys=rows[0].motion.tracks[PositionY].keys;
+    keys.insert(0,Key{0});
+    keys.insert(10,Key{-10});
+    const auto motion=rows[0].motion;
+    w.open();
+    w.field("X")->setValue(6);
+    check(w.panel.apply() && rows[0].motion==motion && doc.image(10).pixelColor(240,71)==Qt::green,
+          "Group transform discarded motion keys or child animation");
+    check(s.history(true),"Undo animated group");
+    auto source=GroupTransform::from(s);
+    check(bool(source),"Failed to start group warp");
+    PixelPose pose;
+    pose.warp.shear(.05,0.);
+    auto skew=source->preview(s,pose,true,false);
+    check(skew && skew->valid() && skew->layers[0].motion==motion &&
+          skew->image(3)!=w.f.image(),"Skew lost group animation");
+    pose.warp=QTransform(1,0,.0002,0,1,0,0,0,1);
+    auto warp=source->preview(s,pose,true,false);
+    check(warp && warp->valid() && warp->layers[0].effects.first().type==Fx::Perspective &&
+          warp->image(3)!=w.f.image(),"Group perspective was not editable");
+    rows[0].locked=true;
+    check(!w.panel.open(),"Locked group accepted edits");
+
+    Workspace art;
+    auto &session=art.f.s;
+    auto &drawing=session.project.doc.layers[0].drawings[0];
+    drawing.artwork[0].stack.depth=1;
+    Artwork folder;
+    folder.name="Colors";
+    folder.stack.group=true;
+    folder.pixels.size=art.f.size;
+    drawing.artwork.prepend(folder);
+    session.select({0,3,0});
+    check(session.project.doc.valid(),"Invalid artwork fixture");
+    art.open();
+    art.field("Y")->setValue(-5);
+    check(art.panel.apply() && art.f.image().pixelColor(234,77)==Qt::green &&
+          session.drawing()->artwork.size()==2 && session.artwork()->stack.group,
+          "Artwork group transform failed to preserve layers");
+    check(session.history(true) && art.f.image()==original,"Artwork group undo");
+    session.project.doc.layers[0].drawings[0].artwork[1].locked=true;
+    check(!art.panel.open(),"Group transform would overwrite locked pixels");
+}
+
 void liveGestures() {
     Workspace w;
     auto &f = w.f;
@@ -434,6 +505,63 @@ void liveControls() {
           "Whole artwork apply did not move every painted island");
 }
 
+void inlineActions() {
+    Workspace w;
+    auto &f = w.f;
+    f.select();
+    w.open();
+    const auto source = f.image(), mask = f.c.selectionMask();
+    PixelHandles pose;
+    pose.reset(f.region);
+    auto controls = [&] { return pose.actions(f.c.artworkTransform(), f.c.rect()); };
+    const auto initial = controls();
+    for (QRect area : {QRect(0,0,233,f.c.height()),QRect(336,0,256,f.c.height())}) {
+        const auto visible=pose.actions(f.c.artworkTransform(),area);
+        check(QRectF(area).contains(visible.panel),"Action controls hidden behind the drawer");
+    }
+    const auto bounds = f.c.artworkTransform().mapRect(QRectF(f.region));
+    check(initial.panel.top() > bounds.bottom() &&
+          std::abs(initial.panel.center().x() - bounds.center().x()) < 1.,
+          "Action controls not centered below the selection");
+    drag(f.c, initial.apply.center(), initial.apply.center() + QPointF(5, 3));
+    check(w.panel.active() && !w.draft && !f.s.dirty(),
+          "Disabled on-canvas Apply started a drag or committed an identity transform");
+    w.key(Qt::Key_Right, Qt::ShiftModifier);
+    pose.pose.offset = {10, 0};
+    f.c.rotate(25);
+    f.c.flip(true);
+    f.c.zoomBy(1.2, QRectF(f.c.rect()).center());
+    const auto bar = controls();
+    check(bar.panel != initial.panel && bar.panel.size() == initial.panel.size() &&
+          w.panel.cursorAt(bar.apply.center(), {}) == Qt::PointingHandCursor &&
+          w.panel.cursorAt(bar.cancel.center(), {}) == Qt::PointingHandCursor,
+          "Navigation changed the size or hit targets of the transform controls");
+    drag(f.c, bar.apply.center(), bar.cancel.center());
+    check(w.panel.active() && w.draft && w.field("X")->value() == 10 && !f.s.dirty(),
+          "Dragging off Apply committed, cancelled or moved the selection");
+    check(w.panel.press(bar.apply.center(), {}, {}) && f.c.cancelInspectorGesture() &&
+          w.panel.active() && w.draft && !f.s.dirty(), "Interrupted Apply lost the draft");
+    drag(f.c, bar.cancel.center(), bar.cancel.center());
+    check(!w.panel.active() && !w.draft && f.image() == source && f.c.selectionMask() == mask &&
+          f.s.before.isEmpty(), "On-canvas Cancel changed pixels, selection or history");
+
+    f.c.resetView();
+    w.open();
+    w.field("Y")->setValue(160);
+    w.button("Free")->click();
+    pose.pose.offset = {0, 160};
+    const auto nearEdge = controls();
+    const auto handle = f.c.artworkTransform().map(QPointF(260, 290));
+    check(QRectF(f.c.rect()).contains(nearEdge.panel) &&
+          nearEdge.hit(handle) == TransformActions::None && w.panel.cursorAt(handle, {}) == Qt::SizeVerCursor,
+          "Transform controls obscured a lower edge handle or left the visible canvas");
+    const auto expected = w.draft->image(3);
+    drag(f.c, nearEdge.apply.center(), nearEdge.apply.center());
+    check(!w.panel.active() && !w.draft && f.image() == expected && f.s.before.size() == 1 &&
+          f.c.history(true) && f.image() == source && f.c.selectionMask() == mask,
+          "On-canvas Apply did not produce one reversible edit");
+}
+
 void liveWarp() {
     Workspace w;
     auto &f = w.f;
@@ -536,6 +664,8 @@ int main(int argc, char **argv) {
         clipboard();
         liveGestures();
         liveControls();
+        inlineActions();
+        groupTransforms();
         liveWarp();
         tabletDrag();
         liveGuards();

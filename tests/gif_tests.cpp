@@ -112,6 +112,23 @@ void clockAndTransparency(QDir root) {
     CHECK(gifSourceFrame(o,1,gifFrames(o,1)-1)==o.last);
 }
 
+void lineBoil(QDir root) {
+    auto doc=scene({96,72},12);
+    auto ink=solid(doc.size,Qt::transparent);
+    QPainter p(&ink);
+    p.setPen(QPen(Qt::black,4));
+    p.drawEllipse(14,12,63,44);
+    p.end();
+    auto &row=doc.layers.first();
+    row.drawings.first().artwork.first().pixels.importImage(ink);
+    row.effects={makeEffect(Fx::LineBoil)};
+    auto o=options(doc,root.filePath("Line Boil.gif"));
+    o.first=2; // Start halfway through the first hold.
+    CHECK(writeGif(doc,o).status==SequenceStatus::Completed);
+    CHECK(gifPreview(doc.image(0),o)!=gifPreview(doc.image(2),o));
+    verify(o,doc.fps,[&](int i){return gifPreview(doc.image((i+1)%6),o);});
+}
+
 void orderedScenes(QDir root) {
     auto doc=scene({8,5},5,12);
     doc.background=Qt::red;
@@ -210,6 +227,7 @@ int main(int argc,char **argv) {
         CHECK(folder.isValid());
         const QDir root(folder.path());
         clockAndTransparency(root);
+        lineBoil(root);
         orderedScenes(root);
         palettes(root);
         safePublish(root);

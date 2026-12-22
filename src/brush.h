@@ -1,4 +1,5 @@
 #pragma once
+#include "canvas_limits.h"
 #include "wet_mix.h"
 #include <QImage>
 #include <QMap>
@@ -7,6 +8,10 @@
 #include <QStringList>
 #include <optional>
 namespace cel {
+// A saved slider range is independent of the largest supported diameter.
+// Older presets omit the range and keep their original slider sensitivity.
+inline constexpr int DefaultBrushMaxSize=128;
+inline constexpr int MaxBrushSize=MaxCanvasDimension;
 enum class GrainMode { Paper, Stroke, Stamp };
 // Percent values are relative to the brush diameter or full coverage.
 // Positive pressure tapers toward the minimum at light pressure.
@@ -61,6 +66,9 @@ struct Brush : BrushStamp {
     bool wetActive() const {return wet.wetness>0 && !dual.enabled;}
     double mix=0, mixJitter=0, hue=0, saturation=0, brightnessJitter=0; // 0..100%, hue 0..180 degrees
     bool perDab=false;
+    // Selectable pen diameter in pixels. Stamp dynamics scale this size independently.
+    int minSize=1,maxSize=DefaultBrushMaxSize;
+    bool allowsSize(double width) const {return width>=minSize && width<=maxSize;}
     bool active() const;
     bool operator==(const Brush &) const =default;
 };

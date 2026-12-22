@@ -12,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <algorithm>
+#include <utility>
 using namespace cel;
 #define CHECK(condition) do{if(!(condition)) throw std::runtime_error(std::string(#condition)+" at line "+std::to_string(__LINE__));}while(0)
 namespace {
@@ -360,8 +361,42 @@ void divergingCopies(const QString &folder) {
     CHECK(!save(folder,*opened,message) && !QFileInfo::exists(folder));
     CHECK(save(folder+"-moved",*opened,message) && opened->revision==3);
 }
+void denseTiles(const QString &path) {
+    Project project{Document::create(false,{TileEdge*12+37,63}),{},0};
+    auto &pixels=project.doc.layers.first().drawings.first().artwork.first().pixels;
+    for (int key=0;key<pixels.tileCount();++key) {
+        QImage image(pixels.tileRect(key).size(),QImage::Format_ARGB32_Premultiplied);
+        image.fill(qRgb(key*15,100,90));
+        pixels.tiles.insert(key,image);
+    }
+    pixels.tiles[1]=pixels.tiles[0]; // shared within the lookahead window
+    pixels.tiles[11]=pixels.tiles[0].copy(); // repeated pixels in a new allocation
+    QString message;
+    CHECK(!save(path,project,message,Fault::DuringObject));
+    CHECK(!QFile::exists(path+"/manifest.json"));
+    CHECK(save(path,project,message));
+    QDir objects(path+"/objects");
+    CHECK(objects.entryList({"*.png"},QDir::Files).size()==pixels.tileCount()-2);
+    for (const auto &tile:std::as_const(pixels.tiles)) {
+        QByteArray png;
+        QBuffer output(&png);
+        CHECK(output.open(QIODevice::WriteOnly) && tile.save(&output,"PNG"));
+        const auto hash=QCryptographicHash::hash(png,QCryptographicHash::Sha256).toHex();
+        CHECK(bytes(objects.filePath(QString::fromLatin1(hash)+".png"))==png);
+    }
+    const auto old=project.doc.image(0);
+    pixels.tiles[5].fill(Qt::blue);
+    CHECK(!save(path,project,message,Fault::DuringObject));
+    auto restored=load(path,message);
+    CHECK(restored && !restored->recovered && restored->doc.image(0)==old);
+    CHECK(save(path,project,message));
+    restored=load(path,message);
+    CHECK(restored && restored->doc.image(0)==project.doc.image(0));
+}
+
 void recovery() {
     QTemporaryDir folder;CHECK(folder.isValid());
+    denseTiles(folder.filePath("Dense.celproj"));
     legacyProject(folder.filePath("Old scene.celproj"));
     layeredProject(folder.path());
     divergingCopies(folder.filePath("Branch.celproj"));

@@ -109,7 +109,8 @@ LiveTransform::LiveTransform(Session &session,Canvas &surface,QWidget *parent)
     flipY=icon(rotation,"FlipY",Glyph::MirrorY,"Flip vertically");
     divider();
     auto *options=row();
-    options->addWidget(label("Sampling"));
+    samplingLabel=label("Sampling");
+    options->addWidget(samplingLabel);
     sampling=new QComboBox;
     sampling->setObjectName("transformSampling");
     sampling->setAccessibleName("Sampling");
@@ -150,7 +151,7 @@ LiveTransform::LiveTransform(Session &session,Canvas &surface,QWidget *parent)
     connect(zoom,&QPushButton::clicked,this,&LiveTransform::focusSource);
     connect(reset,&QPushButton::clicked,this,[this] {
         if (!active()) return;
-        handles.reset(lift->clip.bounds);
+        handles.reset(bounds());
         rebuild();
         canvas.setFocus();
     });
@@ -221,27 +222,43 @@ LiveTransform::Source LiveTransform::current() const {
 }
 
 bool LiveTransform::matches() const {
-    return active() && !canvas.cameraPreview && !canvas.playing && source==current() &&
-           s.artwork() && s.blocked().isEmpty();
+    if (!active() || canvas.cameraPreview || canvas.playing || source!=current()) return false;
+    if (group) return canTransformGroup(s,!group->timeline,group->timeline ? s.target.row : s.target.art);
+    return s.artwork() && s.blocked().isEmpty();
 }
 
 bool LiveTransform::open() {
     canvas.finish();
     closeTool();
-    if (!s.blocked().isEmpty() || !canvas.canEditPixels(canvas.rect().center())) return false;
-    lift=PixelLift::from(s,canvas.pixelSelection());
-    if (!lift) return false;
+    const bool folder=s.row().stack.group || (s.artwork() && s.artwork()->stack.group);
+    if (!s.row().stack.group && !canvas.canEditPixels(canvas.rect().center())) return false;
+    if (folder) group=GroupTransform::from(s);
+    else if (s.blocked().isEmpty()) lift=PixelLift::from(s,canvas.pixelSelection());
+    if (!active()) return false;
     source=current();
     sampledMatrix.reset();
+    setAccessibleName(folder ? "Transform group" : "Transform pixels");
+    samplingLabel->setVisible(!timelineGroup());
+    sampling->setVisible(!timelineGroup());
+    auto *perspective=modes->button(static_cast<int>(TransformMode::Perspective));
+    const auto &doc=s.project.doc;
+    perspective->setEnabled(!timelineGroup() || (!canvas.bypassEffects && doc.cameraRow()<0 &&
+        !doc.expanded() && s.row().effects.size()<MaxEffects));
+    perspective->setToolTip(perspective->isEnabled() ? "Drag one corner to change perspective. The other three stay fixed." :
+        "Group perspective needs an available effect slot, enabled effects and a fixed canvas without a camera.");
     modes->button(static_cast<int>(TransformMode::Normal))->setChecked(true);
-    handles.reset(lift->clip.bounds);
-    const auto names=s.row().name+"  /  "+s.artwork()->name;
+    handles.reset(bounds());
+    const auto names=timelineGroup() ? s.row().name : s.row().name+"  /  "+s.artwork()->name;
     target->setToolTip(names);
     target->setText(target->fontMetrics().elidedText(names,Qt::ElideMiddle,std::max(185,width()-96)));
-    const auto *d=s.drawing();
-    const QString span=d->begin+1==d->end ? QString("Frame %1").arg(d->end) :
-                       QString("Frames %1–%2").arg(d->begin+1).arg(d->end);
-    frames->setText((canvas.hasSelection() ? "Selected pixels  ·  " : "All pixels  ·  ")+span);
+    if (timelineGroup()) frames->setText("Group  ·  All frames");
+    else {
+        const auto *d=s.drawing();
+        const QString span=d->begin+1==d->end ? QString("Frame %1").arg(d->end) :
+                           QString("Frames %1–%2").arg(d->begin+1).arg(d->end);
+        frames->setText((folder ? "Artwork group  ·  " : canvas.hasSelection() ?
+                         "Selected pixels  ·  " : "All pixels  ·  ")+span);
+    }
     rebuild();
     canvas.setFocus();
     return true;
@@ -249,8 +266,10 @@ bool LiveTransform::open() {
 
 void LiveTransform::closeTool() {
     if (!active()) return;
+    held=TransformActions::None;
     handles.cancel();
     lift.reset();
+    group.reset();
     draft.reset();
     applyButton->setEnabled(false);
     if (preview) preview(nullptr);
@@ -277,7 +296,9 @@ void LiveTransform::rebuild() {
     if (sampledMatrix!=matrix || bilinear!=sampledBilinear) {
         sampledMatrix=matrix;
         sampledBilinear=bilinear;
-        draft=changed ? lift->preview(s,matrix,bilinear) : std::nullopt;
+        if (!changed) draft.reset();
+        else if (group) draft=group->preview(s,pose,bilinear,canvas.bypassEffects);
+        else draft=lift->preview(s,matrix,bilinear);
         if (preview) preview(draft ? &*draft : nullptr);
     }
     auto set=[](QDoubleSpinBox *box,double n) {
@@ -291,8 +312,11 @@ void LiveTransform::rebuild() {
     set(heightPercent,std::abs(pose.scaleY)*100);
     flipX->setChecked(pose.scaleX<0);
     flipY->setChecked(pose.scaleY<0);
-    const bool clipped=!QRectF({},s.project.doc.size).contains(matrix.mapRect(QRectF(lift->clip.bounds)));
-    message->setText(changed && !draft ? "No pixels would remain on the canvas." :
+    const bool clipped=!timelineGroup() && !QRectF({},s.project.doc.size).contains(matrix.mapRect(bounds()));
+    message->setText(timelineGroup() && changed && !draft ? "Outside the group's transform range. Try a smaller change." :
+                     timelineGroup() && !matrix.isAffine() ? "Perspective will be added as an editable group effect." :
+                     group && changed && !draft ? "Keep part of every artwork layer on the canvas." :
+                     changed && !draft ? "No pixels would remain on the canvas." :
                      clipped ? "Pixels outside the canvas will be trimmed." : "");
     message->setVisible(!message->text().isEmpty());
     applyButton->setEnabled(draft.has_value());
@@ -300,14 +324,16 @@ void LiveTransform::rebuild() {
 }
 
 bool LiveTransform::apply() {
-    if (!matches() || !draft || handles.dragging() || !canvas.canEditPixels(canvas.rect().center())) return false;
+    if (!matches() || !draft || handles.dragging() || held!=TransformActions::None ||
+        (!timelineGroup() && !canvas.canEditPixels(canvas.rect().center()))) return false;
     QString error;
     if (!fitsStorage(*draft,error)) {
         message->setText(error);
         message->show();
         return false;
     }
-    auto mask=lift->clip.mappedSelection(s.project.doc.size,handles.pose.matrix(),sampling->currentIndex()==0);
+    auto mask=group ? canvas.pixelSelection() :
+        lift->clip.mappedSelection(s.project.doc.size,handles.pose.matrix(),sampling->currentIndex()==0);
     if (!canvas.commitPixelTransform(*draft,std::move(mask))) {
         message->setText("Could not apply the transform. Try a smaller change.");
         message->show();
@@ -320,7 +346,7 @@ bool LiveTransform::apply() {
 void LiveTransform::focusSource() {
     if (!matches() || !canvas.acceptsNavigation()) return;
     const auto transform=handles.pose.matrix()*canvas.artworkTransform();
-    const auto frame=transform.mapRect(QRectF(lift->clip.bounds));
+    const auto frame=transform.mapRect(bounds());
     if (frame.isEmpty()) return;
     const auto point=canvas.sceneTransform().inverted().map(frame.center());
     canvas.setViewScale(canvas.viewScale()*std::min((canvas.width()-96)/frame.width(),
@@ -329,31 +355,54 @@ void LiveTransform::focusSource() {
     canvas.setFocus();
 }
 
+TransformActions LiveTransform::actionBox() const {
+    return handles.actions(canvas.artworkTransform(),actionViewport ? actionViewport() : canvas.rect());
+}
+
 void LiveTransform::overlay(QPainter &p,const QTransform &) const {
     if (!active()) return;
     const auto view=canvas.artworkTransform();
-    if (canvas.hasSelection()) {
+    if (lift && canvas.hasSelection()) {
         p.save();
         p.setTransform(handles.pose.matrix()*view);
         canvas.pixelSelection().paintOverlay(p,Qt::black,false);
         p.restore();
     }
     handles.paint(p,view);
+    actionBox().paint(p,applyButton->isEnabled(),pressing ? held : TransformActions::None);
 }
 
 bool LiveTransform::press(QPointF point,const QTransform &,Qt::KeyboardModifiers mods) {
-    if (!matches() || !canvas.canEditPixels(point)) return false;
+    if (!matches() || (!timelineGroup() && !canvas.canEditPixels(point))) return false;
     canvas.setFocus();
+    held=actionBox().hit(point);
+    if (held!=TransformActions::None) {
+        pressing=true;
+        return true;
+    }
     return handles.press(point,canvas.artworkTransform(),mods);
 }
 
 void LiveTransform::move(QPointF point,const QTransform &,Qt::KeyboardModifiers mods,bool final) {
     if (!matches()) return;
+    if (held!=TransformActions::None) {
+        pressing=actionBox().hit(point)==held;
+        if (!final) return;
+        const auto clicked=std::exchange(held,TransformActions::None);
+        if (pressing && clicked==TransformActions::Cancel) dismiss();
+        else if (pressing && clicked==TransformActions::Apply && applyButton->isEnabled()) apply();
+        return;
+    }
     handles.move(point,canvas.artworkTransform(),mods,final);
     rebuild();
 }
 
 bool LiveTransform::cancel() {
+    if (held!=TransformActions::None) {
+        held=TransformActions::None;
+        canvas.update();
+        return true;
+    }
     if (!handles.cancel()) return false;
     rebuild();
     return true;
@@ -369,7 +418,7 @@ bool LiveTransform::keyPress(int key,Qt::KeyboardModifiers mods) {
         apply();
         return true;
     }
-    if (!matches() || handles.dragging()) return false;
+    if (!matches() || handles.dragging() || held!=TransformActions::None) return false;
     QPointF delta;
     switch (key) {
     case Qt::Key_Left: delta={-1,0};break;
@@ -384,6 +433,13 @@ bool LiveTransform::keyPress(int key,Qt::KeyboardModifiers mods) {
 }
 
 Qt::CursorShape LiveTransform::cursorAt(QPointF point,const QTransform &) const {
-    return active() ? handles.cursorAt(point,canvas.artworkTransform()) : Qt::ArrowCursor;
+    if (!active()) return Qt::ArrowCursor;
+    if (!handles.dragging()) {
+        const auto action=actionBox().hit(point);
+        if (action==TransformActions::Cancel || (action==TransformActions::Apply && applyButton->isEnabled()))
+            return Qt::PointingHandCursor;
+        if (action!=TransformActions::None) return Qt::ArrowCursor;
+    }
+    return handles.cursorAt(point,canvas.artworkTransform());
 }
 } // namespace cel

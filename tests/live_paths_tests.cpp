@@ -122,6 +122,9 @@ void editNodes() {
     t.click("pathRemove");
     CHECK(t.s.row().vectorArt->shapes.size()==2);
     auto *slider=t.get<QSlider>("pathWeight");
+    t.get<QDoubleSpinBox>("pathWidth")->setValue(MaxBrushSize);
+    CHECK(t.item().width==MaxBrushSize && slider->value()==MaxBrushSize*10);
+    t.undo();
     const auto before=t.s.before.size();
     slider->setSliderDown(true);slider->setValue(73);slider->setValue(86);
     CHECK(t.preview && t.item().width!=8.6);

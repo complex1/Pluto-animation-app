@@ -4,8 +4,8 @@
 
 namespace cel {
 namespace {
-bool validControls(double width,double strength) {
-    return width>=1 && width<=128 && strength>=1 && strength<=100;
+bool validControls(const Brush &brush,double width,double strength) {
+    return brush.allowsSize(width) && strength>=1 && strength<=100;
 }
 QString packError(const QString &name,qsizetype count) {
     if (name.size()>80 || name.trimmed().isEmpty() || !name.isValidUtf16() || name.contains(QChar::Null))
@@ -18,7 +18,7 @@ constexpr auto tooLarge="Choose a brush pack of 64 MiB or less.";
 }
 
 QJsonObject encodePreset(const Preset &p) {
-    if (!validControls(p.width,p.strength)) return {};
+    if (!validControls(p.brush,p.width,p.strength)) return {};
     const auto brush=encodeBrush(p.brush);
     if (brush.isEmpty()) return {};
     return {{"format","celstudio-brush"},{"version",1},{"width",p.width},
@@ -28,9 +28,8 @@ QJsonObject encodePreset(const Preset &p) {
 std::optional<Preset> decodePreset(const QJsonObject &o) {
     if (o.value("format")!="celstudio-brush" || o.value("version").toInt()!=1) return {};
     const auto width=o.value("width").toDouble(),strength=o.value("strength").toDouble();
-    if (!validControls(width,strength)) return {};
     const auto brush=decodeBrush(o.value("brush").toObject());
-    if (!brush) return {};
+    if (!brush || !validControls(*brush,width,strength)) return {};
     return Preset{*brush,width,strength};
 }
 

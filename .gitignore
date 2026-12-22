@@ -15,6 +15,7 @@ node_modules/
 .idea/
 *.local.md
 /.venv/
+/integration/codex/vision_character
 
 # Keep private validation traces and legacy development snapshots local.
 /docs/p[0-9]*/

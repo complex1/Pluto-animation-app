@@ -15,6 +15,10 @@ public:
     static constexpr qint64 LoopLimit=192*MiB, EditLimit=64*MiB;
     explicit PreviewCache(qint64 budget=LoopLimit) : budget(budget) {}
     void clear();
+    // Only an existing raster cel changed, at the start of a new stroke.
+    void advanceStroke(quint64 previous,quint64 revision,int row);
+    // Manual frame step in an otherwise unchanged, flat raster stack.
+    void seekBackdrop(const Document &doc,int frame,quint64 revision,int row);
     void render(QPainter &p,const Document &doc,int frame,quint64 revision,bool through,
                 bool references,bool playing,int strokeRow=-1);
 

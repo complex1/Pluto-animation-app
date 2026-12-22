@@ -71,6 +71,19 @@ struct Fixture {
     }
 };
 
+void largeBrush() {
+    Fixture f;
+    f.canvas.brush.maxSize=MaxBrushSize;
+    f.canvas.penSize=MaxBrushSize;
+    f.mouse({60,120},{360,120});
+    CHECK(f.shapes().size()==1 && f.shapes().first().width==MaxBrushSize);
+    CHECK(f.s.project.doc.valid() && f.s.project.doc.image(0).pixelColor(10,10)==Qt::red);
+    const auto art=*f.row().vectorArt;
+    CHECK(decodeVector(encodeVector(art))==art);
+    CHECK(f.canvas.history(true) && f.shapes().isEmpty());
+    CHECK(f.canvas.history(false) && *f.row().vectorArt==art);
+}
+
 void uniformAndPressure() {
     Fixture f;
     f.pressureLine();
@@ -359,6 +372,7 @@ void coincidentCopies() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
+        largeBrush();
         uniformAndPressure();
         gestures();
         transformedFill();

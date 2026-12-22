@@ -1145,7 +1145,7 @@ struct LivePaths::Panel {
         auto *bar=row(column);
         heading(bar,"STROKE");
         width=field<QDoubleSpinBox>(bar,"pathWidth","Stroke width");
-        width->setRange(0,4096);
+        width->setRange(0,MaxBrushSize);
         width->setSuffix(" px");
         width->setSingleStep(.5);
         connect(width,&QDoubleSpinBox::valueChanged,&ui,[this](double px){

@@ -2,7 +2,10 @@
 #include "model.h"
 
 namespace cel {
-inline constexpr int MaxObjects = 2048;
+// Up to 30 fully painted UHD drawings and two held layers (15 × 9
+// tiles each). At 256 × 256 RGBA this bounds distinct tiles to 1080 MiB.
+// Reference images also count here and have their own pixel budget.
+inline constexpr int MaxObjects = 4320;
 enum class Fault { None, DuringObject, AfterObjects, AfterCheckpoint, DuringManifest };
 struct Project {
     Document doc;

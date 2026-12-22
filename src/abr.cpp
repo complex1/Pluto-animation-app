@@ -246,7 +246,10 @@ class Importer {
             if (diameter<=0) diameter=sampled->diameter;
         }
         const double spacing=shape.spacingOn ? shape.spacing : 0;
-        value.width=std::clamp(diameter,1.,128.);
+        // The exported diameter is independent of the stored mask resolution.
+        // Keep fractional sizes inside the integer limits of the new preset.
+        value.width=std::clamp(diameter,1.,double(MaxBrushSize));
+        brush.maxSize=std::max(brush.maxSize,int(std::ceil(value.width)));
         brush.spacing=std::clamp(spacing,1.,200.);
         brush.dynamics.compression=100-std::clamp(shape.roundness,5.,100.);
         brush.angle=std::remainder(-shape.angle,360.);
@@ -339,8 +342,8 @@ public:
         if (computed) warnings<<QString("Approximated %1 computed %2 using grayscale coverage.").arg(computed).arg(computed==1 ? "tip" : "tips");
         if (converted) warnings<<QString("Converted %1 %2 from 16-bit to 8-bit coverage.").arg(converted).arg(converted==1 ? "mask" : "masks");
         if (resized) warnings<<QString("Reduced %1 %2 to 512 px on the longest side.").arg(resized).arg(resized==1 ? "mask" : "masks");
-        if (clamped) warnings<<QString("Adjusted %1 %2 to fit size (1–128 px), spacing (1–200%) or roundness (5–100%) limits.")
-            .arg(clamped).arg(clamped==1 ? "preset" : "presets");
+        if (clamped) warnings<<QString("Adjusted %1 %2 to fit size (1–%3 px), spacing (1–200%) or roundness (5–100%) limits.")
+            .arg(clamped).arg(clamped==1 ? "preset" : "presets").arg(MaxBrushSize);
         return std::move(result);
     }
 };

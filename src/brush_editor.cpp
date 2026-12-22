@@ -1,4 +1,5 @@
 #include "brush_editor.h"
+#include "brush_tip.h"
 #include "ui_theme.h"
 #include "model.h"
 #include "brush_library.h"
@@ -21,8 +22,16 @@ class Page final : public QWidget {
     DabState state;
     const bool linear;
     const double exponent;
+    // The preview and sketchpad have a much smaller working area than
+    // the canvas. Keep large samples legible without changing the preset.
+    int sampleDivisor() const {
+        int divisor=1;
+        while (preset.width/divisor>std::max(128,width()/3)) divisor*=2;
+        return divisor;
+    }
     Stroke startStroke(quint32 serial) const {
         auto stroke=brushpreview::pen(preset,primary,secondary,serial);
+        stroke.width/=sampleDivisor();
         stroke.linearBlend=linear;
         stroke.pressureExponent=exponent;
         return stroke;
@@ -44,9 +53,10 @@ class Page final : public QWidget {
             return d.scatter ? diameter*(d.scatter+d.size.maximum*.5+6.)*.01 : 0.;
         };
         const auto &b=preset.brush;
-        double margin=clearance(b.dynamics,preset.width);
+        auto stroke=startStroke(0);
+        double margin=clearance(b.dynamics,stroke.width);
         if (b.dual.enabled)
-            margin=std::max(margin,clearance(b.dual.secondary.dynamics,preset.width*b.dual.size*.01));
+            margin=std::max(margin,clearance(b.dual.secondary.dynamics,stroke.width*b.dual.size*.01));
         // The original curve already leaves 4% on either side. Inset
         // the path only when a scatter cloud needs more breathing room.
         const double pad=std::clamp((margin-width()*.04)/.92,0.,width()*.32);
@@ -57,7 +67,7 @@ class Page final : public QWidget {
         path.cubicTo(.82*w,.04*h,.60*w,.89*h,.96*w,.57*h);
         if (pad) path.translate(pad,0);
         if (paintBehind) brushpreview::swatches(paper,size(),secondary);
-        brushpreview::trail(paper,startStroke(0),path,180);
+        brushpreview::trail(paper,stroke,path,180);
     }
     void add(QPointF point,quint64 time,double pressure,bool start,bool stop,bool penInput,
              double tiltX=0,double tiltY=0,std::optional<double> rotation={}) {
@@ -122,6 +132,16 @@ class Page final : public QWidget {
                        ? "Use Add paint, then draw across the colors" : "Draw here to try your brush");
         }
         paper.composite(p);
+        if (const int divisor=sampleDivisor();divisor>1) {
+            const QString ratio=QString("1:%1").arg(divisor);
+            QRect badge(0,0,p.fontMetrics().horizontalAdvance(ratio)+14,p.fontMetrics().height()+5);
+            badge.moveBottomRight(rect().bottomRight()-QPoint(6,6));
+            p.setPen(Qt::NoPen);
+            p.setBrush(ui::alpha(QColor(ui::well),218));
+            p.drawRoundedRect(badge,4,4);
+            p.setPen(QColor(ui::text));
+            p.drawText(badge,Qt::AlignCenter,ratio);
+        }
     }
 public:
     std::function<void()> changed=[]{};
@@ -528,7 +548,8 @@ class Studio final : public QDialog {
         const auto data=QJsonDocument::fromJson(file.read(maxFile+1)).object();
         auto value=decodePreset(data);
         if (!value && !data.contains("format")) {
-            if (auto brush=decodeBrush(data)) value=Preset{*brush,current.width,current.strength};
+            if (auto brush=decodeBrush(data))
+                value=Preset{*brush,std::clamp<double>(current.width,brush->minSize,brush->maxSize),current.strength};
         }
         if (!value) return status("This file does not contain a supported brush.",true);
         stageDraft();
@@ -696,7 +717,48 @@ class Studio final : public QDialog {
                 &n==&dual.brightness || &n==&dual.contrast) refresh();
             else updatePages();
         });
-        fields.append([&n,slider,spin]{spin->setValue(n);slider->setValue(qRound(n));});
+        fields.append([this,&n,slider,spin]{
+            if (&n==&current.width) {
+                slider->setRange(current.brush.minSize,current.brush.maxSize);
+                spin->setRange(current.brush.minSize,current.brush.maxSize);
+            }
+            spin->setValue(n);
+            slider->setValue(qRound(n));
+        });
+    }
+    void sizeLimits(QVBoxLayout *box) {
+        auto *row=line(box);
+        auto limit=[&](bool lower) {
+            const auto label=lower ? "Min size" : "Max size";
+            auto *caption=new QLabel(label);
+            auto *spin=new QSpinBox;
+            spin->setObjectName(lower ? "brushMinSize" : "brushMaxSize");
+            spin->setAccessibleName(lower ? "Minimum brush size" : "Maximum brush size");
+            spin->setToolTip(QString("Type 1–%1 px to set this brush’s size range. Pressure is set in Dynamics.").arg(MaxBrushSize));
+            spin->setRange(1,MaxBrushSize);
+            spin->setSuffix(" px");
+            spin->setKeyboardTracking(false);
+            spin->setFixedWidth(std::max(90,spin->sizeHint().width()));
+            caption->setBuddy(spin);
+            row->addWidget(caption,1);
+            row->addWidget(spin);
+            connect(spin,&QSpinBox::valueChanged,this,[this,lower](int value) {
+                if (syncing) return;
+                auto &b=current.brush;
+                // Preserve the limit the artist just edited, even when it
+                // crosses the opposite handle. Equal limits pin the width.
+                b.minSize=lower ? value : std::min(value,b.minSize);
+                b.maxSize=lower ? std::max(value,b.maxSize) : value;
+                current.width=std::clamp<double>(current.width,b.minSize,b.maxSize);
+                refresh();
+            });
+            fields.append([this,spin,lower] {
+                spin->setValue(lower ? current.brush.minSize : current.brush.maxSize);
+            });
+        };
+        limit(true);
+        row->addSpacing(12);
+        limit(false);
     }
     QCheckBox *toggle(QBoxLayout *row,QString id,QString label,bool &value) {
         auto *box=new QCheckBox(label);
@@ -720,7 +782,7 @@ class Studio final : public QDialog {
         tabs->addTab(scroll,label);
         return box;
     }
-    void texture(QVBoxLayout *box,BrushStamp &b,bool isTip,QString id) {
+    QComboBox *texture(QVBoxLayout *box,BrushStamp &b,bool isTip,QString id) {
         auto &image=isTip ? b.tip : b.grain;
         auto *row=line(box);
         auto *tile=new QLabel;
@@ -734,6 +796,8 @@ class Studio final : public QDialog {
         select->setObjectName(id+"Texture");
         select->setAccessibleName(isTip ? "Tip texture" : "Grain texture");
         select->addItem(isTip ? "Round" : "None",QVariant::fromValue(QImage{}));
+        const int rectangle=isTip ? select->count() : -1;
+        if (isTip) select->addItem("Rectangle",rectangleTip());
         for (const auto &p : std::as_const(stock)) {
             const auto &map=isTip ? p.brush.tip : p.brush.grain;
             if (!map.isNull() && select->findData(map)<0) select->addItem(p.brush.name,map);
@@ -759,14 +823,16 @@ class Studio final : public QDialog {
         auto *flipX=toggle(flags,id+"FlipX","Flip X",isTip ? b.flipTipX : b.flipGrainX);
         auto *flipY=toggle(flags,id+"FlipY","Flip Y",isTip ? b.flipTipY : b.flipGrainY);
         const int stockCount=select->count();
-        fields.append([&b,select,tile,isTip,&image,stockCount,invert,flipX,flipY]{
-            for (auto *flag : {invert,flipX,flipY}) flag->setEnabled(!image.isNull());
+        fields.append([&b,select,tile,isTip,&image,stockCount,invert,flipX,flipY,rectangle]{
             int index=select->findData(image);
             if (index<0) {
                 if (select->count()>stockCount) select->removeItem(stockCount);
                 index=select->count();select->addItem("Custom",image);
             }
             select->setCurrentIndex(index);
+            // Flipping a solid tip does nothing and inverting it paints nothing.
+            for (auto *flag : {invert,flipX,flipY})
+                flag->setEnabled(!image.isNull() && (index!=rectangle || flag->isChecked()));
             QPixmap map(90,80);map.fill(QColor(ui::well));
             QPainter p(&map);
             p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -785,8 +851,9 @@ class Studio final : public QDialog {
             p.end();
             tile->setPixmap(map);
         });
-        connect(select,&QComboBox::currentIndexChanged,this,[this,select,&image](int index){
+        connect(select,&QComboBox::currentIndexChanged,this,[this,select,&image,&b,rectangle](int index){
             if (syncing || index<0) return;
+            if (index==rectangle) b.invertTip=b.flipTipX=b.flipTipY=false;
             image=select->itemData(index).value<QImage>();refresh();
         });
         connect(import,&QPushButton::clicked,this,[this,&image,isTip]{
@@ -799,6 +866,7 @@ class Studio final : public QDialog {
             image=loaded;refresh();
             status(QString("Loaded a %1 × %2 px grayscale texture. White paints and black leaves gaps.").arg(image.width()).arg(image.height()));
         });
+        return select;
     }
     void stampControls(QStackedLayout *tipStack,QStackedLayout *grainStack,QStackedLayout *dynamicsStack,BrushStamp &b,bool second) {
         const auto id=[second](QString name){
@@ -807,7 +875,7 @@ class Studio final : public QDialog {
             return "dual"+name;
         };
         auto *tip=stackBox(tipStack);
-        texture(tip,b,true,id("tip"));
+        auto *tipSource=texture(tip,b,true,id("tip"));
         tip->addSpacing(6);
         heading(tip,"STAMP PLACEMENT");
         number(tip,id("brushSpacing"),"Spacing",b.spacing,1,200);
@@ -913,6 +981,15 @@ class Studio final : public QDialog {
 
         auto *shape=stackBox(dynamicsStack);
         heading(shape,"TIP GEOMETRY");
+        auto *tipShape=new QComboBox;
+        tipShape->setObjectName(id("tipShape"));
+        tipShape->setAccessibleName("Tip shape");
+        tipShape->setModel(tipSource->model());
+        shape->addWidget(tipShape);
+        connect(tipShape,&QComboBox::currentIndexChanged,this,[this,tipSource](int index){
+            if (!syncing && index>=0) tipSource->setCurrentIndex(index);
+        });
+        fields.append([tipSource,tipShape]{tipShape->setCurrentIndex(tipSource->currentIndex());});
         number(shape,id("compression"),"Compression",d.compression,0,95);
         number(shape,id("stretch"),"Stretch",d.stretch,0,100);
         number(shape,id("shift"),"Shift",d.shift,-100,100);
@@ -1102,7 +1179,8 @@ class Studio final : public QDialog {
             } else current=row<0 ? initial : at(row);
             refresh(true);status("Settings restored.");
         });
-        number(controls,"brushWidth","Size",current.width,1,128," px");
+        number(controls,"brushWidth","Size",current.width,1,MaxBrushSize," px");
+        sizeLimits(controls);
         number(controls,"brushStrength","Strength",current.strength,1,100);
         stampTarget=new QComboBox;
         stampTarget->setObjectName("dualTarget");
@@ -1289,7 +1367,8 @@ public:
         connect(cancel,&QPushButton::clicked,this,&QDialog::reject);
         connect(apply,&QPushButton::clicked,this,[this]{
             if (name->text().trimmed().isEmpty()) return status("Enter a name for this brush.",true);
-            if (!validBrush(current.brush)) return status("Check the texture and brush settings.",true);
+            if (!validBrush(current.brush) || !current.brush.allowsSize(current.width))
+                return status("Check the texture and brush settings.",true);
             stageDraft();
             catalog.used(activeIndex);
             QString error;
@@ -1319,7 +1398,7 @@ public:
 bool editBrush(QWidget *parent,Brush &brush,double &width,double &strength,QColor a,QColor b,QString &error,
                bool linear,double pressureExponent,int initialTab,bool createNew,const QString &packPath) {
     error.clear();
-    if (!validBrush(brush) || !(width>=1 && width<=128 && strength>=1 && strength<=100)
+    if (!validBrush(brush) || !brush.allowsSize(width) || !(strength>=1 && strength<=100)
         || !(pressureExponent>=.25 && pressureExponent<=4) || !a.isValid() || !b.isValid()) {
         error="Check the brush size, strength and colors.";
         return false;

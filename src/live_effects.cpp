@@ -498,6 +498,17 @@ struct LiveEffects::Panel {
                 slider->setRange(0,1000);
                 slider->setAccessibleName(spec.label);
                 slider->setFixedHeight(18);
+                if (form==Fx::LineBoil) {
+                    static const QStringList hints{
+                        "How far the lines move. Set to zero for the original drawing.",
+                        "Smaller sizes make tighter wiggles. Larger sizes make broader bends.",
+                        "How many frames each variation stays on screen.",
+                        "How many different drawings appear before the pattern repeats.",
+                        "Pick a different pattern, or match this number across layers to keep their edges together."
+                    };
+                    num->setToolTip(hints.at(i));
+                    slider->setToolTip(hints.at(i));
+                }
                 layout->addWidget(slider);
                 connect(slider,&QSlider::sliderPressed,&ui,[this,i]{focus(i);begin();});
                 connect(slider,&QSlider::sliderReleased,&ui,[this]{finish();});

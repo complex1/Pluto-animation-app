@@ -9,7 +9,7 @@
 namespace cel {
 
 QStringList workspaceTools() {
-    return {"Brush","Eraser","Fill","Select","Magic wand","Transform pixels…","Liquify…",
+    return {"Brush","Eraser","Fill","Shapes","Select","Magic wand","Transform pixels…","Liquify…",
             "Color picker","Pan","Text","Paths","Mesh deformation…",
             "Ruler toolbar","Navigator","Fit canvas"};
 }
@@ -27,6 +27,8 @@ QStringList filtered(const QStringList &ids,bool appendMissing) {
         // Keep older presets in sync with the new default position beside Fit.
         const auto fit=result.indexOf("Fit canvas");
         if (fit>=0 && unused.removeOne("Navigator")) result.insert(fit,"Navigator");
+        const auto fill=result.indexOf("Fill");
+        if (fill>=0 && unused.removeOne("Shapes")) result.insert(fill+1,"Shapes");
         result.append(unused);
     }
     return result;

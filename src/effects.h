@@ -6,8 +6,12 @@
 #include <QStringList>
 
 namespace cel {
+// Effect IDs are written to project files. Append new effects before Count.
 enum class Fx { Blur, Adjustments, Pixelate, Chroma, Sharpness, Halftone, Turbulence,
-                Stroke, Shadow, Perspective, Warp, Noise, Orient, Spin, Parallax, Count };
+                Stroke, Shadow, Perspective, Warp, Noise, Orient, Spin, Parallax, LineBoil, Count };
+constexpr bool spatialEffect(Fx type) {
+    return (type>=Fx::Blur && type<=Fx::Warp) || type==Fx::LineBoil;
+}
 inline constexpr int MaxEffects=16;
 struct FxParam {
     QString label;

@@ -1,11 +1,18 @@
+#include "../tools/stroke_bench.h"
+#include "../tools/figure_study.h"
 #include "canvas.h"
+#ifdef PLUTO_CODEX_BRIDGE
+#include "codex_bridge.h"
+#endif
 #include "playback_clock.h"
+#include "frame_rate.h"
 #include "navigator_panel.h"
 #include "navigator_map.h"
 #include "canvas_size.h"
 #include "ruler_bar.h"
 #include "expand_canvas.h"
 #include "selection_panel.h"
+#include "figure_panel.h"
 #include "brush_editor.h"
 #include "brush_picker.h"
 #include "inspector_drawer.h"
@@ -58,6 +65,7 @@
 #include "ui_theme.h"
 #include "workspace_panel.h"
 #include "shortcut_map.h"
+#include <QScopeGuard>
 #include <QtWidgets>
 #include <functional>
 #include <numbers>
@@ -146,8 +154,27 @@ public:
     }
 };
 
+// The snapshot shares immutable Qt data with the undo history. Subsequent
+// strokes detach the tiles they touch. Only the GUI thread adopts the new
+// recovery identity, after the worker has verified and published the save.
+class BackupTask final : public QThread {
+    const Document snapshot;
+    void run() override { saved=library.backup(snapshot,error); }
+public:
+    ProjectLibrary library;
+    const quint64 version;
+    QString error;
+    bool saved=false;
+
+    BackupTask(QObject *owner,const ProjectLibrary &previous,Document doc,quint64 revision)
+        : QThread(owner),snapshot(std::move(doc)),library(previous),version(revision) {}
+};
+
 class Editor final : public QMainWindow {
     Session s;
+#ifdef PLUTO_CODEX_BRIDGE
+    CodexBridge codex{s};
+#endif
     struct SourceContext {
         Session session;
         QString source;
@@ -189,13 +216,14 @@ class Editor final : public QMainWindow {
     QScrollArea *tracks = new QScrollArea;
     QSplitter *splitter = new QSplitter(Qt::Vertical);
     QPushButton *pen, *eraser, *picker, *hand, *undo, *redo, *play, *onion, *preview, *traceOut;
-    QPushButton *counter, *rate, *loopButton, *collapse, *swatch;
+    QPushButton *counter, *rate, *durationButton, *loopButton, *collapse, *swatch;
     QSlider *sizeSlider, *strength;
+    QSpinBox *sizeValue;
     bool savedExpanded=false,savedTools=false,savedSpacing=false,savedReferences=false,showRulers=false;
     RulerBar *rulerBar=nullptr;
     QPushButton *rulerTool=nullptr;
     QPushButton *scale;
-    QLabel *title, *status, *sizeLabel, *input, *values, *strengthLabel;
+    QLabel *title, *status, *input, *values, *strengthLabel;
     CanvasNotice *tip;
     QWidget *top, *transport, *caption, *rail;
     using TimeMode = TimelineInputs::Mode;
@@ -227,6 +255,7 @@ class Editor final : public QMainWindow {
     int first = 0, pausePosition = 0;
     bool playingWithAudio=false;
     std::optional<quint64> backupVersion;
+    BackupTask *pendingBackup=nullptr;
     bool focusedView = false, restoreDock = true, restoreTracks = true;
     ColorStudio *inks = nullptr;
     LivePaths *paths = new LivePaths(s);
@@ -279,9 +308,12 @@ class Editor final : public QMainWindow {
     bool creativeOpen() const {return (masks && pages->currentWidget()==masks) || activeInspector() || pages->currentWidget()==references || (inks && pages->currentWidget()==inks);}
     BrushPicker *brushButton;
     QPushButton *brushStudioButton,*wandTool;
-    QPushButton *shapeToggle;
+    QPushButton *shapeToggle,*figureTool;
+    FigurePanel *figurePanel;
     QComboBox *shapeDelay;
     QWidget *brushFields,*inkFields;
+    QSlider *smooth,*fillThreshold;
+    QSpinBox *fillThresholdValue;
     SelectionPanel *selectionPanel;
     PickerPanel *pickerPanel;
     using Shape=SelectionOptions::Shape;
@@ -367,7 +399,7 @@ class Editor final : public QMainWindow {
             scrub.stop();
             player.stop();
         }
-        refresh();
+        refresh(Refresh::Seek);
     }
 
     void seek(int frame) { select(s.target.row, frame); }
@@ -375,6 +407,28 @@ class Editor final : public QMainWindow {
     void updateCounter(int frame) {
         const int end = s.project.doc.length;
         counter->setText(two(frame+1) + (frame<end ? " / " : "  ·  end ") + two(end));
+    }
+
+    void updateTransportLabels(int width) {
+        const auto &doc=s.project.doc;
+        const auto range=QString("%1–%2").arg(loop.first+1).arg(loop.last+1);
+        const auto fps=QString("%1 fps").arg(doc.fps);
+        const auto duration=QString::number(double(doc.length)/doc.fps,'f',2)+" s";
+        // Keep the playhead and all five transport buttons visible on a
+        // laptop, including when the counter has six digits on each side.
+        const bool compact=width<890 || (width<970 && doc.length>=1000);
+        loopButton->setText(compact ? QString{} : range);
+        loopButton->setToolTip(withKey("Loop range…","Loop range…")+"\n"+range);
+        loopButton->setAccessibleDescription(range);
+        rate->setText(fps);
+        rate->setToolTip(withKey(inSource()?"Change symbol frame rate":"Change project frame rate","Project frame rate…")+
+                         "\n"+fps+"  ·  "+duration);
+        rate->setAccessibleName(inSource()?"Symbol frame rate":"Project frame rate");
+        rate->setAccessibleDescription(fps);
+        durationButton->setVisible(!compact);
+        durationButton->setText(duration);
+        durationButton->setToolTip(withKey("Scene duration…","Scene duration…")+"\n"+duration);
+        durationButton->setAccessibleDescription(duration);
     }
 
     bool playRange(int start, int end) {
@@ -452,12 +506,15 @@ class Editor final : public QMainWindow {
         timeline->resetSelection();
         layers->clearSelection();
         const auto &doc = s.project.doc;
-        const int active = doc.activeScene, count = doc.sceneCount(), length = doc.length;
+        const int active = doc.activeScene, count = doc.sceneCount(), length = doc.length, fps=doc.fps;
         const auto oldSize=doc.size;
         if (canvas->history(back)) {
             if (oldSize!=doc.size) resetCanvasView();
             if (active != doc.activeScene || count != doc.sceneCount()) resetSceneView();
-            else if (length != doc.length) loop = {0,doc.length-1,loop.returnToStart};
+            else if (fps!=doc.fps) {
+                if (length!=doc.length) retimeLoop({fps,doc.fps,length});
+                resetRatePreviews();
+            } else if (length != doc.length) loop = {0,doc.length-1,loop.returnToStart};
         }
         refresh();
         timeline->revealPlayhead();
@@ -637,6 +694,60 @@ class Editor final : public QMainWindow {
 
     void goToFrame() {beginTime(TimeMode::Jump);}
 
+    void editRate() {
+        showTime();
+        const auto &doc=s.project.doc;
+        bool audio=false;
+        for (int i=0;i<doc.sceneCount() && !audio;++i)
+            audio=sceneHasSound(doc.sceneAt(i),doc.symbols,true);
+        timeInputs->openRate(doc.length,doc.fps,audio,doc.sceneCount(),inSource());
+    }
+
+    void retimeLoop(const FrameScale &scale) {
+        const int last=s.project.doc.length-1;
+        loop.first=std::min(last,scale.point(loop.first));
+        loop.last=std::clamp(scale.frame(loop.last+1)-1,loop.first,last);
+    }
+
+    void resetRatePreviews() {
+        canvas->releasePreviews();
+        onions->resetScene();
+        sheet->resetScene();
+        timeline->cancelInteraction();
+        timeline->resetSelection();
+        layers->clearSelection();
+    }
+
+    void applyRate(int fps,bool keepDuration) {
+        prepare();
+        const auto &doc=s.project.doc;
+        if (fps==doc.fps) return;
+        const FrameScale scale{doc.fps,fps,doc.length};
+        const auto version=s.version;
+        RateLoss skipped;
+        QString error;
+        auto next=changeFrameRate(doc,fps,keepDuration,error,&skipped);
+        if (!next) return alert(error);
+        if (skipped.drawings || skipped.keys) {
+            QStringList what;
+            if (skipped.drawings) what<<QString("%1 drawing%2").arg(skipped.drawings).arg(skipped.drawings==1?"":"s");
+            if (skipped.keys) what<<QString("%1 keyframe%2").arg(skipped.keys).arg(skipped.keys==1?"":"s");
+            const auto warning=QString("At %1 fps, keeping the duration will remove %2 from the timeline. "
+                "Choose a higher rate to keep everything. Continue?").arg(fps).arg(what.join(" and "));
+            if (QMessageBox::warning(this,"Shorter timeline",warning,
+                                      QMessageBox::Ok|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Ok ||
+                version!=s.version || !timeCurrent()) return;
+        }
+        auto where=s.target;
+        if (keepDuration) where.frame=scale.point(where.frame);
+        if (!s.commit(std::move(*next),where)) return alert("Could not apply that frame rate.");
+        if (keepDuration) retimeLoop(scale);
+        resetRatePreviews();
+        refresh();
+        timeline->revealPlayhead();
+        canvas->setFocus();
+    }
+
     void connectTimeInputs() {
         timeInputs->playhead=[this]{return s.target.frame;};
         timeInputs->cancelRequested=[this]{closeTime();};
@@ -648,7 +759,8 @@ class Editor final : public QMainWindow {
             if (!valid) return;
             if (mode==TimeMode::Number) {
                 if (apply) apply(value);
-            } else if (mode==TimeMode::Duration) resizeTimeline(value,holds);
+            } else if (mode==TimeMode::Rate) applyRate(value,holds);
+            else if (mode==TimeMode::Duration) resizeTimeline(value,holds);
             else if (value>s.project.doc.extent()) resizeTimeline(value,holds,value-1);
             else {
                 seek(value-1);
@@ -675,7 +787,7 @@ class Editor final : public QMainWindow {
         };
     }
 
-    enum class SceneEdit { Add, Duplicate, Rename, Earlier, Later, Remove, Duration, Rate };
+    enum class SceneEdit { Add, Duplicate, Rename, Earlier, Later, Remove, Duration };
     void editScene(SceneEdit action) {
         prepare();
         auto next = s.project.doc;
@@ -684,23 +796,6 @@ class Editor final : public QMainWindow {
         if (action == SceneEdit::Duration) {
             beginTime(TimeMode::Duration);
             return;
-        } else if (action == SceneEdit::Rate) {
-            bool ok = false;
-            int frames = 0;
-            bool hasAudio = false;
-            for (int j = 0; j < next.sceneCount(); ++j) {
-                frames += next.sceneAt(j).length;
-                hasAudio |= sceneHasSound(next.sceneAt(j),next.symbols,true);
-            }
-            const int rate = QInputDialog::getInt(this, "Project frame rate",
-                "Frames per second for all scenes", next.fps, 1, MaxFps, 1, &ok);
-            if (!ok || rate == next.fps) return;
-            QString change = QString("The project will change from %1 s to %2 s.")
-                .arg(double(frames)/next.fps, 0, 'f', 2).arg(double(frames)/rate, 0, 'f', 2);
-            if (hasAudio) change += "\nAudio keeps its timing in seconds. Drawings may move out of sync and clip ends may fall outside a scene.";
-            if (QMessageBox::question(this, "Change frame rate?", change, QMessageBox::Ok | QMessageBox::Cancel,
-                                      QMessageBox::Cancel) != QMessageBox::Ok) return;
-            next.fps = rate;
         } else if (action == SceneEdit::Earlier || action == SceneEdit::Later) {
             if (!next.moveScene(i + (action == SceneEdit::Earlier ? -1 : 1))) return;
         } else if (action == SceneEdit::Remove) {
@@ -972,7 +1067,7 @@ class Editor final : public QMainWindow {
         liquifyTool->setChecked(pages->currentWidget()==liquid);
         transformButton->setChecked(pages->currentWidget()==transform);
         if (activeInspector()==transform || activeInspector()==parentPanel) {
-            for (auto *tool : {pen,eraser,hand,picker,selectTool,wandTool,fill}) tool->setChecked(false);
+            for (auto *tool : {pen,eraser,hand,picker,selectTool,wandTool,fill,figureTool}) tool->setChecked(false);
         }
         morphButton->setChecked(pages->currentWidget()==paths && paths->morphing());
         revealButton->setChecked(pages->currentWidget()==letters && letters->revealing());
@@ -1010,7 +1105,7 @@ class Editor final : public QMainWindow {
         canvas->cameraPreview=false;
         if (page!=liquid && page!=transform) canvas->restArtwork=false;
         if (page==liquid || page==onions) canvas->tool=Tool::Pen;
-        if (page==gradients || page==aids || (page==inks && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Pen))
+        if (page==gradients || page==aids || (page==inks && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Pen && canvas->tool!=Tool::Figure))
             canvas->tool=Tool::Pen;
         if (page==gradients || page==paths || page==letters || page==bones || page==meshPanel) {
             canvas->bypassEffects=false;
@@ -1025,7 +1120,7 @@ class Editor final : public QMainWindow {
     void openReferences() {
         openInspector(references);
         closeTime();
-        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill)
+        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
             canvas->tool=Tool::Pen;
         references->open();
         refresh();
@@ -1034,7 +1129,7 @@ class Editor final : public QMainWindow {
     void openSheet() {
         openInspector(sheet);
         closeTime();
-        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill)
+        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
             canvas->tool=Tool::Pen;
         const auto rows=drawingTracks(s.project.doc);
         if (!rows.contains(s.target.row) && !rows.isEmpty()) s.select({rows.first(),s.target.frame});
@@ -1310,7 +1405,7 @@ class Editor final : public QMainWindow {
 
     static bool tracksView(QString view) {
         if (view.startsWith("compact-")) view.remove(0,8);
-        return QStringList{"tracks","layers","layer-search","timing-loop","track-rename","duration","key-tracks"}.contains(view);
+        return QStringList{"tracks","layers","layer-search","timing-loop","track-rename","duration","frame-rate","key-tracks"}.contains(view);
     }
 
     bool showTracksExample(QString view) {
@@ -1345,6 +1440,10 @@ class Editor final : public QMainWindow {
             layers->findChild<QLineEdit *>("layerSearch")->setText(doc.layers[row].name.section(' ',0,0));
         } else if (view=="timing-loop") beginTime(TimeMode::Loop);
         else if (view=="duration") beginTime(TimeMode::Duration);
+        else if (view=="frame-rate") {
+            rate->click();
+            timeInputs->findChild<QSpinBox *>("timelineFrame")->setValue(doc.fps==12 ? 24 : 12);
+        }
         else if (view=="track-rename") timeline->renameLayer(row);
         return true;
     }
@@ -1465,6 +1564,16 @@ class Editor final : public QMainWindow {
     }
 
     void connectInspectors() {
+        transform->actionViewport=[this] {
+            auto area=canvas->rect();
+            if (!drawer->isVisible()) return area;
+            const QRect overlay(canvas->mapFromGlobal(drawer->mapToGlobal(QPoint())),drawer->size());
+            if (area.intersects(overlay)) {
+                if (overlay.left()<=0) area.setLeft(overlay.right()+1);
+                else area.setRight(overlay.left()-1);
+            }
+            return area;
+        };
         for (CanvasInspector *panel:std::array<CanvasInspector *,13>{gradients,aids,background,letters,bones,meshPanel,paths,liquid,spacing,onions,sheet,transform,parentPanel}) {
             pages->addWidget(panel);
             panel->prepare=[this] {
@@ -2029,6 +2138,8 @@ class Editor final : public QMainWindow {
             }
         }
         const bool showMarkers=posesOpen() || !content.markers.isEmpty();
+        // A symbol workspace has its own version sequence.
+        finishPendingBackup();
         parents.push_back({std::move(s),id,loop,timeline->zoom(),motion->property(),
             tracks->horizontalScrollBar()->value(),tracks->verticalScrollBar()->value(),
             canvas->motionMode(),posesOpen(),markersRequested,std::move(view)});
@@ -2074,6 +2185,7 @@ class Editor final : public QMainWindow {
                 return false;
             }
         }
+        finishPendingBackup();
         auto saved=std::move(prior);
         parents.pop_back();
         s=std::move(saved.session);
@@ -2246,6 +2358,14 @@ class Editor final : public QMainWindow {
                 i<clip->scene.markers.size() && clip->scene.markers[i].end<=clip->scene.length);
     }
 
+    void syncFillThreshold() {
+        // Keep the drag origin fixed. Only releasing a fill adopts its preview threshold.
+        const auto value=canvas->pendingFillThreshold().value_or(canvas->fillOptions.threshold);
+        const QSignalBlocker sliderBlock(fillThreshold),valueBlock(fillThresholdValue);
+        fillThreshold->setValue(value);
+        fillThresholdValue->setValue(value);
+    }
+
     void syncTools() {
         const auto &doc = s.project.doc;
         QStringList entries;
@@ -2294,22 +2414,40 @@ class Editor final : public QMainWindow {
         }
         const bool ink = art && !art->stack.group && !art->pixels.tiles.isEmpty();
         const bool writable = !canvas->cameraPreview && s.blocked().isEmpty();
-        transformButton->setEnabled(ink && writable);
-        transformButton->setToolTip(withKey(canvas->hasSelection() ? "Transform selected pixels" : "Transform active artwork pixels","Transform pixels…"));
-        actions["Transform pixels…"]->setEnabled(ink && writable);
+        const bool folder=s.row().stack.group || (art && art->stack.group);
+        const bool canTransform=folder ? !canvas->cameraPreview && canTransformGroup(s,!s.row().stack.group,
+            s.row().stack.group ? s.target.row : s.target.art) : ink && writable;
+        const auto transformHint=withKey(folder ? "Transform group" : canvas->hasSelection() ?
+            "Transform selected pixels" : "Transform active artwork pixels","Transform pixels…");
+        transformButton->setEnabled(canTransform);
+        transformButton->setToolTip(transformHint);
+        transformButton->setAccessibleName(transformHint);
+        transformTab->setToolTip(transformHint);
+        actions["Transform pixels…"]->setEnabled(canTransform);
+        actions["Transform pixels…"]->setText(folder ? "Transform group…" : "Transform pixels…");
         actions["Cut pixels"]->setEnabled(!animate && ink && writable);
         actions["Clear selected pixels"]->setEnabled(!animate && ink && writable && canvas->hasSelection());
         actions["Copy pixels"]->setEnabled(!animate && ink);
         actions["Paste as artwork"]->setEnabled(!animate && writable && canvas->hasPixelClipboard());
         actions["Paste and merge"]->setEnabled(!animate && writable && canvas->hasPixelClipboard());
         const auto tool = canvas->tool;
-        fill->setChecked((canvas->drawingWithDrawer || !animate) && tool==Tool::Fill);
+        const bool bucket=(canvas->drawingWithDrawer || !animate) && tool==Tool::Fill;
+        const bool rasterFill=bucket && !s.row().special() && !s.row().stack.group;
+        fill->setChecked(bucket);
         const bool select=!animate && tool==Tool::Select && !activeInspector();
         const bool wand=select && canvas->selectionOptions.shape==Shape::Wand;
         const bool sampling=!animate && tool==Tool::Picker && !activeInspector();
         selectTool->setChecked(select && !wand);
         wandTool->setChecked(wand);
         brushFields->setVisible(!select && !sampling);
+        const bool shapes=(!animate || canvas->drawingWithDrawer) && tool==Tool::Figure && figureTool->isChecked();
+        const bool fillOnly=shapes && closedFigure(canvas->figureKind) && canvas->figureStyle==FigureStyle::Fill;
+        figurePanel->setVisible(shapes);
+        if (shapes) figurePanel->sync();
+        sizeSlider->parentWidget()->setVisible(!bucket && !fillOnly);
+        smooth->parentWidget()->setVisible(!bucket && !shapes);
+        fillThreshold->parentWidget()->setVisible(rasterFill);
+        if (rasterFill) syncFillThreshold();
         const bool drawing=(!animate || canvas->drawingWithDrawer) && tool==Tool::Pen;
         shapeToggle->setVisible(drawing);
         shapeDelay->setVisible(drawing);
@@ -2324,9 +2462,10 @@ class Editor final : public QMainWindow {
         if (select) selectionPanel->sync();
         if (sampling) pickerPanel->sync();
         sizeSlider->setEnabled(!select && !sampling);
+        sizeValue->setEnabled(!select && !sampling);
         strength->setEnabled(tool!=Tool::Eraser);
-        toolSettings->setVisible(!select && (tool == Tool::Fill || canvas->hasSelection()));
-        toolSettings->setText(tool == Tool::Fill ? "Fill settings…" : "Deselect");
+        toolSettings->setVisible(!select && (rasterFill || canvas->hasSelection()));
+        toolSettings->setText(rasterFill ? "Fill settings…" : "Deselect");
     }
 
     void rowToggle(int row, bool lock) {
@@ -2422,7 +2561,7 @@ class Editor final : public QMainWindow {
 
     void chooseTool(Tool tool) {
         if (pages->currentWidget()==references) references->draw();
-        const bool paint=tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Fill;
+        const bool paint=tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Fill || tool==Tool::Figure;
         const auto *inspector=activeInspector();
         const bool handles=effectsOpen() || pages->currentWidget()==motion ||
                            inspector==bones || inspector==meshPanel;
@@ -2442,7 +2581,7 @@ class Editor final : public QMainWindow {
         }
         if (creativeOpen() && !((pages->currentWidget()==inks || pages->currentWidget()==sheet ||
                                    pages->currentWidget()==references) &&
-            (tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Fill))) {
+            paint)) {
             pages->setCurrentIndex(0);
             if (!profiles.current.timeline) tracks->hide();
         }
@@ -2451,7 +2590,7 @@ class Editor final : public QMainWindow {
         prepare();
         if (canvas->editingRulers()) canvas->setRulerMode(false);
         canvas->tool = tool;
-        if (tool==Tool::Select || tool==Tool::Picker) {
+        if (tool==Tool::Select || tool==Tool::Picker || tool==Tool::Fill || tool==Tool::Figure) {
             if (posesOpen()) showPoses(false);
             if (!focusedView) dock->show();
         }
@@ -2514,7 +2653,8 @@ class Editor final : public QMainWindow {
         const auto brush=decodeBrush(o.value("brush").toObject());
         const QColor a(o.value("primary").toString()), b(o.value("secondary").toString());
         const int w=o.value("size").toInt(), strengthValue=o.value("strength").toInt();
-        if (!brush || !a.isValid() || !b.isValid() || w<1 || w>128 || strengthValue<1 || strengthValue>100) return;
+        if (!brush || !a.isValid() || !b.isValid() || !brush->allowsSize(w) ||
+            strengthValue<1 || strengthValue>100) return;
         canvas->brush=*brush;
         canvas->penSize=w;
         canvas->color=a;
@@ -2536,7 +2676,9 @@ class Editor final : public QMainWindow {
         timeline->resetSelection();
         if (!transform->open()) {
             leaveInspector();
-            tip->setText("Select an area containing editable artwork pixels.");
+            tip->setText((s.row().stack.group || (s.artwork() && s.artwork()->stack.group)) ?
+                "Choose a visible, unlocked group with editable artwork on an original frame." :
+                "Select an area containing editable artwork pixels.");
             return;
         }
         refresh();
@@ -2572,7 +2714,7 @@ class Editor final : public QMainWindow {
         canvas->penSize=qRound(size);
         strength->setValue(qRound(power));
         saveInksSoon();
-        chooseTool(Tool::Pen);
+        chooseTool(canvas->tool==Tool::Figure ? Tool::Figure : Tool::Pen);
         if (canvas->brush.active() && s.row().graphic())
             tip->setText("Use a pixel drawing for textured strokes. Vector paths use solid ink.");
     }
@@ -2620,7 +2762,7 @@ class Editor final : public QMainWindow {
         canvas->color = color;
         inks->setColors(canvas->color,canvas->secondary,true);
         saveInksSoon();
-        chooseTool(canvas->tool == Tool::Fill ? Tool::Fill : Tool::Pen);
+        chooseTool(canvas->tool==Tool::Fill || canvas->tool==Tool::Figure ? canvas->tool : Tool::Pen);
     }
 
     void setBackground(bool clear) {
@@ -2719,6 +2861,8 @@ class Editor final : public QMainWindow {
     }
 
     void cancel() {
+        if (canvas->figureActive()) {canvas->cancelFigure();return;}
+        if (canvas->pendingFillThreshold()) {canvas->finish();refresh();return;}
         if (settingsPanel && settingsPanel->isVisible()) {
             if (!settingsPanel->cancel()) closeWorkspace();
             return;
@@ -2785,12 +2929,15 @@ class Editor final : public QMainWindow {
             .arg(pt.timeMs - trace.points.first().timeMs));
     }
 
-    void refresh() {
+    enum class Refresh { Edit, Pixels, Seek };
+    void refresh(Refresh reason=Refresh::Edit) {
         // View-only moves use syncNavigation. A full edit refresh may also
         // represent a transient change inside the same history revision.
-        if (!canvas->playing && !canvas->tracing) canvas->releasePreviews();
+        const bool pixelsOnly=reason==Refresh::Pixels;
+        if (!pixelsOnly && !canvas->playing && !canvas->tracing)
+            canvas->releasePreviews(reason==Refresh::Seek);
         if (timeEditing() && !timeCurrent()) closeTime();
-        timeline->setAudioRevision(s.version);
+        timeline->setAudioRevision(s.version,pixelsOnly);
         const auto &doc = s.project.doc;
         const auto frame = s.target.frame;
         const auto *pose = s.drawing();
@@ -2800,12 +2947,10 @@ class Editor final : public QMainWindow {
         actions["Redo"]->setEnabled(redo->isEnabled());
         title->setText(title->fontMetrics().elidedText(name(), Qt::ElideRight, 160));
         title->setToolTip(s.path.isEmpty() ? name() : s.path);
-        if (!inSource() && !s.dirty() && backupVersion) {
-            library.clearBackup();
-            backupVersion.reset();
-        }
+        if (!unsaved()) clearBackup();
         status->setToolTip({});
-        status->setText(unsaved() ? (backupVersion == s.version ? "Backed up" : "Unsaved") :
+        status->setText(unsaved() ? (backupVersion == s.version ? "Backed up" :
+                        pendingBackup && pendingBackup->version==s.version ? "Backing up…" : "Unsaved") :
                         (s.path.isEmpty() ? "" : "Saved"));
         if (canvas->editingRulers() && doc.rulers.isEmpty()) canvas->setRulerMode(false);
         const bool barOpen=showRulers && !canvas->motionMode() && !focusedView;
@@ -2817,26 +2962,34 @@ class Editor final : public QMainWindow {
         const bool paintMode=canvas->drawingWithDrawer ||
             ((!activeInspector() || activeInspector()->allowsDrawing()) && !canvas->editingRulers() && !canvas->motionMode());
         pen->setChecked(paintMode && canvas->tool==Tool::Pen);
+        figureTool->setChecked(paintMode && canvas->tool==Tool::Figure);
         eraser->setChecked(paintMode && canvas->tool==Tool::Eraser);
         picker->setChecked(!canvas->motionMode() && canvas->tool == Tool::Picker);
         hand->setChecked(!canvas->motionMode() && canvas->tool == Tool::Hand);
         {
-            QSignalBlocker block(sizeSlider);
+            const QSignalBlocker block(sizeSlider),blockValue(sizeValue);
+            const bool erase=canvas->tool==Tool::Eraser;
+            const int low=erase ? 1 : canvas->brush.minSize;
+            const int high=erase ? 128 : canvas->brush.maxSize;
+            sizeSlider->setRange(low,high);
+            sizeValue->setRange(low,high);
+            sizeSlider->setToolTip(low==high ? QString("Fixed size · %1 px").arg(low) :
+                                   QString("Size · %1–%2 px").arg(low).arg(high));
             sizeSlider->setValue(canvas->brushSize());
+            sizeValue->setValue(canvas->brushSize());
+            sizeValue->setToolTip(sizeSlider->toolTip());
         }
-        sizeLabel->setText(QString::number(canvas->brushSize()) + " px");
         syncTools();
         brushButton->sync(canvas->brush,canvas->penSize,canvas->strength);
         syncColors();
         updateCounter(frame);
         actions["Add one second"]->setEnabled(doc.length < MaxFrames);
-        rate->setText(QString("%1 fps  ·  %2 s").arg(doc.fps).arg(double(doc.length)/doc.fps, 0, 'f', 2));
+        updateTransportLabels(transport->width());
         timeline->setSpacingFocus(activeInspector()==sheet ? sheet->activePath() : spacing->activePath(),activeInspector()==spacing);
         const int minTracks=doc.spacing.paths.isEmpty()?100:156;
         if (tracks->minimumHeight()!=minTracks) tracks->setMinimumHeight(minTracks);
         timeline->setPlaybackRange(loop.first,loop.last);
         loopButton->setIcon(workspaceIcon(Glyph::Loop,loop.first || loop.last!=doc.length-1 ? accent : QColor(ui::muted)));
-        loopButton->setText(QString("%1–%2").arg(loop.first + 1).arg(loop.last + 1));
         const bool through=canvas->cameraPreview || canvas->playing;
         const auto visibleSize=through?doc.outputSize():doc.size;
         syncNavigation(true);
@@ -2871,6 +3024,9 @@ class Editor final : public QMainWindow {
             }
             else message = withKey("Drag to move    ·    Corners scale    ·    Stem rotates    ·    Exit","Motion mode");
         }
+        else if (canvas->tool==Tool::Figure && (s.row().vectorArt || s.blocked().isEmpty()))
+            message=canvas->figureKind==FigureKind::Arc ? "Drag a line, then click to set its bend" :
+                figureName(canvas->figureKind)+"    ·    Drag to draw    ·    Esc to cancel";
         else if (s.row().vectorArt && canvas->tool==Tool::Pen)
             message = QString("%1 paths    ·    %2%3").arg(s.row().vectorArt->shapes.size())
                 .arg(canvas->pressureShape ? "Pen pressure" : "Uniform stroke",canvas->guide.assist ? "    ·    Assist" : "");
@@ -2898,7 +3054,7 @@ class Editor final : public QMainWindow {
             message = QString("%1    ·    Frames %2–%3").arg(target).arg(pose->begin + 1).arg(pose->end);
         }
         if (canvas->symmetry.enabled && !canvas->motionMode() && activeInspector()!=liquid &&
-            (canvas->tool==Tool::Pen || canvas->tool==Tool::Eraser))
+            (canvas->tool==Tool::Pen || canvas->tool==Tool::Eraser || canvas->tool==Tool::Figure))
             message.prepend(QString("Symmetry ×%1    ·    ").arg(symmetryTransforms(canvas->symmetry,doc.size).size()));
         if (canvas->bypassEffects) {
             message="FX bypassed    ·    Exports keep enabled effects";
@@ -2921,7 +3077,7 @@ class Editor final : public QMainWindow {
         onion->setChecked(canvas->onion);
         updateMonitor();
         canvas->updateCursor();
-        canvas->update();
+        if (!pixelsOnly) canvas->update();
         timeline->sync(s.target.row, frame);
         if (activeInspector()!=onions || canvas->playing) onions->syncView();
         references->sync(preview->isChecked());
@@ -2939,20 +3095,41 @@ class Editor final : public QMainWindow {
 
     void alert(const QString &message) { QMessageBox::warning(this, "Pluto", message); }
 
+    void finishPendingBackup() {
+        auto *task=pendingBackup;
+        if (!task) return;
+        task->wait();
+        pendingBackup=nullptr;
+        // Even a now-outdated snapshot owns its path, hash and revision.
+        // Retain these for the next checkpoint and for safe cleanup.
+        library=std::move(task->library);
+        if (task->saved) backupVersion=task->version;
+        if (task->version==s.version && unsaved()) {
+            status->setToolTip(task->error);
+            status->setText(task->saved ? "Backed up" : "Backup failed");
+        }
+        task->deleteLater();
+    }
+
+    void clearBackup() {
+        finishPendingBackup();
+        library.clearBackup();
+        backupVersion.reset();
+    }
+
     void backup() {
-        if (canvas->tracing || !unsaved() || QApplication::activeModalWidget()) return;
+        if (pendingBackup || canvas->tracing || !unsaved() || QApplication::activeModalWidget()) return;
         if (s.version==backupVersion && library.hasBackup()) return;
         backupVersion.reset();
         status->setText("Backing up…");
-        status->repaint();
-        QString error;
-        if (library.backup(inSource() ? updatedHost() : s.project.doc, error)) {
-            backupVersion = s.version;
-            status->setText("Backed up");
-        } else {
-            status->setText("Backup failed");
-            status->setToolTip(error);
-        }
+        status->setToolTip({});
+        auto *task=new BackupTask(this,library,inSource() ? updatedHost() : s.project.doc,s.version);
+        pendingBackup=task;
+        connect(task,&QThread::finished,this,[this,task] {
+            // Save, project replacement or Undo may already have consumed it.
+            if (pendingBackup==task) finishPendingBackup();
+        },Qt::QueuedConnection);
+        task->start(QThread::LowPriority);
     }
 
     bool saveAs(bool copy) {
@@ -2984,6 +3161,14 @@ class Editor final : public QMainWindow {
             alert(message);
             return false;
         }
+        finishSave(std::move(project),path);
+        return true;
+    }
+
+    void finishSave(Project project,const QString &path) {
+#ifdef PLUTO_CODEX_BRIDGE
+        codex.invalidate();
+#endif
         s.project = std::move(project);
         s.saved = s.version;
         s.path = path;
@@ -2992,10 +3177,8 @@ class Editor final : public QMainWindow {
         savedSpacing=s.project.doc.storesSpacing();
         savedReferences=!s.project.doc.references.boards.isEmpty();
         library.remember(path, s.project);
-        library.clearBackup();
-        backupVersion.reset();
+        clearBackup();
         refresh();
-        return true;
     }
 
     bool confirm() {
@@ -3008,10 +3191,12 @@ class Editor final : public QMainWindow {
     }
 
     void install(Project next, const QString &path, bool dirty, bool demo) {
+#ifdef PLUTO_CODEX_BRIDGE
+        codex.invalidate();
+#endif
         if (effectsOpen()) setMotion(false);
         timeline->resetSelection();
-        library.clearBackup();
-        backupVersion.reset();
+        clearBackup();
         savedExpanded=next.doc.expanded();
         savedTools=next.doc.storesTools();
         savedSpacing=next.doc.storesSpacing();
@@ -3114,10 +3299,10 @@ class Editor final : public QMainWindow {
         if (event->type()==QEvent::Resize && (object==top || object==transport)) {
             const auto width=static_cast<QResizeEvent *>(event)->size().width();
             const bool compact=width<925;
+            const bool narrow=width<825;
             if (object==top) {
                 // Leave room for the rig, bones and mesh controls without
                 // taking a pixel from the canvas when the selection changes.
-                const bool narrow=width<825;
                 box(top)->setSpacing(narrow?0:2);
                 box(top)->setContentsMargins(narrow?4:8,0,narrow?4:8,0);
                 sceneList->setFixedWidth(narrow?78:compact?96:135);
@@ -3125,8 +3310,11 @@ class Editor final : public QMainWindow {
                 top->findChild<QLabel *>("projectWordmark")->setVisible(!compact);
                 top->findChild<QPushButton *>("saveProject")->setVisible(!compact);
             } else {
+                box(transport)->setSpacing(narrow?0:3);
+                box(transport)->setContentsMargins(narrow?4:8,0,narrow?4:8,0);
                 for (auto *b:drawingControls->findChildren<QPushButton *>("exposureShortcut"))
                     b->setVisible(!compact);
+                updateTransportLabels(width);
             }
         }
         return QMainWindow::eventFilter(object,event);
@@ -3159,6 +3347,7 @@ class Editor final : public QMainWindow {
         hint(onions,"onionEye","Show or hide onion skins","Onion skins");
         hint(references,"refVisible","Show or hide floating images","Show or hide references");
         hint(references,"refClose","Keep images on canvas and close","Reference boards");
+        figureTool->setToolTip(withKey("Shapes","Shapes")+"   ·   Right-click to choose a shape");
         shapeToggle->setToolTip(withKey("Hold at the end of a stroke to recognize a shape","Shape Assist"));
         selectTool->setToolTip(withKey(SelectionPanel::name(lastLasso),"Select")+"   ·   Right-click for selection tools");
         onion->setToolTip(withKey("Onion skins","Onion skins")+"\n"+
@@ -3311,7 +3500,10 @@ class Editor final : public QMainWindow {
         navigator->closeRequested=[this]{toggleNavigator();};
         navigator->placementChanged=[this]{navigator->store(profiles.current);rememberPanels();};
         canvas->viewChanged=[this]{syncNavigation();};
-        canvas->previewChanged=[this]{navigator->sync(true);};
+        canvas->previewChanged=[this]{
+            if (canvas->tool==Tool::Fill) syncFillThreshold();
+            navigator->sync(true);
+        };
         settingsPanel=new WorkspacePanel(profiles,shortcuts,this);
         settingsPanel->closeRequested=[this]{closeWorkspace();};
         settingsPanel->pageChanged=[this]{placeWorkspace();};
@@ -3370,9 +3562,12 @@ class Editor final : public QMainWindow {
             event->ignore();
             return;
         }
+#ifdef PLUTO_CODEX_BRIDGE
+        codex.stop();
+#endif
         if (inkSave.isActive()) saveInks();
         if (preferences) preferences->sync();
-        library.clearBackup();
+        clearBackup();
         event->accept();
     }
 
@@ -3437,6 +3632,54 @@ class Editor final : public QMainWindow {
         dialog.exec();
     }
 
+#ifdef PLUTO_CODEX_BRIDGE
+    void setupCodex(QMenu *file) {
+        codex.blocked=[this]() -> QString {
+            if (inSource()) return "Return to the main scene in Pluto. A symbol timeline is open.";
+            if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
+                (settingsPanel && settingsPanel->isVisible()) || timeEditing())
+                return "Finish the active dialog or timing edit in Pluto.";
+            if (QApplication::mouseButtons()!=Qt::NoButton || !canvas->acceptsExternalEdit() ||
+                (effectsOpen() && (live->dragging() || live->picking())) ||
+                (activeInspector()==transform && transform->active()))
+                return "Finish the current gesture, preview or playback in Pluto before editing.";
+            return {};
+        };
+        codex.install=[this](Project project,QString path,bool dirty) {
+            prepare();
+            if (!path.isEmpty()) library.remember(path,project);
+            install(std::move(project),path,dirty,false);
+        };
+        codex.saved=[this](Project project,QString path){finishSave(std::move(project),path);};
+        codex.history=[this](bool back){history(back);};
+        codex.showFrame=[this](int frame){seek(frame);timeline->revealPlayhead();};
+        codex.changed=[this] {
+            timeline->resetSelection();
+            layers->clearSelection();
+            refresh();
+            timeline->revealPlayhead();
+            tip->setText("Codex updated the canvas. Use Undo to revert the edit.");
+        };
+        auto *action=command(file,"Connect to Codex",{},[this] {
+            auto *link=actions["Connect to Codex"];
+            if (link->isChecked()) {
+                QString error;
+                if (!codex.start(error)) {
+                    link->setChecked(false);
+                    tip->setText(error);
+                    qWarning().noquote()<<error;
+                    return;
+                }
+            } else codex.stop();
+            setWindowTitle(codex.running() ? "Pluto · Codex connected" : "Pluto");
+            tip->setText(codex.running() ? "Codex can now read and edit this canvas. Disconnect from File."
+                                         : "Codex disconnected.");
+        });
+        action->setCheckable(true);
+        action->setToolTip("Allow local tools running as your user to preview and edit the open canvas until disconnected.");
+    }
+#endif
+
     void menus() {
         auto *file = menuBar()->addMenu("&File");
         command(file, "New project…", QKeySequence::New, [this] { createProject(false); });
@@ -3446,6 +3689,9 @@ class Editor final : public QMainWindow {
         file->addSeparator();
         command(file, "Save project", QKeySequence::Save, [this] { saveAs(false); });
         command(file, "Save as…", QKeySequence::SaveAs, [this] { saveAs(true); });
+#ifdef PLUTO_CODEX_BRIDGE
+        setupCodex(file);
+#endif
         command(file,"Import PSD…",{},[this]{importPsd();});
         command(file,"Import SVG…",{},[this]{graphic(GraphicEdit::Import);});
         command(file, "Import video…", {}, [this] { addMedia(false); });
@@ -3481,7 +3727,7 @@ class Editor final : public QMainWindow {
         sceneAction("Delete scene", SceneEdit::Remove);
         scenes->addSeparator();
         command(scenes, "Scene duration…", QKeySequence("Ctrl+Shift+L"), [this] { editScene(SceneEdit::Duration); });
-        sceneAction("Project frame rate…", SceneEdit::Rate);
+        command(scenes, "Project frame rate…", {}, [this] { editRate(); });
         command(scenes,"Extend canvas…",QKeySequence("Ctrl+Shift+C"),[this]{extendCanvas();});
         auto *camera = menuBar()->addMenu("&Camera");
         camera->addAction(actions["Extend canvas…"]);
@@ -3594,6 +3840,7 @@ class Editor final : public QMainWindow {
         command(editMenu, "Transparent background", {}, [this] { setBackground(true); });
         auto *draw = menuBar()->addMenu("&Draw");
         command(draw, "Brush", Qt::Key_B, [this] { chooseTool(Tool::Pen); });
+        command(draw,"Shapes",QKeySequence("Shift+S"),[this]{chooseTool(Tool::Figure);});
         auto *assist=command(draw,"Shape Assist",QKeySequence("Shift+H"),[this]{
             const bool enabled=actions["Shape Assist"]->isChecked();
             if (canvas->editingShape()) canvas->restoreFreehand();
@@ -3818,8 +4065,8 @@ class Editor final : public QMainWindow {
             const auto &doc = s.project.doc;
             resizeTimeline(std::min(MaxFrames, doc.length+doc.fps), true);
         });
-        command(timing, "First frame", Qt::Key_Home, [this] { seek(0); });
-        command(timing, "Last frame", Qt::Key_End, [this] { seek(s.project.doc.length - 1); });
+        command(timing, "First frame", Qt::Key_Home, [this] { seek(0); timeline->revealPlayhead(); });
+        command(timing, "Last frame", Qt::Key_End, [this] { seek(s.project.doc.length - 1); timeline->revealPlayhead(); });
         command(timing, "Play or pause", Qt::Key_Space, [this] { togglePlayback(); })
             ->setShortcuts({Qt::Key_Space, Qt::Key_Return, Qt::Key_Enter});
         command(timing, "Loop range…", Qt::Key_L, [this] { beginTime(TimeMode::Loop); });
@@ -3953,7 +4200,7 @@ class Editor final : public QMainWindow {
             canvas->penSize=qRound(preset.width);
             strength->setValue(qRound(preset.strength));
             saveInksSoon();
-            chooseTool(Tool::Pen);
+            chooseTool(canvas->tool==Tool::Figure ? Tool::Figure : Tool::Pen);
             if (canvas->brush.active() && s.row().graphic())
                 tip->setText("Use a pixel drawing for textured strokes. Vector paths use solid ink.");
         };
@@ -3963,10 +4210,16 @@ class Editor final : public QMainWindow {
         brushStudioButton->setIcon(brushWrenchIcon());
         auto *brushBox=section(brushFields);
         brushBox->setSpacing(7);
-        auto slider = [brushBox](QString name, int low, int high, int value, QLabel *&result) {
-            auto *row = new QHBoxLayout;
+        figurePanel=new FigurePanel(*canvas);
+        figurePanel->selected=[this]{chooseTool(Tool::Figure);};
+        brushBox->addWidget(figurePanel);
+        // Give each slider its own row so Fill can replace brush-only controls.
+        auto sliderRow = [brushBox](QString name, int low, int high, int value, QWidget *result) {
+            auto *field = new QWidget;
+            auto *row = new QHBoxLayout(field);
+            row->setContentsMargins(0,0,0,0);
             auto *title = new QLabel(name);
-            title->setFixedWidth(54);
+            title->setFixedWidth(std::max(54,title->fontMetrics().horizontalAdvance("Threshold")));
             title->setStyleSheet(ui::style("color:@muted;"));
             row->setSpacing(8);
             row->addWidget(title);
@@ -3976,18 +4229,51 @@ class Editor final : public QMainWindow {
             bar->setFocusPolicy(Qt::NoFocus);
             bar->setAccessibleName(name);
             row->addWidget(bar, 1);
-            result = new QLabel;
-            result->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
             result->setFixedWidth(54);
             row->addWidget(result);
-            brushBox->addLayout(row);
+            brushBox->addWidget(field);
             return bar;
         };
-        sizeSlider = slider("Size", 1, 128, canvas->brushSize(), sizeLabel);
+        fillThresholdValue=new QSpinBox;
+        fillThresholdValue->setObjectName("fillThresholdValue");
+        fillThresholdValue->setAccessibleName("Fill threshold value");
+        fillThresholdValue->setRange(0,255);
+        fillThresholdValue->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        fillThresholdValue->setAlignment(Qt::AlignCenter);
+        fillThresholdValue->setFixedHeight(26);
+        fillThreshold=sliderRow("Threshold",0,255,canvas->fillOptions.threshold,fillThresholdValue);
+        fillThreshold->setObjectName("fillThreshold");
+        fillThreshold->setAccessibleName("Fill threshold");
+        fillThreshold->setToolTip("0 matches the exact shade. Increase to include more neighboring shades, up to 255.");
+        fillThresholdValue->setToolTip(fillThreshold->toolTip());
+        connect(fillThresholdValue,&QSpinBox::valueChanged,fillThreshold,&QSlider::setValue);
+        connect(fillThreshold,&QSlider::valueChanged,this,[this](int value) {
+            canvas->fillOptions.threshold=value;
+            if (fillThresholdValue->value()!=value) fillThresholdValue->setValue(value);
+        });
+        auto slider = [sliderRow](QString name, int low, int high, int value, QLabel *&result) {
+            result = new QLabel;
+            result->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            return sliderRow(name,low,high,value,result);
+        };
+        sizeValue=new QSpinBox;
+        sizeValue->setObjectName("canvasBrushSize");
+        sizeValue->setAccessibleName("Brush size in pixels");
+        sizeValue->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        sizeValue->setKeyboardTracking(false);
+        sizeValue->setAlignment(Qt::AlignCenter);
+        sizeValue->setSuffix(" px");
+        sizeValue->setRange(canvas->brush.minSize,canvas->brush.maxSize);
+        sizeValue->setValue(canvas->brushSize());
+        sizeSlider=sliderRow("Size",canvas->brush.minSize,canvas->brush.maxSize,canvas->brushSize(),sizeValue);
+        const auto largestSize=QString::number(MaxBrushSize)+" px";
+        sizeValue->setFixedWidth(std::max(72,sizeValue->fontMetrics().horizontalAdvance(largestSize)+18));
+        sizeValue->setFixedHeight(26);
+        connect(sizeValue,&QSpinBox::valueChanged,sizeSlider,&QSlider::setValue);
         strength = slider("Strength", 1, 100, canvas->strength, strengthLabel);
         strengthLabel->setText("100%");
         QLabel *smoothLabel;
-        auto *smooth = slider("Smooth", 0, 90, canvas->smoothing, smoothLabel);
+        smooth = slider("Smooth", 0, 90, canvas->smoothing, smoothLabel);
         smoothLabel->setText("Off");
         connect(sizeSlider, &QSlider::valueChanged, this, [this](int size) {
             if (canvas->tool == Tool::Eraser) canvas->eraserSize = size;
@@ -3996,7 +4282,7 @@ class Editor final : public QMainWindow {
                 brushButton->sync(canvas->brush,canvas->penSize,canvas->strength);
                 saveInksSoon();
             }
-            sizeLabel->setText(QString::number(size) + " px");
+            sizeValue->setValue(size);
             canvas->updateCursor();
         });
         connect(strength, &QSlider::valueChanged, this, [this](int value) {
@@ -4050,7 +4336,7 @@ class Editor final : public QMainWindow {
             swatches.append(b);
         }
         toolSettings = button(side, "", "Options for the active tool", [this] {
-            if (canvas->tool == Tool::Fill) actions["Fill settings…"]->trigger();
+            if (fillThreshold->isVisible()) actions["Fill settings…"]->trigger();
             else actions["Deselect"]->trigger();
         });
         auto *divider=new QWidget;
@@ -4285,6 +4571,14 @@ class Editor final : public QMainWindow {
         pen = control(tools, "", "Brush");
         eraser = control(tools, "", "Eraser");
         fill = control(tools, "", "Fill");
+        figureTool=control(tools,"","Shapes");
+        figureTool->setObjectName("figureTool");
+        figureTool->setAccessibleName("Shapes");
+        figureTool->setIcon(FigurePanel::toolIcon());
+        figureTool->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(figureTool,&QPushButton::customContextMenuRequested,this,[this](QPoint point){
+            figurePanel->showMenu(figureTool->mapToGlobal(point));
+        });
         selectTool = control(tools, "", "Select");
         selectTool->setAccessibleName("Lasso and shape selections");
         selectTool->setToolTip("Freehand lasso   V   ·   Right-click for selection tools");
@@ -4317,7 +4611,7 @@ class Editor final : public QMainWindow {
         hand->setIcon(workspaceIcon(Glyph::Hand,ink));
         fill->setIcon(workspaceIcon(Glyph::Fill,ink));
         selectTool->setIcon(SelectionPanel::icon(lastLasso));
-        for (auto *b : {pen, eraser, fill, selectTool, wandTool, picker, hand}) {
+        for (auto *b : {pen, eraser, fill, figureTool, selectTool, wandTool, picker, hand}) {
             b->setCheckable(true);
             b->setFixedSize(36, 36);
             b->setIconSize({22, 22});
@@ -4406,20 +4700,25 @@ class Editor final : public QMainWindow {
         timeStack->addWidget(transport);
         timeStack->addWidget(timeInputs);
         auto *bar = box(transport);
-        bar->setContentsMargins(8,0,10,0);
+        bar->setContentsMargins(8,0,8,0);
         bar->setSpacing(3);
-        collapse = tool(bar,Glyph::Timeline,"Toggle timeline");
-        motionButton = tool(bar,Glyph::Motion,"Motion mode");
+        // Equal stretch on both sides keeps Play centered as the active
+        // edit mode, frame count, and zoom readout change width.
+        auto *edits=new QHBoxLayout;
+        bar->addLayout(edits,1);
+        collapse = tool(edits,Glyph::Timeline,"Toggle timeline");
+        edits->addStretch(1);
+        motionButton = tool(edits,Glyph::Motion,"Motion mode");
         motionButton->setCheckable(true);
-        divider(bar);
-        auto controls = [bar](QWidget *&part) {
+        auto controls = [edits](QWidget *&part) {
             part = new QWidget;
             part->setStyleSheet("QWidget#controls{background:transparent;}");
             part->setObjectName("controls");
+            part->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Preferred);
             auto *buttons = new QHBoxLayout(part);
             buttons->setContentsMargins(0,0,0,0);
             buttons->setSpacing(4);
-            bar->addWidget(part);
+            edits->addWidget(part);
             return buttons;
         };
         auto *exposures = controls(drawingControls);
@@ -4444,38 +4743,50 @@ class Editor final : public QMainWindow {
         keyMenu->setMenu(timeline->keyMenu());
         iconButton(keyMenu,Glyph::KeyList);
         keyControls->hide();
-        bar->addStretch();
-        tool(bar,Glyph::Previous,"Previous frame");
-        play = tool(bar,Glyph::Play,"Play or pause");
-        play->setIcon(workspaceIcon(Glyph::Play,accent));
-        play->setIconSize({21,21});
-        tool(bar,Glyph::Next,"Next frame");
-        counter = control(bar, "", "Go to frame…");
-        bar->addStretch();
-        onion = tool(bar,Glyph::Onion,"Onion skins");
+        divider(edits);
+        onion = tool(edits,Glyph::Onion,"Onion skins");
         onion->setCheckable(true);
         onion->setToolTip("Onion skins  ·  O\nRight-click for Shift & Trace and Inbetween Assist  ·  Shift+O");
         onion->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(onion,&QWidget::customContextMenuRequested,this,[this]{openOnions();});
-        loopButton = control(bar, "", "Loop range…");
+        loopButton = control(edits, "", "Loop range…");
         loopButton->setIcon(workspaceIcon(Glyph::Loop));
-        rate = control(bar, "", "Scene duration…");
-        scale = control(bar,"","Extend canvas…");
+        tool(bar,Glyph::Previous,"First frame")->setObjectName("timelineFirstFrame");
+        tool(bar,Glyph::Left,"Previous frame")->setIconSize({21,21});
+        play = tool(bar,Glyph::Play,"Play or pause");
+        play->setIcon(workspaceIcon(Glyph::Play,accent));
+        play->setIconSize({21,21});
+        tool(bar,Glyph::Right,"Next frame")->setIconSize({21,21});
+        tool(bar,Glyph::Next,"Last frame")->setObjectName("timelineLastFrame");
+        auto *timing=new QHBoxLayout;
+        bar->addLayout(timing,1);
+        counter = control(timing, "", "Go to frame…");
+        rate = control(timing, "", "Project frame rate…");
+        rate->setObjectName("timelineFps");
+        rate->setIcon(workspaceIcon(Glyph::Edit,QColor(ui::accent)));
+        rate->setIconSize({14,14});
+        durationButton = control(timing, "", "Scene duration…");
+        durationButton->setObjectName("timelineDuration");
+        timing->addStretch(1);
+        scale = control(timing,"","Extend canvas…");
         scale->setIcon(workspaceIcon(Glyph::Frame));
-        for (auto *b:{counter,loopButton,rate,scale}) {
+        for (auto *b:{counter,loopButton,rate,durationButton,scale}) {
             b->setFocusPolicy(Qt::TabFocus);
-            b->setStyleSheet("QPushButton{padding:4px 6px;background:transparent;}"
+            b->setStyleSheet("QPushButton{padding:4px;background:transparent;}"
                              "QPushButton:hover{background:#383B40;}"
                              "QPushButton:focus{border-color:#8CBDF2;}");
         }
-        divider(bar);
+        rate->setStyleSheet(ui::style("QPushButton{padding:3px 6px;background:@bar;color:@text;border:1px solid @line;border-radius:5px;}"
+                                      "QPushButton:hover,QPushButton:focus{background:@selected;border-color:@accent;}"));
+        divider(timing);
         auto *zoom = new QSlider(Qt::Horizontal);
         zoom->setAccessibleName("Timeline zoom");
         zoom->setToolTip("Zoom timeline");
         zoom->setRange(100, 400);
-        zoom->setFixedWidth(64);
+        zoom->setMinimumWidth(40);
+        zoom->setMaximumWidth(64);
         zoom->setFocusPolicy(Qt::NoFocus);
-        bar->addWidget(zoom);
+        timing->addWidget(zoom);
         connect(zoom, &QSlider::valueChanged, timeline, &Timeline::setZoom);
         timeline->zoomChanged = [zoom](int value) { zoom->setValue(value); };
         tracks->setFrameShape(QFrame::NoFrame);
@@ -4503,6 +4814,7 @@ class Editor final : public QMainWindow {
 
 public:
     ~Editor() override {
+        finishPendingBackup();
         // QMainWindow hides the dock during base destruction, after the
         // editor state and parts of its layout have already been released.
         disconnect(dock,nullptr,this,nullptr);
@@ -4554,8 +4866,9 @@ public:
         transport->installEventFilter(this);
         inspector();
         connect(dock,&QDockWidget::visibilityChanged,this,[this]{placeDrawer();syncPoseShortcuts();});
-        canvas->prepare = [this] { stop(); scene(); timeline->resetSelection(); };
+        canvas->prepare = [this] { stop(); scene(); timeline->resetSelection(true); };
         canvas->changed = [this] { refresh(); };
+        canvas->pixelsChanged = [this] { refresh(Refresh::Pixels); };
         canvas->monitor = [this] {
             updateMonitor();
             if (navigator) navigator->queuePreview();
@@ -4582,6 +4895,12 @@ public:
         layers->selectionMask = [this] { return canvas->selectionMask(); };
         layers->prepare = [this] { prepare(); timeline->resetSelection(); };
         layers->changed = [this] { refresh(); };
+        layers->notice = [this](QString text) { tip->setText(text); };
+        layers->editSymbol = [this] { symbols(SymbolAction::Edit); };
+        layers->transformGroup = [this] {
+            if (activeInspector()==transform) leaveInspector();
+            transformPixelsOnCanvas();
+        };
         connectTimeInputs();
         layers->preview=[this](const Document *draft){
             // A transform owns its preview between drags, including while
@@ -4673,6 +4992,9 @@ public:
         stop();
         refresh();
         canvas->setFocus();
+#ifdef PLUTO_CODEX_BRIDGE
+        if (args.size()==2 && args.last()=="--codex") actions["Connect to Codex"]->trigger();
+#endif
         if (args.size()==2 && args.last()=="--new-brush")
             QTimer::singleShot(160,this,[this]{brushStudio(0,true);});
         const bool sprayExample=args.size()==6 && args.last()=="--scatter";
@@ -4979,6 +5301,43 @@ public:
         }
         switchScene(active);
         selectFirstTrack((doc.length-1)/2);
+        if (view=="group-transform") {
+            // Exercise the same nested symbol and group menus artists use.
+            auto command=[this](int row,QString id) {
+                select(row,s.target.frame);
+                layers->showTimelineMenu(row,timeline->mapToGlobal(QPoint(40,50)));
+                auto *menu=layers->findChild<QMenu *>("timelineLayerMenu");
+                auto *item=menu ? menu->findChild<QAction *>("timelineLayer"+id) : nullptr;
+                if (!item || !item->isEnabled() || !item->isVisible()) return false;
+                menu->close();
+                item->trigger();
+                QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+                QApplication::processEvents();
+                return true;
+            };
+            auto folder=[&] {
+                for (int i=0;i<doc.layers.size();++i)
+                    if (!stackHidden(doc.layers,i) && canTransformGroup(s,false,i)) return i;
+                return -1;
+            };
+            if (folder()<0) {
+                int instance=-1;
+                for (int i=0;i<doc.layers.size();++i)
+                    if (!doc.layers[i].instance.source.isEmpty()) {instance=i;break;}
+                if (instance<0 || !command(instance,"EditSymbol") || !inSource()) return false;
+            }
+            const int row=folder();
+            if (row<0 || !command(row,"TransformGroup") || !transform->active()) return false;
+            const auto original=doc.image(s.target.frame);
+            auto *x=transform->findChild<QDoubleSpinBox *>("transformX");
+            if (!x) return false;
+            x->setValue(-26);
+            QApplication::processEvents();
+            if (s.dirty() || !grab().save(previewPath) || !transform->apply() ||
+                !s.row().stack.group || doc.image(s.target.frame)==original) return false;
+            history(true);
+            return !s.dirty() && doc.image(s.target.frame)==original;
+        }
         if (view=="brush-picker" || view=="compact-brush-picker") {
             if (view.startsWith("compact-")) resize(1060,700);
             setMotion(false);
@@ -5228,7 +5587,7 @@ public:
             return checkSelectionTools(view,previewPath);
         const bool wetView=view=="wet" || view=="blender";
         const bool dualView=view=="dual" || view=="ribbon";
-        const bool newBrushView=view=="newbrush" || view=="sketchtip";
+        const bool newBrushView=view=="newbrush" || view=="sketchtip" || view=="flat-tip";
         const int section=QStringList{"scatter","size","opacity","flow","shape"}.indexOf(view);
         const bool dynamicView=section>=0;
         if (dynamicView || newBrushView || wetView || dualView || view=="study" || view=="pastel" || view=="brush" || view=="grain" || view=="dynamics" ||
@@ -5270,7 +5629,25 @@ public:
                 if (tabs) tabs->setCurrentIndex(wetView ? 3 : dualView ? 4 : view=="grain" ? 1 : view=="dynamics" ? 2 : 0);
                 if (wetView && dialog)
                     if (auto *add=dialog->findChild<QPushButton *>("brushAddPaint")) add->click();
-                if (newBrushView && dialog) ready=checkNewBrush(dialog,view=="sketchtip");
+                if (newBrushView && dialog) {
+                    ready=checkNewBrush(dialog,view=="sketchtip");
+                    if (ready && view=="flat-tip") {
+                        auto *tip=dialog->findChild<QComboBox *>("tipTexture");
+                        auto *min=dialog->findChild<QSpinBox *>("brushMinSize");
+                        auto *max=dialog->findChild<QSpinBox *>("brushMaxSize");
+                        auto *width=dialog->findChild<QDoubleSpinBox *>("brushWidth");
+                        auto *spacing=dialog->findChild<QDoubleSpinBox *>("brushSpacing");
+                        ready=false;
+                        if (!min || !max || !width || !spacing || !tip) return;
+                        dialog->findChild<QLineEdit *>("brushName")->setText("Flat marker");
+                        tip->setCurrentText("Rectangle");
+                        min->setValue(8);
+                        max->setValue(2048);
+                        width->setValue(336);
+                        spacing->setValue(3);
+                        ready=tip->currentText()=="Rectangle" && width->minimum()==8 && width->maximum()==2048;
+                    }
+                }
             });
             connect(&capture,&QTimer::timeout,this,[&] {
                 auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -5394,7 +5771,8 @@ public:
                 !QApplication::activeModalWidget() && grab().save(previewPath);
         }
         const QMap<QString,Fx> fxViews{{"shadow",Fx::Shadow},{"depth",Fx::Parallax},{"stroke",Fx::Stroke},
-                                       {"turbulence",Fx::Turbulence},{"blur",Fx::Blur},{"spin",Fx::Spin},
+                                       {"turbulence",Fx::Turbulence},{"line-boil",Fx::LineBoil},
+                                       {"blur",Fx::Blur},{"spin",Fx::Spin},
                                        {"grade",Fx::Adjustments},{"compact-fx",Fx::Blur}};
         const bool fxView=view=="fx" || view=="splitfx" || fxViews.contains(view);
         if (fxView || view=="library-fx" || view=="perspective-fx") {
@@ -5411,6 +5789,7 @@ public:
                 canvas->cameraPreview=doc.cameraRow()>=0;
                 effects();
                 live->setProperty(index,0);
+                if (view=="line-boil" && !drawer->pinned() && !click(drawer,"drawerPin")) return false;
                 if (view=="splitfx") {
                     auto *compare=live->findChild<QComboBox *>("fxCompare");
                     if (!compare) return false;
@@ -5625,6 +6004,133 @@ public:
         return ok;
     }
 
+    bool testFigureWorkspace(const QString &screenshot,const QString &project) {
+        auto doc=Document::create(false,{1000,600},24,"Sunset · Shape study",24);
+        doc.background=QColor("#ffcf9d");
+        auto &layer=doc.layers[0];
+        layer.name="Sunset";
+        layer.drawings.clear();
+        layer.vectorArt=VectorArt{};
+        install({std::move(doc),{},0},{},false,false);
+        return figureStudy(*this,*canvas,s,screenshot,project);
+    }
+
+    bool testStrokeLoad(const QStringList &args) {
+        auto options=args.mid(9);
+        const bool overlap=options.removeOne("--overlap");
+        const auto scene=options.removeOne("--studio-4k") ? StrokeScene::Studio4K :
+            options.removeOne("--brushes-4k") ? StrokeScene::Brushes4K : StrokeScene::HD;
+        if (args.size()<9 || !options.isEmpty()) {
+            qWarning("Usage: --self-test strokes NEW_DIR FRAMES STROKES GHOSTS STRIDE BACKUP_EVERY "
+                     "[--overlap] [--studio-4k|--brushes-4k]");
+            return false;
+        }
+        const int frames=args[4].toInt(),strokes=args[5].toInt(),stride=args[7].toInt();
+        bool validGhosts=false,validPeriod=false;
+        const int ghosts=args[6].toInt(&validGhosts),period=args[8].toInt(&validPeriod);
+        if (frames<1 || frames>30 || strokes<1 || strokes>10000 || !validGhosts || ghosts<0 || ghosts>8 ||
+            stride<1 || stride>strokes || !validPeriod || period<0 || period>frames ||
+            (overlap && (!period || strokes<2))) return false;
+        resize(1440,960);
+        auto doc=strokeProject(scene,frames);
+        for (int t=1;t<frames;++t)
+            if (!doc.layers.first().split(t,doc.nextId++)) return false;
+        install({std::move(doc),{},0},{},false,false);
+        quint64 captured=0;
+        StrokeBench bench{*canvas,s,[this](int f){select(0,f);timeline->revealPlayhead();},
+            [&]{captured=s.version;backup();},[&]{finishPendingBackup();return backupVersion==captured && library.hasBackup();}};
+        const bool success=bench.run(frames,strokes,ghosts,stride,period,overlap,scene);
+        clearBackup();
+        return success;
+    }
+
+    bool testRecovery() {
+        const auto app=QCoreApplication::applicationName();
+        const bool testMode=QStandardPaths::isTestModeEnabled();
+        const auto profile="PlutoRecovery-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QStandardPaths::setTestModeEnabled(true);
+        QCoreApplication::setApplicationName(profile);
+        const auto restore=qScopeGuard([&] {
+            QCoreApplication::setApplicationName(app);
+            QStandardPaths::setTestModeEnabled(testMode);
+        });
+        QDir data(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+        if (!verify(data.isAbsolute() && !data.exists() && data.dirName()==profile,
+                    "isolated recovery profile")) return false;
+        const auto cleanup=qScopeGuard([&] {clearBackup();data.removeRecursively();});
+        const QDir recovery(data.filePath("Recovery"));
+        const auto entries=[&] {
+            return recovery.entryList({"*.celproj"},QDir::Dirs | QDir::NoDotAndDotDot);
+        };
+        auto doc=Document::create(false,{128,96},24,"Ink");
+        install({doc,{},0},{},false,false);
+        if (!s.startStroke()) return false;
+        QImage red(doc.size,QImage::Format_ARGB32_Premultiplied);
+        red.fill(Qt::red);
+        s.pixels().importImage(red);
+        const auto revision=s.version;
+        backup();
+        auto *first=pendingBackup;
+        if (!first || !s.startStroke()) return false;
+        s.pixels().tiles[0].fill(Qt::blue);
+        backup();
+        if (!verify(first==pendingBackup && !backupVersion,"one asynchronous checkpoint")) return false;
+        refresh();
+        finishPendingBackup();
+        if (!verify(entries().size()==1 && backupVersion==revision && status->text()=="Unsaved",
+                    "newer ink stays unsaved")) return false;
+        const auto path=recovery.filePath(entries().first());
+        QString error;
+        const auto saved=cel::load(path,error);
+        if (!verify(saved && saved->doc.image(0).pixelColor(0,0)==Qt::red &&
+                    s.project.doc.image(0).pixelColor(0,0)==Qt::blue,"immutable stroke snapshot")) return false;
+        history(true);
+        if (!verify(status->text()=="Backed up","undo to backed up ink")) return false;
+        history(false);
+        {
+            QLockFile lock(path+"/writer.lock");
+            if (!lock.tryLock(0)) return false;
+            backup();
+            finishPendingBackup();
+            if (!verify(!backupVersion && library.hasBackup() && status->text()=="Backup failed",
+                        "busy writer preserves previous checkpoint")) return false;
+        }
+        backup();
+        history(true);
+        history(true);
+        if (!verify(!s.dirty() && !pendingBackup && entries().isEmpty(),"undo to clean project")) return false;
+        history(false);
+        backup();
+        Symbol part{"part",Document::create(false,{64,48},12,"Part",6),{64,48},12};
+        part.scene.sceneName="Part";
+        doc.symbols.append(part);
+        install({doc,{},0},{},false,false);
+        enterSource(part.id);
+        if (!inSource()) return false;
+        auto draft=s.project.doc;
+        draft.background=Qt::green;
+        if (!s.commit(std::move(draft),s.target)) return false;
+        backup();
+        if (!pendingBackup || !pendingBackup->wait(10000)) return false;
+        QCoreApplication::sendPostedEvents(this,QEvent::MetaCall);
+        if (!verify(!pendingBackup && entries().size()==1 && backupVersion==s.version,
+                    "queued completion after project replacement")) return false;
+        const auto host=cel::load(recovery.filePath(entries().first()),error);
+        if (!verify(host && host->doc.name==doc.name && host->doc.symbol(part.id) &&
+                    host->doc.symbol(part.id)->scene.background==Qt::green,"symbol recovered inside host")) return false;
+        if (!leaveSource(false) || !entries().isEmpty()) return false;
+        if (!s.startStroke()) return false;
+        s.pixels().importImage(red);
+        backup();
+        auto project=s.project;
+        const auto target=data.filePath("Saved.celproj");
+        if (!cel::save(target,project,error)) return false;
+        finishSave(std::move(project),target);
+        QCoreApplication::sendPostedEvents(this,QEvent::MetaCall);
+        return verify(!pendingBackup && !backupVersion && !s.dirty() && entries().isEmpty(),
+                      "explicit save retires pending recovery");
+    }
+
     bool testProduction() {
         auto doc=Document::create(false,{640,360},24,"Loop test",24);
         doc.background=QColor("#faf0dc");
@@ -5676,7 +6182,8 @@ public:
         select(0,0);
         if (!verify(hash()!=firstPass.first() && !s.dirty() && !QApplication::activeModalWidget(),
                     "new project cannot inherit a frame")) return false;
-        qInfo()<<"Editor playback loop, Navigator, release on stop and project replacement passed";
+        if (!verify(testRecovery(),"background recovery")) return false;
+        qInfo()<<"Editor playback loop, Navigator, project replacement and background recovery passed";
         return true;
     }
 
@@ -6488,6 +6995,34 @@ public:
     }
 
     bool testTimelineWorkspace(const QString &path) {
+        // A crowded timeline requires an explicit choice before sampling.
+        auto dense=Document::create(false,{360,240},24,"Drawings on ones",24);
+        for (int t=1;t<24;++t)
+            if (!dense.layers.first().split(t,dense.nextId++)) return false;
+        install({dense,{},0},{},false,false);
+        for (auto choice:{QMessageBox::Cancel,QMessageBox::Ok}) {
+            rate->click();
+            auto *field=timeInputs->findChild<QSpinBox *>("timelineFrame");
+            if (!field || !timeEditing()) return false;
+            field->setValue(12);
+            bool warned=false;
+            QObject guard;
+            QTimer::singleShot(0,&guard,[&]{
+                if (auto *dialog=qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    warned=dialog->text().contains("12 drawings") && dialog->defaultButton()==dialog->button(QMessageBox::Cancel);
+                    if (auto *button=dialog->button(choice)) button->click();
+                    else dialog->reject();
+                }
+            });
+            if (!click(timeInputs,"timelineApply") || !verify(warned,"warn on crowded FPS conversion")) return false;
+            if (choice==QMessageBox::Ok) {
+                if (!verify(s.project.doc.fps==12 && s.row().drawings.size()==12 && s.before.size()==1,
+                            "sample crowded drawings")) return false;
+                history(true);
+            }
+            if (!verify(s.project.doc.fps==24 && s.row().drawings.size()==24 && !s.dirty(),
+                        "preserve original crowded drawings")) return false;
+        }
         auto doc=Document::create(false,{360,240},24,"Timeline",48);
         doc.layers[0].name="Lines";
         QImage sheet(doc.size,QImage::Format_ARGB32_Premultiplied);
@@ -6570,15 +7105,49 @@ public:
         last->setValue(23);
         if (!click(timeInputs,"timelineApply") || !verify(loop.first==5 && loop.last==22 &&
             !timeEditing() && !s.dirty(),"exact loop")) return false;
+        // Jump to the scene boundaries even with a shorter playback loop.
+        // Seeking also pauses playback without recording an edit.
+        play->click();
+        if (!verify(timer.isActive(),"play loop before jump") ||
+            !click(transport,"timelineLastFrame") ||
+            !verify(s.target.frame==current.length-1 && !timer.isActive() && !canvas->playing &&
+                    !s.dirty(),"jump to scene end") ||
+            !click(transport,"timelineFirstFrame") ||
+            !verify(s.target.frame==0 && loop.first==5 && loop.last==22 && !s.dirty(),
+                    "jump to start without changing loop")) return false;
         counter->click();
         number->setValue(13);
         key(number,Qt::Key_Return);
         if (!verify(s.target.frame==12 && !timer.isActive() && !timeEditing(),"jump")) return false;
         rate->click();
+        auto *keep=timeInputs->findChild<QCheckBox *>("timelineKeepDuration");
+        if (!verify(timeEditing() && timeInputs->mode()==TimeMode::Rate && keep && keep->isChecked() &&
+                    number->value()==24 && !QApplication::activeModalWidget(),"edit rate inline")) return false;
+        number->setValue(12);
+        key(number,Qt::Key_Escape);
+        if (!verify(current.fps==24 && !timeEditing() && !s.dirty(),"cancel rate")) return false;
+        rate->click();
+        number->setValue(12);
+        key(number,Qt::Key_Return);
+        if (!verify(current.fps==12 && current.length==24 && s.target.frame==6 && loop.first==3 && loop.last==11 &&
+                    current.layers[0].drawings.first().end==24 && s.before.size()==1 &&
+                    rate->text()=="12 fps","retime at constant duration")) return false;
+        history(true);
+        if (!verify(current.fps==24 && current.length==48 && s.target.frame==12 && !s.dirty(),"undo rate")) return false;
+        history(false);
+        if (!verify(current.fps==12 && current.length==24 && s.target.frame==6,"redo rate")) return false;
+        history(true);
+        actions["Project frame rate…"]->trigger();
+        keep->setChecked(false);
+        number->setValue(36);
+        if (!click(timeInputs,"timelineApply") || !verify(current.length==48 && current.fps==36 &&
+                    s.target.frame==12 && !timeEditing() && s.before.size()==1,"keep frame numbers")) return false;
+        history(true);
+        durationButton->click();
         number->setValue(60);
         key(number,Qt::Key_Escape);
         if (!verify(current.length==48 && !timeEditing() && !s.dirty(),"cancel duration")) return false;
-        rate->click();
+        durationButton->click();
         number->setValue(72);
         if (!click(timeInputs,"timelineApply") || !verify(current.length==72 && s.before.size()==1,"change duration"))
             return false;
@@ -6646,8 +7215,87 @@ public:
         drag({14,64},{14,64});
         if (!verify(!hasKey(),"remove transform key on lane")) return false;
         setMotion(false);
+        QApplication::processEvents();
+        if (!verify(qAbs(play->geometry().center().x()-transport->width()/2)<12 &&
+                    onion->geometry().left()-drawingControls->geometry().right()<36,
+                    "centered playback and adjacent drawing tools")) return false;
         return current.layers[1].drawings.first().end==48 && !QApplication::activeModalWidget() &&
             timeline->isVisible() && canvas->isVisible() && grab().save(path);
+    }
+
+    bool testFillWorkspace(const QString &path) {
+        auto doc=Document::create(false,{360,240},24,"Fill",48);
+        // The two halves differ by 32 on the largest channel.
+        QImage art(doc.size,QImage::Format_ARGB32_Premultiplied);
+        art.fill(QColor("#222e48"));
+        const QColor near("#ffb070"),ink("#68daca");
+        QPainter p(&art);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#ffd090"));
+        p.drawEllipse(96,36,168,168);
+        p.setClipRect(180,0,180,240);
+        p.setBrush(near);
+        p.drawEllipse(96,36,168,168);
+        p.end();
+        doc.layers[0].drawings[0].artwork[0].pixels.importImage(art);
+        Layer paths{doc.nextId++,"Paths",true,false,{}};
+        VectorShape disc;
+        disc.path.addEllipse(QPointF(180,120),40.,40.);
+        disc.fill=Qt::white;
+        paths.vectorArt=VectorArt{{disc}};
+        doc.layers.append(paths);
+        install({doc,{},0},{},false,false);
+        select(0,0);
+        actions["Fill"]->trigger();
+        chooseColor(ink);
+        QApplication::processEvents();
+        auto synced=[&](int n) {
+            return fillThreshold->value()==n && fillThresholdValue->value()==n && canvas->fillOptions.threshold==n;
+        };
+        if (!verify(fillThreshold->isVisible() && fillThresholdValue->isVisible() &&
+                    strength->isVisible() && !smooth->isVisible() && !sizeSlider->isVisible() &&
+                    fillThreshold->minimum()==0 && fillThreshold->maximum()==255 &&
+                    synced(FillOptions{}.threshold),"inline fill controls")) return false;
+        fillThresholdValue->setValue(255);
+        if (!verify(synced(255),"fill threshold entry")) return false;
+        fillThreshold->setValue(31);
+        if (!verify(synced(31) && !s.dirty(),"fill threshold slider")) return false;
+        const QPointF seed(145,120),next(157,120);
+        mouse(QEvent::MouseButtonPress,seed);
+        mouse(QEvent::MouseButtonRelease,seed);
+        const auto low=s.project.doc.image(0);
+        if (!verify(low.pixelColor(145,120)==ink && low.pixelColor(215,120)==near,"bounded fill")) return false;
+        history(true);
+        mouse(QEvent::MouseButtonPress,seed);
+        mouse(QEvent::MouseMove,next);
+        const int dragged=fillThreshold->value();
+        if (!verify(dragged>31 && fillThresholdValue->value()==dragged &&
+                    canvas->fillOptions.threshold==31 && !s.dirty(),"pending fill threshold")) return false;
+        cancel();
+        mouse(QEvent::MouseButtonRelease,next);
+        if (!verify(synced(31) && !s.dirty(),"restore fill threshold on cancel")) return false;
+        dragArtwork(seed,next);
+        if (!verify(synced(dragged) && s.project.doc.image(0).pixelColor(215,120)==ink,
+                    "apply dragged fill threshold")) return false;
+        QTimer::singleShot(0,this,[dragged]{
+            auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto *box=dialog->findChild<QSpinBox *>("fillSettingsThreshold");
+            if (!box || box->value()!=dragged) {dialog->reject();return;}
+            box->setValue(32);
+            dialog->accept();
+        });
+        toolSettings->click();
+        if (!verify(synced(32),"fill settings sync")) return false;
+        select(1,0);
+        if (!verify(!fillThreshold->isVisible() && strength->isVisible(),"vector fill controls")) return false;
+        select(0,0);
+        chooseTool(Tool::Pen);
+        if (!verify(!fillThreshold->isVisible() && smooth->isVisible() && sizeSlider->isVisible(),
+                    "restore brush controls")) return false;
+        chooseTool(Tool::Fill);
+        QApplication::processEvents();
+        return verify(fillThreshold->isVisible() && synced(32) && grab().save(path),"return to fill");
     }
 
     bool testDrawers(const QString &path) {
@@ -7414,7 +8062,13 @@ public:
                     dialog->reject();return;
                 }
                 if (id>=0) list->setCurrentRow(id);
-                else if (!checkNewBrush(dialog,true)) {dialog->reject();return;}
+                else {
+                    auto *low=dialog->findChild<QSpinBox *>("brushMinSize");
+                    auto *high=dialog->findChild<QSpinBox *>("brushMaxSize");
+                    if (!low || !high || !checkNewBrush(dialog,true)) {dialog->reject();return;}
+                    low->setValue(32);
+                    high->setValue(2048);
+                }
                 if (id>=11) {
                     auto *section=dialog->findChild<QComboBox *>("dynamicsSection");
                     if (!section || section->currentIndex()!=(id==11 ? 0 : id==12 ? 4 : 3)) {
@@ -7429,6 +8083,21 @@ public:
             if (id>=0 && canvas->brush!=defaultBrush(id)) return false;
             if (id<0 && (canvas->brush.name!="Starlight" || canvas->brush.tip.isNull() ||
                          canvas->penSize!=60 || canvas->brush.spacing!=115)) return false;
+            if (id<0) {
+                sizeSlider->setValue(4096);
+                actions["Increase size"]->trigger();
+                if (canvas->penSize!=2048 || sizeValue->value()!=2048) return false;
+                sizeSlider->setValue(1);
+                actions["Decrease size"]->trigger();
+                if (canvas->penSize!=32) return false;
+                chooseTool(Tool::Eraser);
+                if (sizeSlider->minimum()!=1 || sizeSlider->maximum()!=128) return false;
+                chooseTool(Tool::Pen);
+                if (sizeSlider->minimum()!=32 || sizeSlider->maximum()!=2048) return false;
+                sizeValue->setValue(333);
+                actions["Increase size"]->trigger();
+                if (canvas->penSize!=334 || sizeSlider->value()!=334 || sizeValue->value()!=334) return false;
+            } else if (sizeSlider->minimum()!=1 || sizeSlider->maximum()!=128) return false;
             paint(false);
             auto captured=Stroke::parse(s.trace.toJson());
             if (!captured || captured->brush!=canvas->brush) return false;
@@ -7705,9 +8374,19 @@ int runEditor(QApplication &app) {
         qWarning("Pluto requires a desktop session. For tests, use QT_QPA_PLATFORM=offscreen.");
         return 2;
     }
+    const auto args=app.arguments();
+    const bool strokeLoad=args.size()>=3 && args[1]=="--self-test" && args[2]=="strokes";
+    if (strokeLoad) app.setApplicationName("PlutoStrokeBench");
     Editor window;
     window.show();
-    const auto args=app.arguments();
+    if (strokeLoad) {
+        app.processEvents();
+        return window.testStrokeLoad(args) ? 0 : 1;
+    }
+    if ((args.size()==4 || args.size()==5) && args[1]=="--self-test" && args[2]=="figures") {
+        app.processEvents();
+        return window.testFigureWorkspace(args[3],args.value(4)) ? 0 : 1;
+    }
     if(args.size()==3 && args[1]=="--self-test" && args[2]=="production") {
         app.processEvents();
         return window.testProduction() ? 0 : 1;
@@ -7739,6 +8418,10 @@ int runEditor(QApplication &app) {
     if(args.size()==4 && args[1]=="--self-test" && args[2]=="timeline") {
         app.processEvents();
         return window.testTimelineWorkspace(args[3]) ? 0 : 1;
+    }
+    if(args.size()==4 && args[1]=="--self-test" && args[2]=="fill") {
+        app.processEvents();
+        return window.testFillWorkspace(args[3]) ? 0 : 1;
     }
     if(args.size()==4 && args[1]=="--self-test" && args[2]=="drawers") {
         app.processEvents();

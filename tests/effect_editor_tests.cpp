@@ -147,7 +147,7 @@ void geometry() {
 void gallery() {
     auto s=fixture();
     CHECK(visit(s,[](Controls ui){
-        CHECK(ui.get<QLabel>("fxLibraryCount")->text()=="17");
+        CHECK(ui.get<QLabel>("fxLibraryCount")->text().toInt()==int(Fx::Count)+2);
         ui.click("fxTileStroke");
         CHECK(ui.get<QComboBox>("fxChoice3")->currentIndex()==1);
         ui.click("fxColorKey");

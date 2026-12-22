@@ -129,6 +129,35 @@ void animatedColors() {
         CHECK(middle==filterImage(src,fx,5));
     }
 }
+void lineBoil() {
+    auto src=canvas();
+    QPainter pen(&src);
+    pen.setRenderHint(QPainter::Antialiasing);
+    pen.setPen(QPen(QColor(35,60,100,180),3));
+    pen.drawEllipse(QRect(18,12,60,54));
+    pen.end();
+    auto boil=makeEffect(Fx::LineBoil);
+    const auto at=[&](int f,double scale=1.){return filterImage(src,boil,f,scale);};
+    const auto a=at(0),b=at(2),c=at(4);
+    CHECK(a!=src && a!=b && b!=c && c!=a);
+    CHECK(a==at(1) && b==at(3) && c==at(5) && a==at(6) && c==at(605));
+    CHECK(!a.pixel(0,0) && !a.pixel(48,39));
+    // Pixel distances scale with the output resolution. Timing does not.
+    auto scaled=at(2,.5);
+    boil.params[0].base=1;
+    boil.params[1].base=12;
+    CHECK(scaled==at(2) && scaled!=b);
+    boil.params[2].base=3;
+    boil.params[3].base=4;
+    CHECK(at(0)==at(2) && at(3)==scaled && at(0)!=at(6) && at(0)==at(12));
+    boil.params[4].base+=1;
+    CHECK(at(3)!=scaled && at(3)==at(15));
+    boil.params[0].keys={{0,Key{0}},{12,Key{3}}};
+    CHECK(at(0)==src && at(12)!=src);
+    CHECK(decodeEffects(encodeEffects({boil}))==Effects{boil});
+    boil.params[2].base=0;
+    CHECK(!decodeEffects(encodeEffects({boil})));
+}
 void evolution() {
     auto src=canvas();
     for (int y=0;y<src.height();++y)
@@ -173,6 +202,7 @@ int main() {
         strokes();
         shadows();
         animatedColors();
+        lineBoil();
         evolution();
         std::cout<<"Chromaticity, relative pixel grid, black dots, stroke smoothing, local blur, color keys and line boil passed\n";
     } catch (const std::exception &e) {

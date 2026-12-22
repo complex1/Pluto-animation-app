@@ -44,7 +44,7 @@ jobs:
           cmake -S . -B build/dev -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
       - name: Build editor and selected tests
         run: cmake --build build/dev --target Pluto motion_tests brush_picker_tests transform_tests --config Release --parallel 4
-      - name: Test motion, painting controls, transforms and inspector drawers
+      - name: Test motion, painting controls, shapes, transforms and inspector drawers
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure -R "^(motion|brush_picker|transform|drawer_workspace)$"
+        run: ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure -R "^(motion|brush_picker|transform|drawer_workspace|figure_workspace)$"

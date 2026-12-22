@@ -78,7 +78,7 @@ QImage isolate(Document doc,int frame,int first,int end,bool chain) {
 
 bool spatialEffects(const Layer &row) {
     return std::any_of(row.effects.cbegin(),row.effects.cend(),
-                       [](const Effect &e){return e.enabled && e.type<=Fx::Warp;});
+                       [](const Effect &e){return e.enabled && spatialEffect(e.type);});
 }
 
 template<class Item> PsdLayer metadata(const Item &item) {

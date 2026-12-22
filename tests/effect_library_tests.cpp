@@ -49,7 +49,7 @@ void exercise() {
     search->clear();
     category->setCurrentIndex(3);
     capture("distort");
-    CHECK(count->text()=="3" && tile("Warp")->isVisible());
+    CHECK(count->text()=="4" && tile("Warp")->isVisible() && tile("LineBoil")->isVisible());
     category->setCurrentIndex(4);
     capture("motion");
     CHECK(count->text()=="4" && tile("Orient")->isVisible());
@@ -58,13 +58,20 @@ void exercise() {
     CHECK(count->text()=="2" && tile("Bones")->isVisible() && tile("Mesh")->isVisible());
     library.filter("shadow");
     CHECK(category->currentIndex()==0 && tile("Shadow")->isVisible() && count->text()=="1");
-    library.filter("line boil");
+    library.filter("turbulent displace");
     CHECK(tile("Turbulence")->isVisible() && count->text()=="1");
+    for (auto term:{"boil","boiling effect","hand drawn","line boil"}) {
+        library.filter(term);
+        CHECK(tile("LineBoil")->isVisible() && count->text()=="1");
+    }
+    search->returnPressed();
+    CHECK(inserted.size()==int(Fx::Count)+1 && inserted.last()==Fx::LineBoil);
+    const auto before=inserted.size();
     library.filter("");
     library.setAvailable(false,true);
     tile("Stroke")->click();
     tile("Mesh")->click();
-    CHECK(inserted.size()==int(Fx::Count) && tools.size()==3);
+    CHECK(inserted.size()==before && tools.size()==3);
     library.setAvailable(true,false);
     tile("Bones")->click();
     tile("Stroke")->click();

@@ -1,4 +1,5 @@
 #include "pixel_handles.h"
+#include "transform_actions.h"
 #include "sampling.h"
 #include "ui_theme.h"
 #include <QPainter>
@@ -63,6 +64,11 @@ PixelHandles::Grip PixelHandles::Geometry::hit(QPointF point, TransformMode mode
             return {mode == TransformMode::Skew ? Part::Skew : Part::Edge, i};
     }
     return {Part::Move};
+}
+
+TransformActions PixelHandles::actions(const QTransform &view, QRect viewport) const {
+    const auto g = geometry(view);
+    return {g.box, g.knob, g.pivot, viewport};
 }
 
 void PixelHandles::paint(QPainter &p, const QTransform &view) const {

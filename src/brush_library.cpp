@@ -80,7 +80,7 @@ int BrushLibrary::appendPack(const BrushPack &pack,QString &error) {
         error=QString("Choose between 1 and %1 brushes to import.").arg(room);
     else if (!validFolder(pack.name.trimmed())) error="Choose a valid folder name.";
     for (const auto &p:pack.presets)
-        if (!validBrush(p.brush) || !(p.width>=1 && p.width<=128 && p.strength>=1 && p.strength<=100))
+        if (!validBrush(p.brush) || !p.brush.allowsSize(p.width) || !(p.strength>=1 && p.strength<=100))
             error="The pack contains an invalid brush.";
     if (!error.isEmpty()) return -1;
     const auto folder=uniqueFolder(pack.name);

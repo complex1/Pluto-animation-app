@@ -268,8 +268,8 @@ bool Timeline::editSelected(ExposureEdit action) {
     return true;
 }
 
-void Timeline::resetSelection() {
-    peaks.clear();
+void Timeline::resetSelection(bool preserveAudio) {
+    if (!preserveAudio) peaks.clear();
     cancelDrag();
     timeFocus = false;
     marked.clear();
