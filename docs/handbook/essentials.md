@@ -57,10 +57,11 @@ A Pluto project is a folder ending in .celproj. Its manifest and artwork belong 
 1. Extract the downloaded ZIP. In Pluto, choose File → Open folder and select the entire .celproj folder.
 2. Choose File → Save as and give your working copy a new name. Make changes there to keep the sample intact.
 3. Press Cmd/Ctrl+S. Check for Saved next to the project name before closing.
+4. Large projects can contain up to 4,320 distinct image tiles and reference images. Identical tiles count once. Pluto uses a newer project format above 2,048 objects. If you share work with someone on an earlier build, keep a separate copy before expanding the project.
 
 ### Recover a session
 
-Pluto backs up changed work every 30 seconds when the editor is idle. Backed up means a local recovery copy exists. Saved confirms that Pluto wrote the named project.
+Pluto checks for changes every 30 seconds between strokes. You can keep drawing while it writes a recovery copy in the background. Backed up means the local copy includes the current edit. If you add a stroke during a backup, the status stays Unsaved until a later backup or save includes it. Saved confirms that Pluto wrote the named project.
 
 1. After an interruption, choose File → Open project and inspect the recovery copies next to recent projects.
 2. Open the recovered shot, check the latest drawing and save it to a fresh folder. If another writer changed the original, keep both versions.

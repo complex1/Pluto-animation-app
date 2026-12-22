@@ -9,10 +9,14 @@ Pluto is a native C++20 and Qt Widgets application. Start in the source folder t
 | Component | Purpose |
 | --- | --- |
 | CMake 3.22 or newer and a C++20 compiler | Configure and build the application. Use a recent Apple Clang, MSVC or GCC toolchain. |
-| [Qt 6.5 or newer](https://doc.qt.io/qt-6/get-and-install-qt.html) | Use a **desktop** kit that includes Core, Gui and Widgets, the corresponding platform plugins and JPEG support. Qt OpenGL enables the optional GPU probe. |
+| [Qt 6.5 or newer](https://doc.qt.io/qt-6/get-and-install-qt.html) | Use a **desktop** kit that includes Core, Gui and Widgets, the corresponding platform plugins and JPEG support. On macOS and Linux include **Qt Network** for the built-in Codex connection. Using the connection is optional. Qt OpenGL enables the optional GPU probe. |
 | zlib development files | Required at build time. CMake looks for `ZLIB::ZLIB`. |
 | Python 3.9 or newer | Run the sample extraction script and enable additional media tests. Install it before configuring CMake if you want those tests. |
 | [FFmpeg tools](https://ffmpeg.org/download.html) | Enable media import, movie export and, on Windows and Linux, audio preview. These are separate runtime executables. |
+
+### Current source and packaged preview
+
+Build from `main` for [Shapes](handbook/drawing.md#shapes), timeline FPS editing, Line Boil and the HD and 4K drawing improvements. The downloadable Mac preview is an earlier build. For optional chat-driven editing on macOS or Linux, follow [Connect Pluto to Codex](../integration/codex/README.md) after building the editor.
 
 ### Tested configurations for 1.31.0
 
@@ -22,7 +26,7 @@ Pluto is a native C++20 and Qt Widgets application. Start in the source folder t
 | Windows Server 2022 x64 | MSVC 19.44, Qt 6.8.3, vcpkg zlib | Editor built and all four selected offscreen tests passed. |
 | Ubuntu 24.04 x86-64 | GCC 13.3, Qt 6.8.3, system zlib | Editor built and all four selected offscreen tests passed. |
 
-The [Windows and Linux checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) exercise motion, transforms, the brush picker and inspector drawers. They use the manual CMake commands. Native display, audio and physical pen behavior still need verification on those platforms. The Debian steps below are provided for users of distribution packages and have not been tested on a Debian desktop.
+The [Windows and Linux checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) now exercise the Shapes workspace alongside motion, transforms, the brush picker and inspector drawers. They use the manual CMake commands. Native display, audio and physical pen behavior still need verification on those platforms. The Debian steps below are provided for users of distribution packages and have not been tested on a Debian desktop.
 
 ## Setup helper
 
@@ -146,6 +150,8 @@ Pluto searches `PATH` for FFmpeg. On macOS it also checks `/opt/homebrew/bin` an
 
 The quick build above compiles just the application and its dependencies. Run a small editor check first, then build all default targets before running the full suite. CTest runs the editor checks using Qt’s offscreen platform plugin.
 
+The [stroke load benchmark](STROKE_PERFORMANCE.md) creates a dense, editable animation and checks drawing latency, onion skins, background recovery and pixel fidelity. When Python is available, CTest runs short checks for HD (`stroke_load`) and multilayer 4K with textured brushes and live effects (`stroke_load_4k`).
+
 **macOS and Linux**
 
 ```sh
@@ -164,6 +170,8 @@ ctest --test-dir build/dev -C Release --output-on-failure
 ```
 
 Use `ctest --test-dir build/dev -N` to see which tests CMake registered. Add `-C Release` on Windows. Test counts vary with Python availability and optional recorded input fixtures. Media checks may skip unavailable codecs or exercise the PNG fallback. Offscreen tests cannot confirm tablet input, microphone access, speaker latency or the native window layout.
+
+For a focused Shapes check after building the tests, run `ctest --test-dir build/dev -C Release -R '^figure_' --output-on-failure`. The four tests cover geometry, canvas input, raster painting and the full editor. The editor test draws an editable sunset, captures the arc preview in `build/dev/figure-workspace.png`, then checks Undo, Redo and reopening.
 
 For a manual smoke test, create a project, draw with **B**, add a drawing with **A** at frame 7 and play with **Space**. Save a copy, reopen it and export a PNG. If using a pen, inspect a pressure-varying stroke in **Input monitor**. For sound, import a short clip and compare playback with an exported MP4.
 

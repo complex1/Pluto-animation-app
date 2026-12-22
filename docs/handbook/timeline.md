@@ -58,15 +58,23 @@ Shortcut `⌘ / Ctrl + Shift + L` · [Read online](https://complex1.github.io/Pl
 
 Use the top scene selector to switch shots. Scene commands let you create, duplicate, rename, reorder and delete scenes.
 
-1. Set Scene → Project frame rate before timing your shots. The rate applies across the project. Audio stays measured in seconds.
-2. Click the duration near playback or choose Scene → Scene duration. Enter frames or seconds and press Return.
-3. Extend with blank time or continue the last holds. Shortening playback leaves later drawings and keys editable in the dimmed area.
+1. Click the duration near playback or choose Scene → Scene duration. Enter frames or seconds and press Return.
+2. Extend with blank time or continue the last holds. Shortening playback leaves later drawings and keys editable in the dimmed area.
+
+### Change FPS and keep sound in sync
+
+Click the fps value beside the frame counter or choose Scene → Project frame rate. Enter a rate from 1 to 36 fps. The change applies to all scenes. When editing a symbol source, the control changes that symbol’s own rate.
+
+1. Leave Keep duration checked to retime drawings, keyframes and cues. A 48-frame shot at 24 fps becomes 24 frames at 12 fps. Both last two seconds. Audio clips keep their original sample positions.
+2. Check the new frame count and seconds in the timeline. Each scene rounds to the nearest whole frame. If fewer frames would remove drawings or keys, review the count and cancel to choose a higher rate.
+3. Turn Keep duration off to leave frame numbers unchanged. The animation will play faster or slower and can drift away from sound.
+4. Press Return or click the checkmark to apply. Escape cancels the edit. Undo restores the previous rate and timing together.
 
 ### Move in a long scene
 
 Press Cmd/Ctrl+G to jump to an exact frame. Extend and go adds time when the destination lies beyond the grid.
 
-1. Use Home and End for the playback boundaries. Shift-scroll pans the timeline. Cmd/Ctrl-scroll zooms around the pointer.
+1. Use Home and End for the scene boundaries. In Pluto Live, the outer buttons beside Play jump to the first and last frames without changing the loop. The inner arrows step one frame at a time. Shift-scroll pans the timeline. Cmd/Ctrl-scroll zooms around the pointer.
 2. Press Shift+End to add one second and continue trailing holds. Check the new final pose and sound cues.
 
 > [!TIP]

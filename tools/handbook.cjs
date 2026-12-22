@@ -96,7 +96,9 @@ function contents() {
   page(index, [
     '# Pluto artist handbook',
     '[Pluto website](' + site + ') · [Set up Pluto](SETUP.md) · [Tool reference](#tool-reference) · [Pluto University](#pluto-university) · [Sample projects](#sample-projects)',
+    'This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Shapes, Line Boil and timeline FPS editing.',
     '## Start here',
+    '- **Try the Shapes tool.** Press Shift+S and draw a three-point arc with the ' + guide('shapes') + ' guide and its editable Sunset study.',
     '- **Draw your first shot.** Make two poses in ' + guide('getting-started') + ', then add a flash of light to a moving scene in ' + lesson('first-animation') + '.\n' +
     '- **Plan a flight.** ' + lesson('timing-spacing') + ', then ' + lesson('inbetween-assist') + '. Use the ' + guide('exposure-sheet') + ' to adjust the holds.\n' +
     '- **Build a character.** ' + lesson('draw-bones') + ', then ' + lesson('bind-artwork') + '. Try ' + lesson('inverse-kinematics') + ' to keep a foot planted.\n' +
@@ -133,6 +135,11 @@ function article(item, lesson) {
     blocks.push('> Recording in Pluto is available on macOS. On Windows and Linux, record separately and choose **Sound → Import sound**. See [media setup](../SETUP.md#media-support).');
   }
   blocks.push(screen(title, image));
+  if (item.practice) {
+    assert.match(item.practice, /^downloads\/[A-Za-z0-9_-]+\.zip$/);
+    blocks.push(link('Sunset practice ZIP', '../../website/' + item.practice) +
+      ' · Unzip the project, choose **File → Open folder** and select `Sunset.celproj`. Open Paths to edit the shapes.');
+  }
   if (lesson) {
     item.steps.forEach((s,i) => blocks.push('### ' + (i + 1) + '. ' + s.title, s.body,
       s.image !== image && screen(s.title, s.image)));
@@ -174,7 +181,7 @@ function checkLinks() {
       const dest = href ? join(dirname(file), href) : file;
       if (fragment) assert(targets.get(dest)?.has(fragment), file + ' has a broken anchor ' + url);
       if (targets.has(dest)) continue;
-      assert.match(dest, /^website\/media\/(ui\/docs\/.+\.webp|projects\/.+\.zip)$/);
+      assert.match(dest, /^website\/(media\/ui\/docs\/.+\.webp|media\/projects\/.+\.zip|downloads\/[A-Za-z0-9_-]+\.zip)$/);
       assert(fs.statSync(dest).isFile(), file + ' has a broken asset ' + url);
     }
   }

@@ -11,7 +11,7 @@
 - [Stroke and drop shadow](#stroke-and-drop-shadow)
 - [Blur, sharpness and adjustments](#blur-sharpness-and-adjustments)
 - [Chroma key](#chroma-key)
-- [Pixelate, halftone and turbulence](#pixelate-halftone-and-turbulence)
+- [Line Boil, pixelate, halftone and turbulence](#line-boil-pixelate-halftone-and-turbulence)
 - [Perspective and warp](#perspective-and-warp)
 - [Noise, spin and orientation](#noise-spin-and-orientation)
 - [Parallax](#parallax)
@@ -159,13 +159,22 @@ Adjust Threshold until the background drops out. Increase Feather gradually to s
 
 [Back to chapter contents](#in-this-chapter)
 
-## Pixelate, halftone and turbulence
+## Line Boil, pixelate, halftone and turbulence
 
-Turn tones into graphic blocks or printed dots, or give a clean edge a moving shimmer.
+Animate the lines of a held drawing, add a heat shimmer or turn tones into graphic blocks and printed dots.
 
 [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/stylize)
 
-![Pluto editor · Pixelate, halftone and turbulence](../../website/media/ui/docs/p7/turbulence.webp)
+![Pluto editor · Line Boil, pixelate, halftone and turbulence](../../website/media/ui/docs/p7/turbulence.webp)
+
+### Make a drawing boil
+
+Select a layer with a held drawing. Press Shift+F, click + and choose Line Boil in Distortion. Press Play. The default loop uses three variations held for two frames each, so it repeats every six frames without keyframes.
+
+1. Set Amount to 1–2 px for a subtle wobble. Smaller Size values give lines a tighter wiggle. Larger values make broader bends.
+2. Raise Hold frames to slow the changes. Set Variations to choose how many different shapes appear before the loop repeats. Try another Seed for a different pattern.
+3. Apply Line Boil to a group to keep outlines and fills together. For moving outlines over still color, apply it to the ink layer alone.
+4. Key Amount down to zero to settle on the original drawing. Use the effect’s eye to switch it off for both playback and export.
 
 ### Simplify tone
 
@@ -178,7 +187,7 @@ Add Pixelate and set the block size. Its grid can follow the center of the visib
 
 Use Turbulent Displace to vary the surface. Size sets the scale of the pattern. Intensity controls the displacement and Seed picks a different starting pattern.
 
-1. Choose Continuous for heat shimmer. For line boil, choose Discrete and set Frames per evolution to 2.
+1. Choose Continuous for heat shimmer. Choose Discrete to change the pattern in steps and set Frames per evolution to control the timing.
 2. Use zero frames per evolution to stop automatic motion. Set Evolution cycle to zero to remove a repeating pattern.
 
 > [!TIP]

@@ -14,6 +14,7 @@
 - [Wet Mix and Dual Brush](#wet-mix-and-dual-brush)
 - [Eraser](#eraser)
 - [Fill](#fill)
+- [Shapes](#shapes)
 - [Shape Assist](#shape-assist)
 - [Lasso and shape selections](#lasso-and-shape-selections)
 - [Magic wand](#magic-wand)
@@ -39,8 +40,11 @@ The brush selector above Layers shows your current tip and a simulated preview. 
 
 Drag Strength to control ink coverage. Raise Smooth if small hand movements make an uneven line.
 
-1. For a stylus, choose Draw → Pressure curve to tune light and heavy contact. Compare a soft entrance and a firm finish on the same line.
-2. Try Draw → Blend in linear light when layering translucent colors. Hold Option/Alt to sample nearby paint and X to swap inks.
+1. Open the wrench and type your own Max size in Brush Studio, up to 16,384 px. Set Min size to the same value for a fixed width. The Size slider and bracket keys stay within this brush’s range.
+2. Type an exact size beside the canvas slider. For large brushes, Brush Studio shows the preview and sketchpad at a reduced scale. The canvas uses the full size.
+3. Use Dynamics → Size to control how pressure changes each stamp. Save a new preset or update your brush, then apply it to keep the settings.
+4. For a stylus, choose Draw → Pressure curve to tune light and heavy contact. Compare a soft entrance and a firm finish on the same line.
+5. Try Draw → Blend in linear light when layering translucent colors. Hold Option/Alt to sample nearby paint and X to swap inks.
 
 > [!TIP]
 > Use a pixel drawing for grain and textured tips. On a vector layer the brush draws an editable path in solid ink.
@@ -64,6 +68,13 @@ Open the wrench beside the brush preview and choose + New brush. Give it a name 
 1. Draw a simple star on the Sketchpad. In Tip, choose Use sketch as tip. You can also load an image. White applies paint and black leaves gaps.
 2. Set Size to 60 px and Spacing to 115%. Clear the Sketchpad and drag a line to see separate stars.
 3. Select Follow stroke direction to turn the tip as you draw a curve. Try a lower spacing for a continuous ribbon.
+
+### Make a flat marker
+
+In Pluto Live, select Rectangle under Tip or Dynamics → Shape. The tip is twice as wide as it is tall. You can use it for either stamp in a dual brush.
+
+1. Try a size of 32 px and spacing of 3%. Draw a broad stroke, then set Angle to 90° to turn the tip sideways.
+2. Adjust Compression or Stretch in Dynamics → Shape to make the tip narrower or longer.
 
 ### Match the surface
 
@@ -238,11 +249,50 @@ The active artwork receives the paint. Boundaries determines which outlines stop
 
 Hold to preview the region. Drag right to include more shades or left for fewer. Release to apply or press Escape to cancel.
 
-1. If color leaks through a break in the line, increase the “Close gaps up to” value by a pixel or two. Check narrow spaces around the outline.
-2. Use Expand to tuck the fill under the ink. Use Soften edges for a gradual transition.
+1. In Pluto Live, press G on a pixel layer. Drag Threshold in the sidebar or type a value from 0 to 255. Start at 0 for an exact match and increase it to include similar neighboring colors.
+2. If color leaks through a break in the line, increase the “Close gaps up to” value by a pixel or two. Check narrow spaces around the outline.
+3. Use Expand to tuck the fill under the ink. Use Soften edges for a gradual transition.
 
 > [!TIP]
 > In Ready for takeoff, select Pip → Color and use Pip’s Ink artwork as the boundary. This keeps each color change separate from the linework.
+
+[Back to chapter contents](#in-this-chapter)
+
+## Shapes
+
+Draw straight lines, three-point arcs and closed shapes directly on a pixel or vector layer in Pluto Live.
+
+Shortcut `Shift + S` · [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/shapes)
+
+![Pluto editor · Shapes](../../website/media/ui/docs/shapes/arc.webp)
+
+[Sunset practice ZIP](../../website/downloads/Sunset.zip) · Unzip the project, choose **File → Open folder** and select `Sunset.celproj`. Open Paths to edit the shapes.
+
+### Choose a shape
+
+Press Shift+S or choose Draw → Shapes. You can also click the overlapping square and circle in the tool strip. The shape controls appear above Layers.
+
+1. Choose Line, Arc, Rectangle, Square, Ellipse, Circle, Triangle or Polygon. Right-click the Shapes button to switch from a menu.
+2. Drag between opposite corners for a closed shape. Hold Shift to keep a rectangle square, make an ellipse circular or give a triangle equal sides. Polygon supports 3 to 32 sides. Hold Shift for a regular polygon.
+3. Choose Outline or Fill for the primary color. Fill + outline uses the secondary color inside and the primary color around the edge. Set Size for the outline and Strength for the paint.
+
+### Draw a three-point arc
+
+The first drag sets the two ends. The third point sits on the curve.
+
+1. Choose Arc. Drag a line and release. Hold Shift during this drag to snap the line to 45° increments.
+2. Move your mouse or hover the pen to preview the curve. Click or tap to set the bend. You can also press, drag and release to place it.
+3. Press Escape to discard the preview. Undo removes the finished shape in a single step.
+
+### Choose the layer
+
+Pixel layers paint the current drawing. Vector layers keep editable paths.
+
+1. On a pixel layer, pick a brush for the outline. A textured brush shows the geometry during a drag and applies its texture when you pause or release. Selections and alpha lock limit the painted area.
+2. On a vector layer, draw with a solid outline or fill. Open Paths to adjust the resulting nodes and style.
+
+> [!TIP]
+> For a freehand start, press B and hold at the end of a stroke to use Shape Assist.
 
 [Back to chapter contents](#in-this-chapter)
 

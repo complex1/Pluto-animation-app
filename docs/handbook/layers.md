@@ -35,6 +35,8 @@ Press Cmd/Ctrl+F to search the current list. Return selects the first match. Esc
 
 1. Clear the search, then drag a row or use the arrows to change its order. Select several siblings with Shift or Cmd/Ctrl.
 2. Use the three-dot menu to copy layers and paste them above another layer in the same tab.
+3. In Pluto Live, right-click a row or open the three-dot menu. Merge down combines the selection with the next layer under the same parent. Rasterize turns editable content into pixel drawings. Timeline operations cover the animation. Artwork operations affect the current drawing, including its held frames.
+4. Check the result before saving. Undo restores the original layers. Hover over disabled commands to see which lock, mask or dependency needs attention.
 
 > [!TIP]
 > When paint appears on several frames at once, those frames may share a drawing. Split the hold before changing the artwork.
@@ -64,7 +66,8 @@ Group siblings that belong to the same parent. A scene group can carry a shared 
 A group’s visibility and lock affect its children. Pass through lets the children interact with the underlying scene.
 
 1. Toggle the group eye to check all its children at once. Set group opacity to fade them together.
-2. Check for masks, effects and motion before choosing Ungroup. An image filter isolates a pass-through group during rendering.
+2. In Pluto Live, right-click a group and choose Transform group to move, scale or rotate it with its children intact. A timeline group moves across all frames. Rasterize group replaces its layers with pixel drawings.
+3. Check for masks, effects and motion before choosing Ungroup. An image filter isolates a pass-through group during rendering.
 
 > [!TIP]
 > For coordinated movement without changing the layer order, use a transform parent. A group also changes how the layers composite.
@@ -147,7 +150,7 @@ Make a pixel selection to limit the edit or leave it empty for the entire active
 Combine modes on the same preview. The magnet snaps movement to whole pixels, rotation to 15° and scale to 5% steps.
 
 1. Use Bilinear for smooth edges or Nearest for hard pixel boundaries. Check the canvas edges because pixels beyond them are trimmed on Apply.
-2. Press Escape during a drag to restore the previous pose. Reset restores the initial shape. Return on the canvas or Apply commits pixels and selection in one edit.
+2. Press Escape during a drag to restore the previous pose. Reset restores the initial shape. In Pluto Live, click Apply or Cancel below the bounding box. Return applies the change and Escape discards the preview when the pointer is idle.
 
 > [!TIP]
 > Apply before playing or changing frames. For movement that changes over time, press K to work with motion keys.

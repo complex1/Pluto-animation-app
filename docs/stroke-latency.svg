@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="296" viewBox="0 0 960 374" role="img" aria-labelledby="title desc">
+  <title id="title">Pluto pen movement across 30 drawings</title>
+  <desc id="desc">With five prior drawings visible by frame 6, the original editor took about nine milliseconds per move at the 95th percentile. The updated editor stayed near one tenth of a millisecond.</desc>
+  <rect width="960" height="374" fill="#15191f" rx="14"/>
+  <g font-family="Helvetica Neue, Arial, sans-serif" fill="#f2f4f8">
+    <text x="35" y="41" font-size="22" font-weight="600">Pen movement by frame</text>
+    <text x="35" y="67" font-size="15" fill="#bac4d2">95th percentile time to repaint · 2,000 strokes per drawing · 1× offscreen</text>
+    <g font-size="13" fill="#b2bdca">
+      <path d="M60 301H742" stroke="#343c48"/><text x="49" y="306" text-anchor="end">0</text>
+      <path d="M60 261H742" stroke="#343c48"/><text x="49" y="266" text-anchor="end">2</text>
+      <path d="M60 221H742" stroke="#343c48"/><text x="49" y="226" text-anchor="end">4</text>
+      <path d="M60 181H742" stroke="#343c48"/><text x="49" y="186" text-anchor="end">6</text>
+      <path d="M60 141H742" stroke="#343c48"/><text x="49" y="146" text-anchor="end">8</text>
+      <path d="M60 101H742" stroke="#343c48"/><text x="49" y="106" text-anchor="end">10</text>
+      <text x="60.0" y="327" text-anchor="middle">1</text>
+      <text x="177.5" y="327" text-anchor="middle">6</text>
+      <text x="318.5" y="327" text-anchor="middle">12</text>
+      <text x="459.5" y="327" text-anchor="middle">18</text>
+      <text x="600.5" y="327" text-anchor="middle">24</text>
+      <text x="741.5" y="327" text-anchor="middle">30</text>
+      <text x="49" y="87" text-anchor="end">ms</text>
+      <text x="400" y="355" text-anchor="middle">Frame</text>
+    </g>
+    <path stroke="#8693a4" stroke-dasharray="4,5" d="M177.5 101V301"/>
+    <text x="191" y="206" font-size="14" fill="#bac4d2">Five onion skins visible</text>
+    <polyline points="60.0,299.55 83.5,263.82 107.0,226.45 130.5,185.39 154.0,163.42 177.5,120.11 201.0,120.84 224.5,130.06 248.0,127.54 271.5,128.69 295.0,116.66 318.5,134.10 342.0,117.65 365.5,136.70 389.0,131.31 412.5,116.32 436.0,112.71 459.5,123.84 483.0,132.29 506.5,125.45 530.0,125.06 553.5,127.88 577.0,108.80 600.5,133.39 624.0,132.65 647.5,130.58 671.0,116.48 694.5,129.35 718.0,126.86 741.5,112.81" fill="none" stroke="#ffb27c" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+    <circle cx="60.0" cy="299.55" r="5" fill="#ffb27c" stroke="#15191f" stroke-width="1.5"/>
+    <circle cx="177.5" cy="120.11" r="5" fill="#ffb27c" stroke="#15191f" stroke-width="1.5"/>
+    <circle cx="741.5" cy="112.81" r="5" fill="#ffb27c" stroke="#15191f" stroke-width="1.5"/>
+    <text x="760" y="117.81" font-size="17" font-weight="600" fill="#ffb27c">Before · 9.41 ms</text>
+    <polyline points="60.0,299.71 83.5,299.42 107.0,299.36 130.5,299.17 154.0,299.05 177.5,298.93 201.0,298.88 224.5,298.89 248.0,298.58 271.5,298.97 295.0,298.93 318.5,298.97 342.0,298.92 365.5,298.73 389.0,298.92 412.5,298.95 436.0,298.94 459.5,298.89 483.0,298.88 506.5,298.92 530.0,298.80 553.5,298.84 577.0,298.94 600.5,298.92 624.0,298.78 647.5,298.90 671.0,298.92 694.5,298.91 718.0,298.88 741.5,298.92" fill="none" stroke="#72d5e0" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+    <circle cx="60.0" cy="299.71" r="5" fill="#72d5e0" stroke="#15191f" stroke-width="1.5"/>
+    <circle cx="177.5" cy="298.93" r="5" fill="#72d5e0" stroke="#15191f" stroke-width="1.5"/>
+    <circle cx="741.5" cy="298.92" r="5" fill="#72d5e0" stroke="#15191f" stroke-width="1.5"/>
+    <text x="760" y="303.92" font-size="17" font-weight="600" fill="#72d5e0">After · 0.10 ms</text>
+  </g>
+</svg>

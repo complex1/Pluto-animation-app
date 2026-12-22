@@ -9,7 +9,7 @@ Open [index.html](index.html) directly or serve this directory with a static HTT
 - The homepage previews five scenes using the original movies inside an interactive editor illustration. The timeline steps through the project frames. Its two tracks illustrate the layer layout. Tool icons link to guides. The actual editor appears in the feature tour and articles.
 - The 24-second showreel follows Stride, Bloom, Alpine crossing, Kingfisher and Afterglow. Each scene links to its editable source project.
 - Search with **Cmd/Ctrl+K**. Try **inverse kinematics**, **audio** or **symbols**. The arrow keys and Return open results.
-- Documentation includes 80 guides. Pluto University offers 22 lessons with 115 steps and practice downloads. Completion is saved in the current browser. Some older screenshots show Pluto's previous name, Cel Studio.
+- Documentation includes 81 guides. The [Shapes guide](https://complex1.github.io/Pluto-animation-app/#/docs/shapes) includes an extra [Sunset practice ZIP](downloads/Sunset.zip) for the source build. Pluto University offers 22 lessons with 115 steps and practice downloads. Completion is saved in the current browser. Some older screenshots show Pluto's previous name, Cel Studio.
 - All 29 projects are available as individual ZIPs. The gallery contains 22 films and seven still studies. These are rendered previews. To edit a project, unzip its download and open the entire .celproj folder in Pluto. Frame rates in the preview details refer to encoded video. The editable timeline can have a different rate.
 
 ## Hosting
@@ -24,7 +24,7 @@ The current Mac ZIP is a **locally signed preview** for Apple silicon and macOS 
 
 - Edit data/docs.js, data/lessons.js and data/projects.js. Each ID is a permanent URL segment. Keep lesson project names equal to their gallery titles. Regenerate the GitHub handbook with `node tools/handbook.cjs`.
 - The optional tools run from the repository root. The gallery builder instructions are at the top of tools/projects.py. The script tools/reel.py uses Python and FFmpeg to rebuild the original music and video montage. Keep the scene times in js/core.js aligned with any edits.
-- Use Node.js with Sharp for tools/prepare-screens.cjs. The 100 optimized WebP files are included. To replace one from a higher-resolution source, provide the corresponding source capture. The legacy PNG paths in the catalog act as keys for the WebP files. Set PLUTO_SCREENS to a directory of version-matched editor captures and PLUTO_CAPTURE to a development Pluto executable with the Qt offscreen plugin for the newer views.
+- Use Node.js with Sharp for tools/prepare-screens.cjs. The 101 optimized WebP files are included. To replace one from a higher-resolution source, provide the corresponding source capture. The legacy PNG paths in the catalog act as keys for the WebP files. Set PLUTO_SCREENS to a directory of version-matched editor captures and PLUTO_CAPTURE to a development Pluto executable with the Qt offscreen plugin for the newer views.
 - Bundled fonts are Inter and Plus Jakarta Sans. The SVG icons use Lucide. Their licenses are included in licenses/.
 
 ## Verification

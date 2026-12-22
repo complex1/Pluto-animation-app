@@ -19,6 +19,20 @@
 
 </div>
 
+## New in the source build
+
+Press **Shift + S** or choose **Draw → Shapes**. Pick Line, Arc, Rectangle, Square, Ellipse, Circle, Triangle or Polygon. For an arc, drag between the endpoints, release and click where the curve should pass. Press **Esc** to cancel.
+
+[Shapes guide](docs/handbook/drawing.md#shapes) · [Download the editable Sunset study](https://complex1.github.io/Pluto-animation-app/downloads/Sunset.zip) · [Build the current source](docs/SETUP.md)
+
+![A three-point arc over the sun in the Sunset vector study](website/media/ui/docs/shapes/arc.webp)
+
+- Click [FPS on the timeline](docs/handbook/timeline.md#change-fps-and-keep-sound-in-sync) to retime a project and keep audio aligned.
+- Use [Line Boil](docs/handbook/effects.md#line-boil-pixelate-halftone-and-turbulence) on held drawings, or [merge and rasterize layers](docs/handbook/layers.md).
+- See the [HD and 4K drawing benchmarks](docs/STROKE_PERFORMANCE.md) for brush, onion skin and save performance. Projects above 2,048 distinct image tiles and reference images need the updated reader. Keep a copy before sharing with earlier builds.
+
+The **1.31.0 Mac preview** predates these changes. Build from `main` to use the new tools.
+
 ## What you can make
 
 - **Hand-drawn animation.** Sketch with textured brushes, trace nearby drawings with onion skin, adjust timing in the exposure sheet and plan holds with spacing guides.
@@ -39,7 +53,7 @@
 | ![Paper plane at sunset](website/media/projects/golden-hour.jpg) | ![Hiker on a mountain bridge](website/media/projects/stride.jpg) | ![Lantern over a river](website/media/projects/afterglow.jpg) |
 | [Draw your first glint](docs/university/animation.md#animate-your-first-glint) | [Build a two-bone rig](docs/university/rigging.md#draw-a-two-bone-arm-rig) | [Animate an effect](docs/handbook/effects.md) |
 
-The [artist handbook](docs/README.md) contains **80 tool guides** and **22 practical lessons**. Learn to [reuse symbols](docs/university/symbols.md), [edit exposures](docs/handbook/timeline.md) or [sync a sound to a frame](docs/university/audio.md#sync-a-sound-to-a-frame).
+The [artist handbook](docs/README.md) contains **81 tool guides** and **22 practical lessons**. Learn to [reuse symbols](docs/university/symbols.md), [edit exposures](docs/handbook/timeline.md) or [sync a sound to a frame](docs/university/audio.md#sync-a-sound-to-a-frame).
 
 ## Install and build
 
@@ -47,20 +61,20 @@ The [artist handbook](docs/README.md) contains **80 tool guides** and **22 pract
 
 The preview requires macOS 26 or later. It is locally signed and has not been notarized by Apple, so macOS may block it. It includes the Qt runtime. Install FFmpeg separately for movie workflows.
 
-Clone the repository and follow the instructions for your operating system. Building Pluto requires a C++20 compiler, CMake 3.22+, a Qt 6.5+ desktop kit and zlib.
+Clone the repository and follow the instructions for your operating system. Building Pluto requires a C++20 compiler, CMake 3.22+, a Qt 6.5+ desktop kit and zlib. Include Qt Network on macOS and Linux.
 
 ```sh
 git clone https://github.com/complex1/Pluto-animation-app.git
 cd Pluto-animation-app
 ```
 
-| Platform | How to run | Verified configuration |
+| Platform | How to run | Previously verified for 1.31.0 |
 | --- | --- | --- |
 | [macOS](docs/SETUP.md#macos) | Download the preview or build with Apple Clang | Apple silicon, macOS 26.5.1, Qt 6.12.1. All 134 tests passed at 1× and 2×. |
 | [Windows x64](docs/SETUP.md#windows) | Build with Visual Studio 2022, Qt MSVC and vcpkg | Windows Server 2022, MSVC 19.44, Qt 6.8.3. Editor built and four offscreen tests passed. |
 | [Linux x86-64](docs/SETUP.md#linux) | Build with GCC, Qt Widgets and zlib | Ubuntu 24.04, GCC 13.3, Qt 6.8.3. Editor built and four offscreen tests passed. |
 
-[Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) cover motion, transforms, the brush picker and inspector drawers. Windows and Linux use `ffplay` for audio preview. Native microphone capture is available on macOS only. Physical tablet, audio and display behavior on Windows and Linux still need hands-on testing.
+On Apple silicon, the current source passed 148 local tests, including three checks that use private input recordings. A second run at 2× display scale passed all 44 selected tests. [Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) cover motion, transforms, the brush picker, Shapes and inspector drawers. Windows and Linux use `ffplay` for audio preview. Native microphone capture is available on macOS only. Physical tablet, audio and display behavior on Windows and Linux still need hands-on testing.
 
 ### Setup helper
 
@@ -79,6 +93,10 @@ py -3 setup.py --samples
 For a custom Qt installation, pass `--qt` followed by the desktop kit directory. If you already have the app, extract only the projects you want with `python3 tools/unpack_samples.py golden-hour stride`.
 
 ## Development
+
+For chat-driven editing, see [Connect Pluto to Codex](integration/codex/README.md). The source build adds a live canvas connection on macOS and Linux with frame previews, character rigs, symbols and native Undo. The packaged 1.31.0 download predates this feature.
+
+With [AI Character Preparation](integration/codex/README.md#ai-character-preparation), give Codex one full-body drawing to preview the cutouts and create an editable rig, seven expressions and twelve lip-sync poses in Pluto.
 
 The editor and compositor are in [src](src). [Tests](tests) run through CTest. [Tools](tools) include sample generators, media checks and performance probes. See [build and test instructions](docs/SETUP.md#testing) for the full suite.
 

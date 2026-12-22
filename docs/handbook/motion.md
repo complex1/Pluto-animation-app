@@ -231,7 +231,7 @@ Shortcut `Shift + B` · [Read online](https://complex1.github.io/Pluto-animation
 Select a drawing layer or group and press Shift+B. Alternatively choose Symbols → New symbol for a blank source with its own canvas, timing and rate.
 
 1. Open Symbols → Symbol library with Cmd/Ctrl+L to add another placement. Each instance can have its own position, blending and clipping.
-2. Press U on an instance to edit the shared drawing or cycle. Press Cmd/Ctrl+Return to apply and move up one level. Linked placements update together.
+2. Press U on an instance or right-click its row in Pluto Live and choose Edit symbol. Press Cmd/Ctrl+Return to apply and move up one level. Linked placements update together.
 3. Use the breadcrumbs to return through a nested symbol. Saving inside a source applies open source changes to the project.
 
 ### Set playback per instance
