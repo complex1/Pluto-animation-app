@@ -96,7 +96,7 @@ function contents() {
   page(index, [
     '# Pluto artist handbook',
     '[Pluto website](' + site + ') · [Set up Pluto](SETUP.md) · [Tool reference](#tool-reference) · [Pluto University](#pluto-university) · [Sample projects](#sample-projects)',
-    'This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Shapes, Line Boil and timeline FPS editing.',
+    'This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Home, Shapes, Line Boil and timeline FPS editing.',
     '## Start here',
     '- **Try the Shapes tool.** Press Shift+S and draw a three-point arc with the ' + guide('shapes') + ' guide and its editable Sunset study.',
     '- **Draw your first shot.** Make two poses in ' + guide('getting-started') + ', then add a flash of light to a moving scene in ' + lesson('first-animation') + '.\n' +

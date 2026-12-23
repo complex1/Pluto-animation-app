@@ -4,7 +4,7 @@
 
 [Pluto website](https://complex1.github.io/Pluto-animation-app/) · [Set up Pluto](SETUP.md) · [Tool reference](#tool-reference) · [Pluto University](#pluto-university) · [Sample projects](#sample-projects)
 
-This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Shapes, Line Boil and timeline FPS editing.
+This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Home, Shapes, Line Boil and timeline FPS editing.
 
 ## Start here
 

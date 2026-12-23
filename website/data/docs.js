@@ -12,7 +12,8 @@ window.PLUTO_DOCS = [
         "heading": "Set the shot length",
         "body": "A frame is one instant in time. A drawing can stay on screen for several frames. That span is called a hold.",
         "steps": [
-          "Choose File → New project. Name the shot, set 1920 × 1080 at 12 fps and choose 36 frames for three seconds.",
+          "On Home, choose Projects and open the folder where you want to save your shot. Use New folder to create one if needed.",
+          "Choose New project. Name the shot, set 1920 × 1080 at 12 fps and choose 36 frames for three seconds. Pluto saves the new project in the current folder.",
           "Select Ink in Layers. Press B and draw a ball near the left side of the canvas. The first drawing holds through the shot."
         ]
       },
@@ -32,15 +33,33 @@ window.PLUTO_DOCS = [
     "id": "projects",
     "title": "Open, save and recover",
     "category": "Essentials",
-    "summary": "Open downloaded samples, make working copies and recognize the difference between a save and a recovery copy.",
+    "summary": "Find recent work on Home, organize shots into folders, open samples and recover unsaved edits.",
     "shortcut": "⌘ / Ctrl + Shift + O",
-    "image": "",
+    "image": "docs/home/recent.png",
     "sections": [
+      {
+        "heading": "Find a project on Home",
+        "body": "Pluto opens on Home. From the editor, click the Pluto logo or choose File → Home. Choose Back to editor to resume the current shot with your edits intact.",
+        "steps": [
+          "Recent shows your most recently opened or saved project first. Pluto keeps thumbnails for the latest 64 projects. Search by name or switch between grid and list views to find a shot.",
+          "Choose Projects to browse your project folder. Open a subfolder to see the shots inside.",
+          "For a project elsewhere on your computer, choose Open project… on Home and select the entire .celproj folder."
+        ]
+      },
+      {
+        "heading": "Choose where new shots go",
+        "body": "Your project folder starts in Documents. Choose Change folder… on Home or in Settings to pick another location. Existing work stays where it is. If you disconnect a drive, Pluto remembers your choice. Reconnect it or choose another folder before creating a project.",
+        "steps": [
+          "In Projects, choose New folder and name it after a sequence, such as Opening. Pluto opens the new folder. Repeat to add another level if needed.",
+          "Choose New project and name your shot. Pluto saves it immediately in the folder you are viewing.",
+          "If you start a new project from Recent or the editor, Pluto saves it directly in your project folder."
+        ]
+      },
       {
         "heading": "Start with a sample",
         "body": "A Pluto project is a folder ending in .celproj. Its manifest and artwork belong together.",
         "steps": [
-          "Extract the downloaded ZIP. In Pluto, choose File → Open folder and select the entire .celproj folder.",
+          "Try the built-in demo on Home, or extract a downloaded ZIP and choose Open project… to select the .celproj folder. In the editor, use File → Open folder.",
           "Choose File → Save as and give your working copy a new name. Make changes there to keep the sample intact.",
           "Press Cmd/Ctrl+S. Check for Saved next to the project name before closing.",
           "Large projects can contain up to 4,320 distinct image tiles and reference images. Identical tiles count once. Pluto uses a newer project format above 2,048 objects. If you share work with someone on an earlier build, keep a separate copy before expanding the project."
@@ -50,8 +69,8 @@ window.PLUTO_DOCS = [
         "heading": "Recover a session",
         "body": "Pluto checks for changes every 30 seconds between strokes. You can keep drawing while it writes a recovery copy in the background. Backed up means the local copy includes the current edit. If you add a stroke during a backup, the status stays Unsaved until a later backup or save includes it. Saved confirms that Pluto wrote the named project.",
         "steps": [
-          "After an interruption, choose File → Open project and inspect the recovery copies next to recent projects.",
-          "Open the recovered shot, check the latest drawing and save it to a fresh folder. If another writer changed the original, keep both versions."
+          "After an interruption, choose Recovery on Home and open the copy of your shot.",
+          "Check the latest drawing and choose File → Save as to save it separately. If another writer changed the original, keep both versions."
         ]
       }
     ],

@@ -21,6 +21,8 @@
 
 ## New in the source build
 
+Pluto opens on [Home](docs/handbook/essentials.md#open-save-and-recover). Search **Recent** or browse **Projects**. Choose **Change folder…** to set where new projects go. In **Projects**, open a folder or create one with **New folder**, then choose **New project** to save your shot there. Click the Pluto logo or choose **File → Home** to return. **Back to editor** resumes your work.
+
 Press **Shift + S** or choose **Draw → Shapes**. Pick Line, Arc, Rectangle, Square, Ellipse, Circle, Triangle or Polygon. For an arc, drag between the endpoints, release and click where the curve should pass. Press **Esc** to cancel.
 
 [Shapes guide](docs/handbook/drawing.md#shapes) · [Download the editable Sunset study](https://complex1.github.io/Pluto-animation-app/downloads/Sunset.zip) · [Build the current source](docs/SETUP.md)
@@ -46,7 +48,7 @@ The **1.31.0 Mac preview** predates these changes. Build from `main` to use the 
 
 ## Try Pluto
 
-[Watch the showreel](https://complex1.github.io/Pluto-animation-app/media/reel.mp4) or start with one of the 29 [editable projects](docs/README.md#sample-projects). Unzip a download, choose **File → Open folder** in Pluto and select the entire `.celproj` folder. Save a working copy before experimenting.
+[Watch the showreel](https://complex1.github.io/Pluto-animation-app/media/reel.mp4) or start with one of the 29 [editable projects](docs/README.md#sample-projects). Unzip a download, choose **Open project…** on Home or **File → Open folder** in the editor and select the entire `.celproj` folder. Save a working copy before experimenting.
 
 | [Golden hour](https://complex1.github.io/Pluto-animation-app/#/projects/golden-hour) | [Stride](https://complex1.github.io/Pluto-animation-app/#/projects/stride) | [Afterglow](https://complex1.github.io/Pluto-animation-app/#/projects/afterglow) |
 | --- | --- | --- |

@@ -16,7 +16,7 @@ Pluto is a native C++20 and Qt Widgets application. Start in the source folder t
 
 ### Current source and packaged preview
 
-Build from `main` for [Shapes](handbook/drawing.md#shapes), timeline FPS editing, Line Boil and the HD and 4K drawing improvements. The downloadable Mac preview is an earlier build. For optional chat-driven editing on macOS or Linux, follow [Connect Pluto to Codex](../integration/codex/README.md) after building the editor.
+Build from `main` for [Home and project folders](handbook/essentials.md#open-save-and-recover), [Shapes](handbook/drawing.md#shapes), timeline FPS editing, Line Boil and the HD and 4K drawing improvements. The downloadable Mac preview is an earlier build. For optional chat-driven editing on macOS or Linux, follow [Connect Pluto to Codex](../integration/codex/README.md) after building the editor.
 
 ### Tested configurations for 1.31.0
 
