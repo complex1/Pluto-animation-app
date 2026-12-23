@@ -57,7 +57,7 @@
 #include "record.h"
 #include "video.h"
 #include "symbols.h"
-#include "projects.h"
+#include "project_home.h"
 #include "pose_panel.h"
 #include "timeline.h"
 #include "timeline_inputs.h"
@@ -196,6 +196,11 @@ class Editor final : public QMainWindow {
     QLabel *sourceName;
     QPushButton *cameraButton, *throughCamera, *symbolButton, *editSourceButton;
     ProjectLibrary library;
+    ProjectFolders projectFolders;
+    ProjectHome *home=nullptr;
+    bool restoreInspector=false;
+    QList<QAction*> hiddenForHome;
+    bool atHome() const {return home && !home->isHidden();}
     Canvas *canvas = new Canvas(s);
     Timeline *timeline = new Timeline(s.project.doc);
     Layers *layers = new Layers(s);
@@ -1777,6 +1782,7 @@ class Editor final : public QMainWindow {
     }
 
     void placeDrawer() {
+        if (atHome()) return;
         if (!dockBody || !stageRow || !centralWidget() || !isVisible()) return;
         const bool left=dockWidgetArea(dock)==Qt::LeftDockWidgetArea;
         dockBody->setDirection(left ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight);
@@ -2354,7 +2360,7 @@ class Editor final : public QMainWindow {
     void syncPoseShortcuts() {
         const auto *clip=s.project.doc.symbol(s.row().instance.source);
         for (int i=0; i<int(poseShortcuts.size()); ++i)
-            poseShortcuts[i]->setEnabled(posesOpen() && dock->isVisible() && !editingMarkers() && clip &&
+            poseShortcuts[i]->setEnabled(!atHome() && posesOpen() && dock->isVisible() && !editingMarkers() && clip &&
                 i<clip->scene.markers.size() && clip->scene.markers[i].end<=clip->scene.length);
     }
 
@@ -2861,6 +2867,10 @@ class Editor final : public QMainWindow {
     }
 
     void cancel() {
+        if (atHome()) {
+            if (home->canResume()) leaveHome();
+            return;
+        }
         if (canvas->figureActive()) {canvas->cancelFigure();return;}
         if (canvas->pendingFillThreshold()) {canvas->finish();refresh();return;}
         if (settingsPanel && settingsPanel->isVisible()) {
@@ -3142,7 +3152,8 @@ class Editor final : public QMainWindow {
             (hasBoards || (!savedExpanded && project.doc.expanded()) || (!savedTools && project.doc.storesTools()) ||
              (!savedSpacing && project.doc.storesSpacing())));
         if (path.isEmpty() || copy || needsCopy) {
-            const auto folder = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+            const auto parent=QFileInfo(path).absolutePath();
+            const auto folder=!path.isEmpty() && projectFolders.accessible(parent) ? parent : projectFolders.root();
             const QString version=hasBoards ? "P7.8" : "P7.5";
             const auto suffix = needsCopy ? "-"+version+".celproj" : ".celproj";
             path = QFileDialog::getSaveFileName(this, needsCopy ? "Save a "+version+" copy" : "New project folder",
@@ -3191,6 +3202,7 @@ class Editor final : public QMainWindow {
     }
 
     void install(Project next, const QString &path, bool dirty, bool demo) {
+        leaveHome();
 #ifdef PLUTO_CODEX_BRIDGE
         codex.invalidate();
 #endif
@@ -3229,19 +3241,101 @@ class Editor final : public QMainWindow {
         if (profiles.current!=WorkspaceLayout{} && !focusedView) applyWorkspace();
     }
 
+    void leaveHome() {
+        if (!atHome()) return;
+        home->hide();
+        for (auto *action:hiddenForHome) action->setVisible(true);
+        hiddenForHome.clear();
+        centralWidget()->setEnabled(true);
+        dock->setVisible(restoreInspector);
+        syncPoseShortcuts();
+        placeWorkspace();
+        canvas->setFocus();
+    }
+
+    void placeHome() {
+        const int y=menuBar()->isNativeMenuBar()?0:menuBar()->height();
+        home->setGeometry(0,y,width(),height()-y);
+        home->raise();
+    }
+
+    void showHome(bool active=true) {
+        if (atHome()) return;
+        prepare();
+        if (settingsPanel && settingsPanel->isVisible()) closeWorkspace();
+#ifdef PLUTO_CODEX_BRIDGE
+        codex.invalidate();
+#endif
+        if (!home) {
+            home=new ProjectHome(library,projectFolders,this);
+            home->hide();
+            home->create=[this]{createProject(false);};
+            home->demo=[this]{createProject(true);};
+            home->browse=[this]{openProject(true);};
+            home->open=[this](const QString &path){requestOpen(path);};
+            home->resume=[this]{leaveHome();};
+        }
+        // Suppress editor shortcuts while searching or browsing. Keep File,
+        // Help and their relevant commands available in the native menu bar.
+        auto hideAction=[this](QAction *action) {
+            if (!action->isVisible()) return;
+            hiddenForHome.append(action);
+            action->setVisible(false);
+        };
+        for (auto *a:menuBar()->actions())
+            if (a->menu() && a->menu()->title()!="&File" && a->menu()->title()!="&Help") hideAction(a);
+        for (auto it=actions.cbegin();it!=actions.cend();++it) {
+            if (it.key()=="New project…" || it.key()=="Open project…" || it.key()=="Open folder…" ||
+                it.key()=="Open demo" || it.key()=="About Pluto") continue;
+            hideAction(it.value());
+        }
+        centralWidget()->setEnabled(false);
+        restoreInspector=!dock->isHidden();
+        dock->hide();
+        drawer->hide();
+        placeHome();
+        home->present(active ? name()+(s.dirty()?" • Unsaved":"") : QString{});
+        syncPoseShortcuts();
+    }
+
     void createProject(bool demo) {
         prepare();
-        auto doc = demo ? std::optional<Document>(Document::create(true)) : newDocument(this);
+        if (demo) {
+            if (confirm()) install({Document::create(true),{},0},{},false,true);
+            return;
+        }
+        const auto folder=atHome()?home->destination():projectFolders.root();
+        if (!projectFolders.accessible(folder) || !QFileInfo(folder).isWritable()) {
+            showHome();
+            alert("The project folder is unavailable or read-only. Reconnect the drive or choose Change folder on Home.");
+            return;
+        }
+        auto doc=newDocument(this,folder,[&](const QString &name) {
+            return projectFolders.projectNameError(folder,name);
+        });
         if (!doc || !confirm()) return;
-        install({std::move(*doc), {}, 0, false}, {}, !demo, demo);
+        Project project{std::move(*doc),{},0};
+        QString error;
+        const auto path=projectFolders.createProject(folder,project,error);
+        if (path.isEmpty()) {alert(error);return;}
+        library.remember(path,project);
+        install(std::move(project),path,false,false);
     }
 
     void openProject(bool browse) {
+        if (!browse && !atHome()) {showHome();return;}
         prepare();
-        const auto path = browse ? QFileDialog::getExistingDirectory(this, "Choose a .celproj folder")
-                                 : library.choose(this);
-        if (path.isEmpty() || !confirm()) return;
-        openPath(path);
+        const auto folder=atHome()?home->destination():projectFolders.root();
+        requestOpen(QFileDialog::getExistingDirectory(this,"Choose a .celproj folder",folder));
+    }
+
+    void requestOpen(const QString &path) {
+        if (path.isEmpty()) return;
+        if (!s.path.isEmpty() && QFileInfo(path)==QFileInfo(s.path)) {
+            leaveHome();
+            return;
+        }
+        if (confirm()) openPath(path);
     }
 
     void openPath(const QString &path) {
@@ -3290,6 +3384,12 @@ class Editor final : public QMainWindow {
     }
 
     bool eventFilter(QObject *object,QEvent *event) override {
+        if (event->type()==QEvent::MouseButtonRelease &&
+            (object->objectName()=="projectLogo" || object->objectName()=="projectWordmark") &&
+            static_cast<QMouseEvent *>(event)->button()==Qt::LeftButton) {
+            showHome();
+            return true;
+        }
         if ((object==dock || object==canvas) && (event->type()==QEvent::Resize ||
             event->type()==QEvent::Move || event->type()==QEvent::Show)) placeDrawer();
         if (object==tracks && (event->type()==QEvent::Show || event->type()==QEvent::Hide)) {
@@ -3355,6 +3455,7 @@ class Editor final : public QMainWindow {
     }
 
     void placeWorkspace() {
+        if (atHome()) {placeHome();return;}
         placeDrawer();
         if (!settingsPanel || !settingsPanel->isVisible()) return;
         const int y=centralWidget()->y()+52;
@@ -3433,6 +3534,7 @@ class Editor final : public QMainWindow {
     }
 
     void applyWorkspace() {
+        if (atHome()) return;
         if (focusedView) toggleFocus();
         const auto &l=profiles.current;
         top->setVisible(l.header);
@@ -3635,6 +3737,7 @@ class Editor final : public QMainWindow {
 #ifdef PLUTO_CODEX_BRIDGE
     void setupCodex(QMenu *file) {
         codex.blocked=[this]() -> QString {
+            if (atHome()) return "Open a project or return to the editor in Pluto.";
             if (inSource()) return "Return to the main scene in Pluto. A symbol timeline is open.";
             if (QApplication::activeModalWidget() || QApplication::activePopupWidget() ||
                 (settingsPanel && settingsPanel->isVisible()) || timeEditing())
@@ -3682,6 +3785,7 @@ class Editor final : public QMainWindow {
 
     void menus() {
         auto *file = menuBar()->addMenu("&File");
+        command(file, "Home", {}, [this] { showHome(); });
         command(file, "New project…", QKeySequence::New, [this] { createProject(false); });
         command(file, "Open project…", QKeySequence::Open, [this] { openProject(false); });
         command(file, "Open folder…", QKeySequence("Ctrl+Shift+O"), [this] { openProject(true); });
@@ -4430,19 +4534,23 @@ class Editor final : public QMainWindow {
         auto *logo=label(file,{});
         logo->setObjectName("projectLogo");
         logo->setAccessibleName("Pluto");
-        logo->setToolTip("Pluto "+QCoreApplication::applicationVersion());
         auto mark=QPixmap(":/assets/brand/pluto-mark.png").scaled(72,72,Qt::KeepAspectRatio,Qt::SmoothTransformation);
         mark.setDevicePixelRatio(2.);
         logo->setPixmap(mark);
         logo->setFixedSize(36,36);
         auto *wordmark=label(file,"Pluto","font-weight:700;font-size:18px;color:#EBEDF0;");
         wordmark->setObjectName("projectWordmark");
+        for (auto *target:{logo,wordmark}) {
+            target->setCursor(Qt::PointingHandCursor);
+            target->setToolTip("Home");
+            target->installEventFilter(this);
+        }
         wordmark->setFixedWidth(wordmark->sizeHint().width()+2);
         divider(file);
         auto *projectMenu=button(file,"","New, open, save or try the demo");
         projectMenu->setObjectName("demoProject");
         auto *projects=new QMenu(projectMenu);
-        for (const auto *key:{"New project…","Open project…","Open folder…","Save project"})
+        for (const auto *key:{"Home","New project…","Open project…","Open folder…","Save project"})
             projects->addAction(actions[key]);
         projects->addSeparator();
         projects->addAction(actions["Open demo"]);
@@ -4813,6 +4921,8 @@ class Editor final : public QMainWindow {
     }
 
 public:
+    void startHome() {showHome(false);}
+
     ~Editor() override {
         finishPendingBackup();
         // QMainWindow hides the dock during base destruction, after the
@@ -6002,6 +6112,153 @@ public:
     static bool verify(bool ok,const char *part){
         if (!ok) qWarning()<<"Canvas workspace failed at"<<part;
         return ok;
+    }
+
+    bool testHome(const QString &profile,const QString &pictures,const QString &samples) {
+        auto settle=[] {QApplication::processEvents();QApplication::processEvents();};
+        auto button=[this](const char *id){return home->findChild<QPushButton *>(id);};
+        auto click=[&](const char *id){button(id)->click();settle();};
+        auto capture=[&](const QString &name) {
+            settle();
+            return pictures.isEmpty() || grab().save(QDir(pictures).filePath(name+".png"));
+        };
+        QString error;
+        const auto root=QFileInfo(profile).canonicalFilePath()+"/Documents/Pluto Projects";
+        if (!verify(atHome() && !home->canResume() && !canvas->isEnabled() &&
+            !actions["Undo"]->isVisible() && actions["New project…"]->isVisible() &&
+            library.recent().isEmpty() && QDir().mkpath(root) && home->changeRoot(root,error) &&
+            ProjectFolders().root()==root,"startup and project folder")) return false;
+        click("homeRecent");
+        if (!capture("empty")) return false;
+        auto *rows=home->findChild<QListWidget *>("homeEntries");
+        auto *search=home->findChild<QLineEdit *>("homeSearch");
+        if (!rows || !search) return false;
+        if (!samples.isEmpty()) {
+            for (QString slug:{"field-notes","long-swim","moon-tide","lanterns","alpine-crossing","stride",
+                               "kingfisher","golden-hour"}) {
+                QImage photo(QDir(samples).filePath(slug+".jpg"));
+                if (photo.isNull()) return false;
+                QString label=slug.replace('-',' ');
+                label[0]=label[0].toUpper();
+                auto doc=Document::create(false,{1280,720},24,label,72);
+                doc.layers[0].drawings[0].artwork[0].pixels.importImage(
+                    photo.scaled(1280,720,Qt::IgnoreAspectRatio,Qt::SmoothTransformation));
+                Project project{std::move(doc),{},0};
+                const auto path=projectFolders.createProject(root,project,error);
+                if (path.isEmpty()) return false;
+                library.remember(path,project);
+            }
+            click("homeRefresh");
+            if (!capture("recent")) return false;
+            click("homeList");
+            if (!capture("list")) return false;
+            click("homeGrid");
+        }
+        click("homeSettings");
+        if (!capture("settings")) return false;
+        click("homeProjects");
+        resize(1060,700);
+        settle();
+        for (const auto &name:{"Sequence 01","Rough animation"}) {
+            QTimer::singleShot(0,this,[name]{
+                if (auto *dialog=qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                    dialog->setTextValue(name);
+                    dialog->accept();
+                }
+            });
+            click("homeNewFolder");
+        }
+        const auto folder=root+"/Sequence 01/Rough animation";
+        if (!verify(home->destination()==folder && QDir(folder).exists() && !rows->count(),"nested folders")) return false;
+        if (!capture("nested")) return false;
+        resize(1320,850);
+        settle();
+        QTimer::singleShot(0,this,[]{
+            if (auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                if (auto *name=dialog->findChild<QLineEdit *>("projectName")) name->setText("Walk cycle");
+                dialog->accept();
+            }
+        });
+        click("homeNew");
+        const auto path=folder+"/Walk cycle.celproj";
+        if (!verify(!atHome() && s.path==path && !s.dirty() && cel::load(path,error).has_value() &&
+                    canvas->isEnabled() && dock->isVisible() && actions["Undo"]->isVisible(),"initial save")) return false;
+        auto next=s.project.doc;
+        next.background=QColor("#B1D0ED");
+        if (!s.commit(std::move(next),s.target)) return false;
+        refresh();
+        const auto version=s.version;
+        auto *mark=top->findChild<QLabel *>("projectLogo");
+        if (!mark) return false;
+        auto tap=[&](QWidget *target,QPointF pt) {
+            for (const auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                QMouseEvent event(type,pt,target->mapToGlobal(pt),Qt::LeftButton,
+                                  type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+                QApplication::sendEvent(target,&event);
+            }
+            settle();
+        };
+        tap(mark,mark->rect().center());
+        if (!verify(home->canResume() && !actions["Undo"]->isVisible() && !timer.isActive(),"suspend")) return false;
+        click("homeList");
+        search->setFocus();
+        for (auto key:{Qt::Key_1,Qt::Key_Space,Qt::Key_Backspace,Qt::Key_Z}) {
+            QKeyEvent event(QEvent::KeyPress,key,key==Qt::Key_Z?Qt::ControlModifier:Qt::NoModifier);
+            QApplication::sendEvent(search,&event);
+        }
+        search->setText("unmatched");
+        if (rows->count()) return false;
+        search->setText("wAlK");
+        if (!verify(s.version==version && s.dirty() && !timer.isActive() && rows->count()==1 &&
+            rows->viewMode()==QListView::ListMode,"search and shortcuts")) return false;
+        auto chooseFirst=[&] {
+            rows->setCurrentRow(0);
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+            QApplication::sendEvent(rows,&key);
+            settle();
+        };
+        chooseFirst();
+        if (!verify(!atHome() && s.dirty() && s.version==version && !s.before.isEmpty(),"resume same shot")) return false;
+        actions["Home"]->trigger();
+        QTimer::singleShot(0,this,[]{
+            if (auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                box->button(QMessageBox::Cancel)->click();
+        });
+        click("homeDemo");
+        if (!verify(atHome() && s.dirty() && s.path==path,"cancel switching")) return false;
+        click("homeResume");
+        actions["Undo"]->trigger();
+        if (!verify(!s.dirty() && s.version!=version,"undo after returning")) return false;
+        actions["Home"]->trigger();
+        click("homeDemo");
+        if (atHome() || !s.path.isEmpty()) return false;
+        actions["Home"]->trigger();
+        click("homeProjects");
+        click("homeGrid");
+        if (!capture("folder") || !verify(home->destination()==folder && rows->count()==1,"resume folder")) return false;
+        auto crumbs=home->findChildren<QPushButton *>("homeCrumb");
+        if (crumbs.isEmpty()) return false;
+        crumbs.first()->click();
+        settle();
+        if (!verify(home->destination()==root && capture("projects"),"breadcrumb")) return false;
+        for (auto expected:{root+"/Sequence 01",folder}) {
+            if (!rows->count()) return false;
+            tap(rows->viewport(),rows->visualItemRect(rows->item(0)).center());
+            if (!verify(atHome() && home->destination()==expected,"enter existing folder")) return false;
+        }
+        if (!rows->count()) return false;
+        tap(rows->viewport(),rows->visualItemRect(rows->item(0)).center());
+        if (!verify(!atHome() && s.path==path && !s.dirty() && s.project.doc.name=="Walk cycle","open saved shot")) return false;
+        ProjectLibrary interrupted;
+        if (!interrupted.backup(s.project.doc,error)) return false;
+        actions["Home"]->trigger();
+        click("homeRecovery");
+        if (!verify(rows->count()==1,"recovery listing")) return false;
+        QTimer::singleShot(0,this,[]{
+            if (auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) box->accept();
+        });
+        chooseFirst();
+        return verify(!atHome() && s.dirty() && s.path.isEmpty() && interrupted.hasBackup(),"open separate recovery copy");
     }
 
     bool testFigureWorkspace(const QString &screenshot,const QString &project) {
@@ -8377,8 +8634,26 @@ int runEditor(QApplication &app) {
     const auto args=app.arguments();
     const bool strokeLoad=args.size()>=3 && args[1]=="--self-test" && args[2]=="strokes";
     if (strokeLoad) app.setApplicationName("PlutoStrokeBench");
+    const bool homeTest=args.size()>=3 && args[1]=="--self-test" && args[2]=="home";
+    std::unique_ptr<QTemporaryDir> profile;
+    if (homeTest) {
+        profile=std::make_unique<QTemporaryDir>();
+        if (!profile->isValid()) return 1;
+        qputenv("HOME",QFile::encodeName(QFileInfo(profile->path()).canonicalFilePath()));
+        QStandardPaths::setTestModeEnabled(true);
+        app.setApplicationName("PlutoHome-"+QUuid::createUuid().toString(QUuid::WithoutBraces));
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,profile->path());
+    }
     Editor window;
+    if (args.size()==1 || homeTest) window.startHome();
     window.show();
+    if (homeTest) {
+        app.processEvents();
+        const bool ok=window.testHome(profile->path(),args.value(3),args.value(4));
+        const auto data=QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (QFileInfo(data).fileName()==app.applicationName()) QDir(data).removeRecursively();
+        return ok ? 0 : 1;
+    }
     if (strokeLoad) {
         app.processEvents();
         return window.testStrokeLoad(args) ? 0 : 1;

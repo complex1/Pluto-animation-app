@@ -70,12 +70,25 @@ QSpinBox *durationFields(QDialog &dialog,QFormLayout *form,int frames,int fps,QS
 }
 }
 
-std::optional<Document> newDocument(QWidget *parent) {
+std::optional<Document> newDocument(QWidget *parent,const QString &folder,
+                                    const std::function<QString(const QString &)> &nameError) {
     QDialog dialog(parent);
     dialog.setWindowTitle("New project");
     dialog.setMinimumWidth(430);
     auto *form = new QFormLayout(&dialog);
-    auto *name = new QLineEdit("Untitled");
+    QString suggested="Untitled";
+    if (!folder.isEmpty()) {
+        const QDir dir(folder);
+        for (int n=2;dir.exists(suggested+".celproj");++n) suggested="Untitled "+QString::number(n);
+        const auto location=QDir::toNativeSeparators(folder);
+        auto *destination=new QLabel;
+        destination->setTextFormat(Qt::PlainText);
+        destination->setText(destination->fontMetrics().elidedText(location,Qt::ElideMiddle,292));
+        destination->setToolTip(location);
+        form->addRow("Save in",destination);
+    }
+    auto *name = new QLineEdit(suggested);
+    name->setObjectName("projectName");
     name->selectAll();
     name->setMaxLength(120);
     form->addRow("Name", name);
@@ -125,6 +138,15 @@ std::optional<Document> newDocument(QWidget *parent) {
     QObject::connect(fps, &QSpinBox::valueChanged, &dialog, validate);
     validate();
     while (dialog.exec()==QDialog::Accepted) {
+        if (nameError) {
+            const auto error=nameError(name->text());
+            if (!error.isEmpty()) {
+                QMessageBox::warning(parent,"New project",error);
+                name->setFocus();
+                name->selectAll();
+                continue;
+            }
+        }
         auto doc=Document::create(false,{width->value(),height->value()},fps->value(),name->text(),length->value());
         if (opaque->isChecked()) doc.background=color->property("value").value<QColor>();
         if (!extend->isChecked()) return doc;

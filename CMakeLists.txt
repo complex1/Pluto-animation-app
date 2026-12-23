@@ -30,7 +30,7 @@ set(CANVAS_SOURCES $<TARGET_OBJECTS:studio_canvas>)
 set(PIXEL_TRANSFORM_SOURCES src/live_transform.cpp src/pixel_handles.cpp src/group_transform.cpp)
 add_executable(Pluto WIN32 MACOSX_BUNDLE ${PIXEL_TRANSFORM_SOURCES}
   src/main.cpp src/inspector_drawer.cpp src/brush_picker.cpp src/ruler_bar.cpp src/canvas_size.cpp src/export_dialog.cpp src/psd_dialog.cpp src/liquify.cpp src/liquify_controls.cpp src/live_liquify.cpp src/live_spacing.cpp src/live_onion.cpp src/live_sheet.cpp src/live_references.cpp src/reference_overlay.cpp src/navigator_panel.cpp src/navigator_map.cpp src/workspace_layout.cpp src/workspace_panel.cpp src/shortcut_map.cpp src/shortcut_panel.cpp src/exposure_grid.cpp src/exposure_edit.cpp src/selection_panel.cpp src/color_studio.cpp src/inline_color.cpp src/live_background.cpp src/live_gradient.cpp src/live_guides.cpp src/brush_editor.cpp src/brush_list.cpp src/brush_exchange.cpp src/effect_library.cpp src/live_effects.cpp src/bake.cpp src/live_title.cpp src/live_paths.cpp src/live_mesh.cpp src/live_rig.cpp src/graphic_tools.cpp src/assets.cpp src/group.cpp src/hierarchy.cpp src/editor.cpp src/pose_panel.cpp src/symbols.cpp src/motion_panel.cpp src/curve_editor.cpp ${CANVAS_SOURCES} src/dialogs.cpp
-  src/projects.cpp src/layers.cpp src/timeline_inputs.cpp src/timeline.cpp src/timeline_tracks.cpp src/key_edit.cpp
+  src/projects.cpp src/project_home.cpp src/project_folders.cpp src/layers.cpp src/timeline_inputs.cpp src/timeline.cpp src/timeline_tracks.cpp src/key_edit.cpp
   src/retime.cpp src/video.cpp src/record.cpp src/sound.cpp src/sequence_import.cpp)
 target_sources(Pluto PRIVATE tools/stroke_bench.cpp tools/figure_study.cpp src/figure_panel.cpp)
 target_link_libraries(Pluto PRIVATE studio_exports)
@@ -412,6 +412,11 @@ if(BUILD_TESTING)
   add_executable(session_tests tests/session_tests.cpp src/session.cpp)
   target_link_libraries(session_tests PRIVATE studio_exports)
   add_test(NAME shot_workflow COMMAND session_tests)
+  add_executable(project_folders_tests tests/project_folders_tests.cpp src/project_folders.cpp)
+  target_link_libraries(project_folders_tests PRIVATE studio_core Qt6::Widgets)
+  add_test(NAME project_folders COMMAND project_folders_tests)
+  add_test(NAME home_workspace COMMAND Pluto --self-test home)
+  set_tests_properties(home_workspace PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
   add_executable(library_tests tests/library_tests.cpp src/canvas_size.cpp src/dialogs.cpp src/projects.cpp)
   target_link_libraries(library_tests PRIVATE studio_core Qt6::Widgets)
   add_test(NAME library_dialogs COMMAND library_tests)

@@ -186,6 +186,11 @@ void library(const QDir &root, const QDir &data) {
     first.remember(pathA, a);
     first.remember(pathB, b);
     first.remember(pathA, a);
+    const auto recent=second.recent();
+    check(recent.size()==2 && recent[0].path==QFileInfo(pathA).canonicalFilePath() &&
+          recent[1].path==QFileInfo(pathB).canonicalFilePath() && recent[0].modified>recent[1].modified &&
+          !recent[0].thumbnail.isNull() && recent[0].size==a.doc.outputSize(),
+          "Recent projects were not persisted in last-used order");
     check(first.backup(a.doc, error) && backups().size() == 1, "Initial autosave failed");
     const auto path = backups().first().absoluteFilePath();
     auto copy = load(path, error);
@@ -195,6 +200,10 @@ void library(const QDir &root, const QDir &data) {
     a.doc.background = Qt::green;
     check(first.backup(a.doc, error), "Repeat autosave failed");
     check(second.backup(b.doc, error) && backups().size() == 2, "Session backups collided");
+    const auto recoveries=second.recoveries();
+    check(recoveries.size()==1 && recoveries[0].path==path && recoveries[0].recovery &&
+          recoveries[0].name=="Twin" && recoveries[0].fps==24 && recoveries[0].thumbnail.isNull(),
+          "Recovery listing must skip the active session and avoid rendering snapshots");
 
     auto open = [&] { return second.choose(nullptr); };
     const auto selected = modal(open, [&](QDialog &dialog) {
@@ -261,6 +270,8 @@ void interruptedAutosave(const QDir &data) {
     check(corrupt.open(QIODevice::WriteOnly) && corrupt.write("{")==1,"Damaged recovery fixture");
     corrupt.close();
     check(!library.hasBackup(),"Reported a corrupt snapshot as current");
+    const auto recoveries=ProjectLibrary{}.recoveries();
+    check(recoveries.size()==1 && recoveries[0].name=="First","Previous recovery revision missing from Home");
     doc.name="Third";
     check(library.backup(doc,error) && error.isEmpty(),"A corrupt checkpoint disabled autosave");
     auto folders=entries();
@@ -297,6 +308,80 @@ void interruptedAutosave(const QDir &data) {
     check(only()==locked && load(locked,error).has_value(),"Removed a live writer's backup");
     writer.unlock();
     check(QDir(locked).removeRecursively(),"Writer test cleanup");
+}
+
+void dashboard(const QDir &root,const QDir &data) {
+    ProjectLibrary library;
+    QDir folder(root.filePath("Dashboard"));
+    check(folder.mkpath("Shots/001") && folder.mkpath("Broken.CELPROJ/objects") &&
+          folder.mkpath(".scratch"),"Cannot create project browser fixtures");
+    QFile note(folder.filePath("ignore.txt"));
+    check(note.open(QIODevice::WriteOnly),"Cannot create unrelated file");
+    note.close();
+#ifdef Q_OS_UNIX
+    check(QFile::link(folder.filePath("Shots"),folder.filePath("Shortcut")),"Cannot create linked folder");
+#endif
+    auto doc=Document::create(false,{320,180},24,"Opening",13);
+    doc.frameRect=QRect(10,10,256,144);
+    Project project{doc,{},0},external{doc,{},0};
+    QString error;
+    const auto path=folder.filePath("A.celproj");
+    const auto plain=folder.filePath("Legacy");
+    check(save(path,project,error) && save(plain,external,error),"Failed to save project browser fixtures");
+    const auto items=library.contents(folder.path());
+    check(items.size()==4 && items[0].folder && items[0].name=="Shots" &&
+          items[1].path==path && !items[1].folder && items[1].available &&
+          items[1].name=="Opening" && items[1].size==doc.outputSize() && items[1].fps==24 &&
+          items[1].frames==13 && items[1].modified.isValid() && items[1].thumbnail.isNull(),
+          "Home must list folders first and read only camera and active scene metadata");
+    check(!items[2].folder && !items[2].available && items[3].path==plain && items[3].available &&
+          !items[3].folder && items[3].name=="Opening","Damaged or suffixless projects listed as folders");
+    const auto shots=library.contents(items[0].path);
+    check(shots.size()==1 && shots[0].name=="001" && shots[0].folder &&
+          library.contents(path).isEmpty() && library.contents(plain).isEmpty() &&
+          library.contents(items[2].path+"/").isEmpty(),"Navigation exposed project internals");
+
+    library.remember(path,project);
+    const auto canonical=QFileInfo(path).canonicalFilePath();
+    const auto cached=ProjectLibrary{}.contents(folder.path());
+    check(cached.size()==items.size() && !cached[1].thumbnail.isNull(),"Folder listing lost cached preview");
+    project.doc.name="New opening title";
+    check(save(path,project,error),"External edit fixture failed");
+    const auto changed=ProjectLibrary{}.recent();
+    check(!changed.isEmpty() && changed[0].name==project.doc.name && changed[0].thumbnail.isNull(),
+          "An external save left stale cached metadata or preview");
+    library.remember(path,project);
+    // Simulate a recent.ini from versions storing just name, path, time and thumbnail.
+    {
+        QSettings index(data.filePath("recent.ini"),QSettings::IniFormat);
+        for (const auto &key:index.childGroups()) {
+            if (index.value(key+"/path").toString()!=canonical) continue;
+            for (const auto field:{"size","fps","frames","stamp","bytes"}) index.remove(key+"/"+field);
+        }
+    }
+    const auto legacy=ProjectLibrary{}.recent();
+    check(!legacy.isEmpty() && legacy[0].path==canonical && legacy[0].size==doc.outputSize() &&
+          legacy[0].fps==24 && legacy[0].frames==13 && !legacy[0].thumbnail.isNull(),
+          "Legacy recent-project entries should keep their preview and gain manifest metadata");
+    check(folder.rename("A.celproj","Moved.celproj"),"Cannot simulate a missing project");
+    const auto missing=ProjectLibrary{}.recent();
+    check(!missing.isEmpty() && missing[0].path==canonical && missing[0].name==project.doc.name &&
+          !missing[0].available && !missing[0].folder && !missing[0].thumbnail.isNull(),
+          "Missing projects lost their history or were reported as available");
+    // The preview budget is separate from the history of project locations.
+    {
+        QSettings index(data.filePath("recent.ini"),QSettings::IniFormat);
+        for (int n=0;n<67;++n) {
+            const auto key="archived"+QString::number(n);
+            index.setValue(key+"/path",folder.filePath(key+".celproj"));
+            index.setValue(key+"/time",n+1);
+            index.setValue(key+"/thumbnail",QByteArray("expired"));
+        }
+    }
+    library.remember(plain,external);
+    QSettings history(data.filePath("recent.ini"),QSettings::IniFormat);
+    check(library.recent().size()==missing.size()+68 && history.contains("archived0/path") &&
+          !history.contains("archived0/thumbnail"),"Older projects vanished when preview cache filled");
 }
 }
 
@@ -345,6 +430,7 @@ int main(int argc, char **argv) {
         placement(QDir(root.path()));
         library(QDir(root.path()), data);
         interruptedAutosave(data);
+        dashboard(QDir(root.path()), data);
         std::cout << "Project library, recovery and placement checks passed.\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
