@@ -175,6 +175,8 @@ cmake --build build/dev --config Release --parallel 4
 ctest --test-dir build/dev -C Release --output-on-failure
 ```
 
+On Windows, CMake points the offscreen tests at the system Fonts folder. To test with a different collection, set `QT_QPA_FONTDIR` to a folder containing TrueType fonts before configuring and running the tests.
+
 Use `ctest --test-dir build/dev -N` to see which tests CMake registered. Add `-C Release` on Windows. Test counts vary with Python availability and optional recorded input fixtures. Media checks may skip unavailable codecs or exercise the PNG fallback. Offscreen tests cannot confirm tablet input, microphone access, speaker latency or the native window layout.
 
 For a focused Shapes check after building the tests, run `ctest --test-dir build/dev -C Release -R '^figure_' --output-on-failure`. The four tests cover geometry, canvas input, raster painting and the full editor. The editor test draws an editable sunset, captures the arc preview in `build/dev/figure-workspace.png`, then checks Undo, Redo and reopening.

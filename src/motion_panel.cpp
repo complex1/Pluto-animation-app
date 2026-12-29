@@ -67,6 +67,7 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     autoKey->setStyleSheet(ui::style("QPushButton:checked{background:@selected;color:@onSelected;border:1px solid @edge;}"));
     anchor = button("Anchor first","Preserve the original value at frame 1 on the first automatic edit");
     for (auto *b : {autoKey,anchor}) {
+        b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
         b->setCheckable(true);
         b->setChecked(true);
         keys->addWidget(b,1);
@@ -212,6 +213,7 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     side->addWidget(handleBox);
     handleBox->hide();
     interval = heading("");
+    interval->setWordWrap(true);
     side->addSpacing(2);
     side->addWidget(interval);
     auto *style = new QHBoxLayout;
@@ -281,6 +283,9 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     amplitude=tuning(spring,"Amplitude","Overshoot or rebound amount",&EaseCurve::amplitude,0,3,100);
     period=tuning(spring,"Period","Fraction of the interval per oscillation",&EaseCurve::period,.05,2,1);
     graph = new QLabel;
+    // A wide fallback font must not make the empty curve wider than the drawer.
+    graph->setWordWrap(true);
+    graph->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
     graph->setAlignment(Qt::AlignCenter);
     graph->setFixedHeight(60);
     graph->setStyleSheet(ui::style("background:@well;border:1px solid @line;border-radius:5px;"));
@@ -299,6 +304,8 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     timing->setSpacing(5);
     custom=button("Curve","Custom easing");
     loop=button("Loop","Property loop");
+    for (auto *b : {custom,loop})
+        b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
     custom->setIcon(workspaceIcon(Glyph::Curve));
     loop->setIcon(workspaceIcon(Glyph::Loop));
     reset=button("","Set this property to its default value at the playhead");

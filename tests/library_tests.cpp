@@ -671,8 +671,20 @@ void manageProjects(const QDir &root) {
           matchesSavedManifest(twin,project.manifestHash),"Removing from Recent changed the file");
     const auto remaining=library.contents(sequence.path());
     const auto copy=std::find_if(remaining.cbegin(),remaining.cend(),[&](const auto &item){return item.path==twin;});
-    check(copy!=remaining.cend() && library.renameProject(*copy,"copy",{},error)==sequence.filePath("copy.celproj"),
-          "Folder-only case change failed");
+    check(copy!=remaining.cend(),"Missing external copy before rename");
+    const auto lower=sequence.filePath("copy.celproj");
+    if (!QFileInfo::exists(lower)) {
+        check(sequence.mkdir("copy.celproj") && library.renameProject(*copy,"copy",{},error).isEmpty() &&
+              matchesSavedManifest(twin,project.manifestHash) && sequence.rmdir("copy.celproj"),
+              "Case-only rename replaced another directory");
+    }
+    const auto result=library.renameProject(*copy,"copy",{},error);
+    check(result==lower,qPrintable("Folder-only case change failed. "+error));
+    const auto renamedCopy=load(lower,error);
+    const auto names=QDir(sequence.path()).entryList(QDir::Dirs);
+    check(names.contains("copy.celproj") && !names.contains("Copy.celproj") &&
+          renamedCopy && renamedCopy->doc.name=="copy" && renamedCopy->id==project.id,
+          "Case-only rename lost the folder spelling or title");
 }
 
 void managedProjects(const QDir &root) {

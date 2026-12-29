@@ -39,6 +39,15 @@ void verify() {
     panel.show();
     QApplication::processEvents();
     CHECK(panel.width()==285);
+    const auto originalFont=panel.font();
+    auto wideFont=QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    wideFont.setPixelSize(16);
+    panel.setFont(wideFont);
+    QApplication::processEvents();
+    CHECK(panel.width()==285);
+    CHECK(find<QPushButton>(panel,"Custom easing")->width()>=36);
+    CHECK(find<QPushButton>(panel,"Property loop")->width()>=36);
+    panel.setFont(originalFont);
     int active=-1;
     bool autoKey=true, anchor=true;
     panel.propertySelected = [&](int i) { active=i; };

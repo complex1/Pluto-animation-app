@@ -8,6 +8,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <filesystem>
 #include <utility>
 
 namespace cel {
@@ -151,11 +152,15 @@ QString ProjectFolders::renamedPath(const QString &path,QString name,QString &er
     name=normalizedName(name,true,error);
     if (name.isEmpty()) return {};
     const auto target=QDir(parent).filePath(name+suffix);
-    // On case-insensitive volumes two spellings can refer to the same
-    // directory. Always reject aliases, even ones pointing at this project.
+    // Windows may preserve the requested case in a canonical path. Compare
+    // directory identities so a case-sensitive volume can still hold both
+    // Copy.celproj and copy.celproj without one replacing the other.
     const QFileInfo info(target);
+    std::error_code ec;
     if (info.isSymLink() || info.isJunction() ||
-        (info.exists() && info.canonicalFilePath()!=path)) {
+        (info.exists() && info.canonicalFilePath()!=path &&
+         (target.compare(path,Qt::CaseInsensitive)!=0 ||
+          !std::filesystem::equivalent(info.filesystemFilePath(),QFileInfo(path).filesystemFilePath(),ec)))) {
         error=QString("“%1” already exists. Choose a different name.").arg(QFileInfo(target).fileName());
         return {};
     }

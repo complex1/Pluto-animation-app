@@ -500,4 +500,11 @@ if(BUILD_TESTING)
                         live_liquify live_paths live_guides ruler_input library pen_value layers_workspace layer_ops mask_panel transform brush_editor color_studio live_gradient title)
     target_link_libraries(${test}_tests PRIVATE studio_pen)
   endforeach()
+  # The Windows offscreen plugin loads fonts from a directory using FreeType.
+  # The MSVC kit does not include fonts in its default lib/fonts location.
+  if(WIN32 AND NOT DEFINED ENV{QT_QPA_FONTDIR} AND IS_DIRECTORY "$ENV{WINDIR}/Fonts")
+    file(TO_CMAKE_PATH "$ENV{WINDIR}/Fonts" windows_fonts)
+    get_property(pluto_tests DIRECTORY PROPERTY TESTS)
+    set_property(TEST ${pluto_tests} APPEND PROPERTY ENVIRONMENT "QT_QPA_FONTDIR=${windows_fonts}")
+  endif()
 endif()
