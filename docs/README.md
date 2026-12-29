@@ -4,10 +4,12 @@
 
 [Pluto website](https://complex1.github.io/Pluto-animation-app/) · [Set up Pluto](SETUP.md) · [Tool reference](#tool-reference) · [Pluto University](#pluto-university) · [Sample projects](#sample-projects)
 
-This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Home, Shapes, Line Boil and timeline FPS editing.
+**New in Pluto 1.38.1** · [Import a folder of projects](Project-Library.md#bring-in-existing-work) or use [Pixel transform](handbook/layers.md#pixel-transform) with onion skin to line up poses.
 
 ## Start here
 
+- **[Set up your library](Project-Library.md).** In **Home → Settings**, choose one storage folder. See [Open, save and recover](handbook/essentials.md#open-save-and-recover) to organize shots inside Pluto and move a library to another drive.
+- **Use a drawing tablet.** [Drawing with a pen](P10.7-P10.11.md) covers compact sliders, selection shortcuts and animation controls.
 - **Try the Shapes tool.** Press Shift+S and draw a three-point arc with the [Shapes](handbook/drawing.md#shapes) guide and its editable Sunset study.
 
 - **Draw your first shot.** Make two poses in [Your first animation](handbook/essentials.md#your-first-animation), then add a flash of light to a moving scene in [Animate your first glint](university/animation.md#animate-your-first-glint).
@@ -17,12 +19,12 @@ This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac previe
 
 ## Tool reference
 
-Browse 81 guides or [search online](https://complex1.github.io/Pluto-animation-app/#/docs). Shortcuts use the default layout. On macOS, ⌘ means Command and ⌥ means Option. On Windows and Linux, use Ctrl and Alt. Some older screenshots show Pluto’s former name, Cel Studio.
+Browse 82 guides or [search online](https://complex1.github.io/Pluto-animation-app/#/docs). Shortcuts use the default layout. On macOS, ⌘ means Command and ⌥ means Option. On Windows and Linux, use Ctrl and Alt. Some older screenshots show Pluto’s former name, Cel Studio.
 
 | Chapter | Guides |
 | --- | --- |
 | [Essentials](handbook/essentials.md) | [Your first animation](handbook/essentials.md#your-first-animation) · [Open, save and recover](handbook/essentials.md#open-save-and-recover) · [Workspace and drawers](handbook/essentials.md#workspace-and-drawers) · [Keyboard shortcuts](handbook/essentials.md#keyboard-shortcuts) · [Pan, zoom and rotate](handbook/essentials.md#pan-zoom-and-rotate) · [Canvas and camera size](handbook/essentials.md#canvas-and-camera-size) · [Reference boards](handbook/essentials.md#reference-boards) |
-| [Drawing](handbook/drawing.md) | [Brush and stroke previews](handbook/drawing.md#brush-and-stroke-previews) · [Brush Studio](handbook/drawing.md#brush-studio) · [Brush library and packs](handbook/drawing.md#brush-library-and-packs) · [Pen pressure and stroke replay](handbook/drawing.md#pen-pressure-and-stroke-replay) · [Brush dynamics](handbook/drawing.md#brush-dynamics) · [Wet Mix and Dual Brush](handbook/drawing.md#wet-mix-and-dual-brush) · [Eraser](handbook/drawing.md#eraser) · [Fill](handbook/drawing.md#fill) · [Shapes](handbook/drawing.md#shapes) · [Shape Assist](handbook/drawing.md#shape-assist) · [Lasso and shape selections](handbook/drawing.md#lasso-and-shape-selections) · [Magic wand](handbook/drawing.md#magic-wand) · [Liquify](handbook/drawing.md#liquify) |
+| [Drawing](handbook/drawing.md) | [Brush and stroke previews](handbook/drawing.md#brush-and-stroke-previews) · [Brush Studio](handbook/drawing.md#brush-studio) · [Brush library and packs](handbook/drawing.md#brush-library-and-packs) · [Pen pressure and stroke replay](handbook/drawing.md#pen-pressure-and-stroke-replay) · [Brush dynamics](handbook/drawing.md#brush-dynamics) · [Wet Mix and Dual Brush](handbook/drawing.md#wet-mix-and-dual-brush) · [Eraser](handbook/drawing.md#eraser) · [Fill](handbook/drawing.md#fill) · [Shapes](handbook/drawing.md#shapes) · [Shape Assist](handbook/drawing.md#shape-assist) · [Lasso and shape selections](handbook/drawing.md#lasso-and-shape-selections) · [Magic wand](handbook/drawing.md#magic-wand) · [Puppet Warp](handbook/drawing.md#puppet-warp) · [Liquify](handbook/drawing.md#liquify) |
 | [Color & guides](handbook/color-guides.md) | [Color picker](handbook/color-guides.md#color-picker) · [Color Studio and palettes](handbook/color-guides.md#color-studio-and-palettes) · [Paper and backgrounds](handbook/color-guides.md#paper-and-backgrounds) · [Rulers and measurement](handbook/color-guides.md#rulers-and-measurement) · [Grids and perspective](handbook/color-guides.md#grids-and-perspective) · [Fisheye perspective](handbook/color-guides.md#fisheye-perspective) · [Symmetry](handbook/color-guides.md#symmetry) |
 | [Layers](handbook/layers.md) | [Timeline and artwork layers](handbook/layers.md#timeline-and-artwork-layers) · [Layer groups](handbook/layers.md#layer-groups) · [Blending and opacity](handbook/layers.md#blending-and-opacity) · [Masks and clipping](handbook/layers.md#masks-and-clipping) · [Pixel transform](handbook/layers.md#pixel-transform) · [Cut, copy and paste pixels](handbook/layers.md#cut-copy-and-paste-pixels) |
 | [Timeline](handbook/timeline.md) | [Timeline and holds](handbook/timeline.md#timeline-and-holds) · [Scenes and frame rate](handbook/timeline.md#scenes-and-frame-rate) · [Playback and preview loops](handbook/timeline.md#playback-and-preview-loops) · [Retime several drawings](handbook/timeline.md#retime-several-drawings) · [Exposure sheet](handbook/timeline.md#exposure-sheet) · [Timing and spacing](handbook/timeline.md#timing-and-spacing) · [Onion skin](handbook/timeline.md#onion-skin) · [Shift & Trace](handbook/timeline.md#shift--trace) · [Inbetween Assist](handbook/timeline.md#inbetween-assist) |
@@ -34,7 +36,7 @@ Browse 81 guides or [search online](https://complex1.github.io/Pluto-animation-a
 
 ## Pluto University
 
-Follow 22 hands-on lessons here or [track your progress online](https://complex1.github.io/Pluto-animation-app/#/university). For each exercise, extract the ZIP, select the entire `.celproj` folder with **File → Open folder**, then use **File → Save as** to keep a practice copy.
+Follow 22 hands-on lessons here or [track your progress online](https://complex1.github.io/Pluto-animation-app/#/university). Extract each ZIP, then use **Home → Projects → Import copy…** to select the whole `.celproj` folder and choose a destination for your practice copy.
 
 ### Animation
 

@@ -13,7 +13,7 @@
 - [Give a balloon a gentle dip](#give-a-balloon-a-gentle-dip) · Beginner · 9 min
 - [Pan across a wide landscape](#pan-across-a-wide-landscape) · Intermediate · 12 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Animate your first glint
 
@@ -27,7 +27,7 @@ Practice with [Golden hour](https://complex1.github.io/Pluto-animation-app/#/pro
 
 ### 1. Open the sunset scene
 
-Unzip Golden hour and choose File → Open folder in Pluto. Select the whole Golden hour.celproj folder. Choose File → Save as to keep a practice copy. Play with Space, pause and click frame 1 on the timeline ruler.
+Unzip Golden hour. In Home → Projects, choose Import copy… and select the whole Golden hour.celproj folder. Choose a name and destination for your practice copy. Play with Space, pause and click frame 1 on the timeline ruler.
 
 ### 2. Give the star its own layer
 
@@ -217,7 +217,7 @@ Enable Auto key. Go to frame 20 and drag the balloon slightly down while holding
 
 ### 4. Adjust the rhythm
 
-With Position Y selected, go to frame 16 and change its outgoing easing to Hold. Step toward frame 20 to see the abrupt jump. Switch the same interval to Sine for a softer arrival. Drag the new Position Y diamond one frame later to delay the dip.
+Choose Motion → Property keyframes, select Position Y, go to frame 16 and change its outgoing easing to Hold. Step toward frame 20 to see the abrupt jump. Switch the same interval to Sine for a softer arrival. Drag the new Position Y diamond one frame later to delay the dip.
 
 ### 5. Check the passenger
 

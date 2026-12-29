@@ -4,7 +4,7 @@ Use a separate **Pluto Studio** project in Codex for your artwork. The MCP serve
 
 ## Start an animation chat
 
-1. Open a build of Pluto with **File → Connect to Codex** and turn it on. The title shows **Pluto · Codex connected**. Turn it off in the same menu when finished. The setting resets when the app closes.
+1. Open a build of Pluto with **File → Connect to Codex** and turn it on. The title shows **Pluto · Codex connected**. The badge beside the project name shows the connected scene. Click it to review the last Codex edit or choose **Disconnect**. The setting resets when the app closes.
 2. Open **Pluto Studio** in Codex and start a chat there. Use `/mcp` to check that `pluto` is available.
 3. Describe the shot, the character and when you want the action to happen. Refer to poses by name and use the frame numbers you see in Pluto.
 
@@ -45,7 +45,9 @@ The expression and mouth are independent editable symbols. Combine them or chang
 
 > Have Fern blink from frame 8 through 10. Mouth “me” with MBP on 8, E on 10 and Rest on 16. Preview frames 9, 10 and 12.
 
-The cue tool uses the character's own timeline. Each pose holds until the next cue on its track. Editing the shared character updates every instance. The mouth shapes are ready to key for dialogue. This workflow does not transcribe a recording or detect phoneme times.
+The cue tool uses the character's own timeline. Each pose holds until the next cue on its track. Use `preview_character_cues` with a scene frame to inspect the proposed render, cue list, cutout names and affected placements. Discarding a preview keeps the live project, playhead and Undo history unchanged.
+
+To change just the shot on layer 12, pass `instance=12` and `make_unique=true` to both the preview and `cue_character`. The duplicate and all cues form one Undo step. Later, specify that same layer with the original rig name and omit `make_unique`. This isolates expression and mouth timing. The nested artwork definitions stay linked. To change every linked placement deliberately, review the shared preview and pass `confirm_shared=true`. Placement count includes direct uses in other scenes and symbol definitions. The named placement list covers the active timeline. An indirect reference can appear many times. Cues affecting indirect placements also require shared confirmation. The mouth shapes are ready to key for dialogue. This workflow does not transcribe a recording or detect phoneme times.
 
 **How it works**. On a Mac with the optional helper, Apple Vision suggests body and facial landmarks. On macOS 14 or later it can also suggest a foreground mask for detailed backgrounds. Local image analysis uses the silhouette, colors and linework when landmarks are unavailable. Codex can inspect the result and correct the outlines and landmarks. The bridge samples nearby colors under moving joints and draws stylized variations of facial features. Crossed limbs, hidden details, profiles, tiny faces and large rotations can need additional artwork. The original file stays unchanged.
 
@@ -69,7 +71,8 @@ The local [Codex MCP configuration](https://developers.openai.com/codex/mcp/) st
 | `apply_edits` | Validate a batch on a draft, then commit and redraw once. |
 | `analyze_character` | Return a PNG review sheet, source hash, proposed guides and warnings without editing. |
 | `prepare_character` | Add the bound cutouts, expressions, speech shapes and optional reusable symbol in one edit. |
-| `cue_character` | Key the character's expression and mouth by name in a single edit. |
+| `preview_character_cues` | Render a cue plan and check which placements it affects. |
+| `cue_character` | Apply reviewed face and speech cues in one edit, optionally making a placement independent. |
 | `undo`, `redo` | Use the editor's shared history. |
 
 Each write requires the current token from the editor. The server never retries writes automatically. If a request times out, inspect the canvas before replaying it. Current project, selection, playhead and history changes can invalidate the token.

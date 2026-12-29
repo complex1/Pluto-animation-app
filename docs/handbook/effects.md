@@ -26,22 +26,34 @@ Shortcut `Shift + F` · [Read online](https://complex1.github.io/Pluto-animation
 
 ### Add and arrange
 
-Select an unlocked scene layer, symbol or group. Press Shift+F or click the sparkles in the vertical strip beside Layers.
+Select a timeline layer, symbol or group, or choose a part or group in Artwork. Press Shift+F or click the sparkles beside Layers.
 
 1. Click + to browse the gallery. Search for an effect by name or a term such as “outline” or “green screen”. Click a tile to add it.
 2. Select a property. Drag its slider for a live preview or type a value. Release to commit or press Escape during the drag to cancel.
-3. Double-click an effect to rename it. Use arrows to move one effect. Select several with Shift or Cmd/Ctrl to copy, paste or remove them together.
+3. Undo and Redo stay inside the open tool. Motion, Paths and Text use the same behavior. Closing the drawer returns to project history with one edit for the changes you kept.
+4. Double-click an effect to rename it. Use arrows to move one effect. Select several with Shift or Cmd/Ctrl to copy, paste or remove them together.
 
 ### Compare and commit
 
 Motion modifiers run before image filters. Image filters run from top to bottom. A child’s stack is processed before its parent’s.
 
 1. Use Before or drag the Split divider to compare against the layer without its stack. Draft halves the preview dimensions for faster feedback.
-2. Bypass effects preview leaves the export unchanged. An individual effect’s eye disables it in both preview and export.
-3. Use Effects → Bake frame to pixels for a still copy held across the scene. This uses an extra timeline row and keeps the original available.
+2. Effects → Effects preview quality sets Full, Half or Quarter resolution for the canvas preview. Sampling and exports use the original resolution.
+3. Bypass effects preview leaves the export unchanged. An individual effect’s eye disables it in both preview and export.
+4. In Timeline, Rasterize effects turns static filters into pixels for each drawing. Duplicate the row first if you need its editable artwork.
+5. Press Cmd/Ctrl+T to move the filtered pixels. Filters are rendered in layer coordinates, so check the result if the camera or layer is scaled or rotated. For animated filters or live rigs, use Rasterize on the timeline layer to include the animation.
+6. Use Effects → Bake frame to pixels for a still copy held across the scene. This uses an extra timeline row and keeps the original available.
+
+### Rasterize one artwork layer
+
+In Layers → Artwork, select one visible, unlocked part. Use Effects → Rasterize effects. Keep a copy for later changes to the source or its filters.
+
+1. Check the part and its siblings. The selected part becomes pixels, while its motion, opacity, masks and sibling sources stay editable.
+2. If the effect varies over time, Pluto splits the hold where rendered frames differ. Undo restores the original hold and effect controls.
+3. A Puppet Warp rig, a transformed parent, linked audio or a filter that changes under movement can prevent a safe conversion. Check the command hint. Use a timeline copy for the complete animation and protect any sound before baking.
 
 > [!TIP]
-> Each stack can hold 16 entries. Bones and Mesh open separate rig controls outside those slots. Reset removes the selected effect’s keys as well as restoring its defaults.
+> Each stack can hold 16 entries. Bones and Mesh open separate rig controls outside those slots. Reset offers a property reset at the playhead. Resetting the entire effect asks before deleting its animation keys.
 
 **Practice** · [Pull focus across a river](../university/finishing.md#pull-focus-across-a-river)
 
@@ -215,7 +227,7 @@ Add Perspective to an unlocked layer. Choose Result so the controls appear on th
 Choose Warp for a flexible grid with 16 draggable points. The controls begin in output-page coordinates.
 
 1. Move outer points to define the border, then pull interior points to bow the middle. Keep nearby grid lines from crossing.
-2. Compare with Before and inspect the motion between poses. Reset clears the effect keys, so duplicate the effect before testing a major variation.
+2. Compare with Before and inspect the motion between poses. Reset a single property to keep other keys. Confirm a full reset only when you want to clear the whole effect’s keys.
 
 > [!TIP]
 > Use the Perspective effect when the surface must move over time. For a single permanent change to selected pixels, use Transform → Perspective.
@@ -259,14 +271,14 @@ Separate depth planes by changing how strongly each layer follows a camera pan.
 
 ### Assign depth
 
-Select a background layer and add Parallax. The first application adds a camera if the scene needs one.
+Select a timeline row or switch to Layers → Artwork and select one part of a held drawing. Open Effects and add Parallax. The first application adds a camera if the scene needs one.
 
 1. Animate camera position over several frames. At 0% depth the layer moves normally. At 100% the effect cancels the camera pan.
-2. Try intermediate depths on distant scenery while keeping near objects closer to 0%. Camera scale and roll still apply.
+2. Try intermediate depths on distant scenery while keeping near objects closer to 0%. Put a tree and a mountain on different artwork layers in one drawing and give the mountain a higher depth. Camera scale and roll still apply.
 
 ### Anchor the composition
 
-Go to the frame where the layers should line up. Choose Camera → Reset parallax origin to anchor unlocked parallax layers to that camera position.
+Go to the frame where the layers should line up. Use This effect to set a single origin. Choose All unlocked in the drawer or Camera → Reset parallax origin to check the list and scrub a before-and-after preview, then confirm.
 
 1. Scrub toward both extremes. Press J for the camera view and check for exposed edges.
 2. Extend the canvas and add background detail where movement reveals an empty edge.

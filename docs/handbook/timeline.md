@@ -31,6 +31,7 @@ Time runs from left to right. A block is a drawing exposed for one or more frame
 1. Click a frame on a drawing row. Press A to begin a blank drawing, D to duplicate or Shift+D to extend a drawing.
 2. Press S inside a hold to split it into independent drawings with matching artwork. Change the second pose and play with Space.
 3. Use Left and Right to step through frames. Hold Shift with the arrows to jump between drawings.
+4. Wide drawing blocks show thumbnails. Zoom the timeline in to reveal short drawings or toggle Drawing thumbnails in the timeline menu to see labels alone.
 
 ### Edit the exposure
 
@@ -38,6 +39,14 @@ Drag either end of a drawing to change its duration. Drag its center to move it 
 
 1. Right-click the block for drawing commands. Right-click the track name for layer actions. Press Escape to cancel an active drag.
 2. Use Shift+Backspace to clear artwork while keeping the exposure. With no selected pixels, Backspace removes the drawing.
+
+### Cut text, video or sound
+
+Work in the drawing timeline. Drag the middle of a title, movie or waveform to move it. Drag an end to trim or extend it within the available material.
+
+1. Click inside the clip where the second part should begin. Press S or use the scissors. Each part gets its own row.
+2. Right-click a clip for Split at playhead or a cut at the clicked frame. Trim start to playhead and Trim end to playhead both keep the current frame.
+3. Right-click a text or video band to enter a duration or start frame. For precise audio times, double-click the waveform.
 
 > [!TIP]
 > For animation on twos at 24 fps, give each drawing a two-frame hold. Twelve drawings then fill one second.
@@ -92,10 +101,17 @@ Shortcut `Space` · [Read online](https://complex1.github.io/Pluto-animation-app
 
 ### Isolate the action
 
-Press Space to play or pause the active scene. Press L to set exact playback loop endpoints.
+Press Space to play or pause the active scene. Press L to choose the first and last frame. Once stops on the last frame. Loop repeats forward. Boomerang plays forward and backward, including sound, without repeating either endpoint.
 
 1. Shift-drag across the frame numbers to define a loop. Drag either end handle to adjust the range.
 2. Play through the loop and compare the last pose with the first. Use the buttons beside the loop values to take the current playhead as a boundary.
+
+### Mark a beat or dialogue cue
+
+Press Shift+P to add a frame marker. Name it, choose a color and enter a comment. Inside a symbol source, these cards define reusable poses.
+
+1. Set the first and last frame to the same number for a single cue. For a range, check Loop to repeat it.
+2. Double-click the marker strip to open the cards. Click a card to jump to a cue or set the preview range, then press Space. Hover over a marker to read its comment. Use Edit or Delete to revise the selected marker.
 
 ### Return to the scene
 
@@ -157,7 +173,7 @@ Open Timeline → Exposure sheet. Frames run down each drawing layer’s column.
 
 ### Set a rhythm
 
-Shift-click a range in one column. Choose a hold of 1–4 frames or enter an exact count. Ripple shifts later drawings on that layer. Disable it to keep their starts fixed.
+Shift-click a range in one column. Choose a hold of 1–4 frames or enter an exact count. Ripple shifts later drawings on that layer. Check the highlighted cells and frame shift before releasing. Match previews the range before you apply it. Disable it to keep their starts fixed.
 
 1. In Wing beats, select the Plane column and press Cmd/Ctrl+A with the sheet focused.
 2. Select Timing path 1 and click Match. The first drawing must begin on a mark. Each drawing then holds to the next mark or the end of the path.
@@ -177,20 +193,36 @@ Shortcut `⌘ + ⌥ + T / Ctrl + Alt + T` · [Read online](https://complex1.gith
 
 ![Pluto editor · Timing and spacing](../../website/media/ui/docs/p7.5/spacing.webp)
 
-### Chart a movement
+### Draw a path
 
-Each scene has one dedicated timing layer with room for multiple paths. Its marks stay visible over your artwork while drawing and playing.
+Choose Timeline → Timing and spacing. Each scene has one timing layer that can hold several paths. Its marks stay visible over your artwork during drawing and playback.
 
-1. Choose Timeline → Timing and spacing and click +. Set the starting frame. Click 1 s for one second at the project rate.
-2. Set Step to 2 for drawings on twos or choose Manual. Drag a straight or freehand path on the canvas.
-3. Tap the path at the playhead to place a point. Drag it along the line or Option/Alt-drag it away from the line.
+1. Choose Draw on the canvas. Set the range or click 1 s for one second at the project rate. Set Step to 2 for drawings on twos.
+2. Drag a freehand path. For a straight path, turn on Line or hold Shift while dragging. Release to switch to Edit.
+3. Choose Draw again to add another path. Use the path list to return to an earlier one.
 
-### Mark keys and holds
+### Position and group points
 
-Choose Key, Breakdown or Between for each pose. Frame shifts a point between neighbors. Increasing Hold pushes later marks on that path.
+In Edit, tap a clear spot on the line to add a point at the playhead. Drag the line between points to move the whole path.
 
-1. Click the checkmark or press B to draw on the existing artwork. Create timed drawings makes a separate layer of blank exposures matching your marks.
-2. Click the pinned timing row to return. Adjust opacity, lock the overlay or hide its eye. Export omits the marks.
+1. Drag a point along the line. Hold Option/Alt to move it freely. A manual adjustment switches the distribution to Manual.
+2. Drag a box from empty canvas to select several points. Shift-click to add or remove individual points. Drag a selected point to move the selection together.
+3. Enter a frame in the F field on the canvas or click the diamond to assign every selected point to the playhead frame. For example, select two hand positions and assign both to frame 8.
+
+### Adjust spacing and holds
+
+Linear spreads points evenly. Ease In puts more points near the start, Ease Out near the finish and Ease In Out at both ends. Choose Custom and drag the curve handles in the drawer to preview the distribution.
+
+1. Look under More for hidden actions on a narrow canvas. Review how many marks a Step change replaces before accepting. Changing the curve keeps frame assignments and holds. It brings the points back onto the path. Choose Manual to place points yourself. Changing Step or resetting the distribution replaces the points.
+2. Mark a pose as Key, Breakdown or Between. Increasing Hold shifts later points on that path.
+3. Create timed drawings adds a blank exposure for each distinct frame and its hold. Points sharing a frame use one drawing.
+
+### Draw over the plan
+
+The timing layer stays out of exports.
+
+1. Click the checkmark or press B to draw on existing artwork.
+2. Click the pinned timing row to return. Adjust opacity, lock the overlay or hide it with the eye.
 
 > [!TIP]
 > Later edits to the path leave existing drawings in place. Use Match in the exposure sheet to align them to your revised timing.
@@ -214,10 +246,13 @@ O toggles the overlay. Shift+O opens the settings drawer. Choose Active drawing 
 1. Choose Distinct drawings to skip repeated holds or Adjacent frames to count every frame, including gaps.
 2. Choose up to eight references on each side. Adjust each side’s color and opacity. Use the stack control to fade distant poses.
 3. Click the diamond beside the layer selector to pin the nearest painted poses on either side of a blank.
+4. Use the layers icon beside the source selector to include additional visible drawing layers. The primary layer drives the timeline ticks, registration and pins.
+5. Drag or resize a selection or an entire drawing with Transform. The neighboring poses stay in their original positions during the preview and until you apply or cancel.
+6. Behind places references beneath the artwork. Wrap follows the current playback range across its boundaries. Link α matches the opacity of both directions.
 
 ### Pin a specific pose
 
-Hold Option/Alt and click a frame on the ruler. Repeat to unpin it. Use the same modifier on the playhead to clear both pins.
+Right-click the ruler for pin controls or hold Option/Alt and click a frame on the ruler. Repeat to unpin it. Use the same modifier on the playhead to clear both pins.
 
 1. With the drawer open and canvas focused, hold 1, 2 or 3 to see the previous, current or next frame in isolation.
 2. Release to return to your working view. Press O to inspect the new drawing without overlays.
@@ -277,7 +312,7 @@ In Between flights, select Ink at frame 11. Open Onion settings, choose Plane po
 
 Use Free arc and drag the middle handle to bend the motion. Change Mix to favor one pose, or select a saved Timing path for position.
 
-1. Choose Edit pins to refine the original landmarks. Click Draw to keep the alignment while drawing on the blank cel.
+1. Use Back beside the pose to correct a misplaced point before aligning. Choose Edit pins to refine the original landmarks. Click Draw to keep the alignment while drawing on the blank cel.
 2. Sketch the new pose, hide the references with O and play through the movement.
 
 > [!TIP]

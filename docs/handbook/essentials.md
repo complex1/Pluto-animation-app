@@ -22,13 +22,20 @@ Shortcut `⌘ / Ctrl + N` · [Read online](https://complex1.github.io/Pluto-anim
 
 ![Pluto editor · Your first animation](../../website/media/ui/docs/p7.4/tracks.webp)
 
+### Start a project
+
+On first launch, choose one storage folder in Home → Settings. Choose folder… lets you pick a drive. Use Documents keeps the library in Documents.
+
+1. In Projects, choose New folder and name it Ball studies. Choose New project and check that Save in shows Ball studies.
+2. Choose Traditional for the drawing timeline with Auto key off. Keyframing opens Motion with Auto key on. You can switch later.
+3. If you have created shots before, Reuse offers up to eight recent setups. It restores camera dimensions, frame rate, duration, background and workflow. For an expanded canvas, confirm the restored margins.
+
 ### Set the shot length
 
 A frame is one instant in time. A drawing can stay on screen for several frames. That span is called a hold.
 
-1. On Home, choose Projects and open the folder where you want to save your shot. Use New folder to create one if needed.
-2. Choose New project. Name the shot, set 1920 × 1080 at 12 fps and choose 36 frames for three seconds. Pluto saves the new project in the current folder.
-3. Select Ink in Layers. Press B and draw a ball near the left side of the canvas. The first drawing holds through the shot.
+1. Name the shot, set 1920 × 1080 at 12 fps and choose 36 frames for three seconds. Create the project. Pluto saves it in Ball studies.
+2. Select Ink in Layers. Press B and draw a ball near the left side of the canvas. The first drawing holds through the shot.
 
 ### Draw a change
 
@@ -36,7 +43,14 @@ Make a new drawing where the action changes. The amber line marks the frame you 
 
 1. Click frame 7 on the timeline ruler and press A for a blank drawing. Press O to see the first pose faintly.
 2. Draw the ball farther right. Press Space to play and again to pause. The ball changes position after half a second.
-3. Choose File → Save project. Keep the whole .celproj folder together. To share a movie, choose File → Export MP4.
+3. Choose File → Save project. To share a movie, choose File → Export MP4. Use File → Export editable project… to share an editable copy.
+
+### Keep earlier versions
+
+Save the project first. File → Project versions lists dated snapshots saved locally on this computer. Automatic snapshots are separate from crash recovery.
+
+1. Set the interval in minutes and choose how many versions to keep. Off disables automatic capture. Save version takes a snapshot immediately.
+2. Select a snapshot and choose Open copy. Save the restored project in a new location to keep the original intact. Copy important files to another drive for protection against disk failure.
 
 > [!TIP]
 > Try splitting a hold with S. You can correct the later frames without redrawing the first pose.
@@ -47,43 +61,81 @@ Make a new drawing where the action changes. The amber line marks the frame you 
 
 ## Open, save and recover
 
-Find recent work on Home, organize shots into folders, open samples and recover unsaved edits.
+Set up a project library on any drive, find recent shots on Home, organize virtual folders, import a copy and recover unsaved edits.
 
 Shortcut `⌘ / Ctrl + Shift + O` · [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/projects)
 
-![Pluto editor · Open, save and recover](../../website/media/ui/docs/home/recent.webp)
+![Pluto editor · Open, save and recover](../../website/media/ui/docs/releases/1.38.1/projects.webp)
 
-### Find a project on Home
+### Choose a library folder
 
-Pluto opens on Home. From the editor, click the Pluto logo or choose File → Home. Choose Back to editor to resume the current shot with your edits intact.
+Pluto opens Home → Settings on first use. Pick a storage location once. From the editor, click the Pluto logo or choose File → Home. Back to editor resumes your current shot.
 
-1. Recent shows your most recently opened or saved project first. Pluto keeps thumbnails for the latest 64 projects. Search by name or switch between grid and list views to find a shot.
-2. Choose Projects to browse your project folder. Open a subfolder to see the shots inside.
-3. For a project elsewhere on your computer, choose Open project… on Home and select the entire .celproj folder.
+1. Select Choose folder… and pick a writable folder on your computer or an external drive. Use Documents is a shortcut to your Documents folder.
+2. In Projects, choose New folder and call it Opening. Repeat inside Opening to add a subfolder. Choose New project, check Save in and name your shot.
+3. Recent lists the last projects you opened or saved, including earlier shortcuts. Search by name and switch between grid and list views.
 
-### Choose where new shots go
+### Move a project or folder
 
-Your project folder starts in Documents. Choose Change folder… on Home or in Settings to pick another location. Existing work stays where it is. If you disconnect a drive, Pluto remembers your choice. Reconnect it or choose another folder before creating a project.
+The folders under Projects exist inside Pluto. Moving a shot changes its place in the library while the artwork stays in place on disk.
 
-1. In Projects, choose New folder and name it after a sequence, such as Opening. Pluto opens the new folder. Repeat to add another level if needed.
-2. Choose New project and name your shot. Pluto saves it immediately in the folder you are viewing.
-3. If you start a new project from Recent or the editor, Pluto saves it directly in your project folder.
+1. In the ••• menu on a project or folder, choose Move to folder… and select a destination. Choose Projects for the top level. Tap Move.
+2. To change a folder name, choose Rename… or press F2. The shots inside stay together.
+3. To remove a folder, move its projects and subfolders elsewhere first. Then choose Delete empty folder… and confirm.
 
-### Start with a sample
+### Rename or remove a project
 
-A Pluto project is a folder ending in .celproj. Its manifest and artwork belong together.
+In Recent or Projects, right-click the project or tap •••. For an active saved project, choose Close and rename and resolve any unsaved edits. Close the project before moving it to Trash.
 
-1. Try the built-in demo on Home, or extract a downloaded ZIP and choose Open project… to select the .celproj folder. In the editor, use File → Open folder.
-2. Choose File → Save as and give your working copy a new name. Make changes there to keep the sample intact.
-3. Press Cmd/Ctrl+S. Check for Saved next to the project name before closing.
-4. Large projects can contain up to 4,320 distinct image tiles and reference images. Identical tiles count once. Pluto uses a newer project format above 2,048 objects. If you share work with someone on an earlier build, keep a separate copy before expanding the project.
+1. Choose Rename… or press F2. Enter a new title. The library keeps the same project package.
+2. Choose Remove from Recent to clear just the shortcut. You can still find a library project in Projects.
+3. Choose Move to Trash… or press Delete to remove the entire project. Check the name and location before confirming. If the drive lacks Trash support, Pluto leaves the project in place.
+
+### Import a copy or open the original
+
+A standalone Pluto project is a folder ending in .celproj. If you downloaded a sample ZIP, unzip it first. Select the whole .celproj folder when prompted.
+
+1. To bring in a collection, open a destination in Projects and choose Import folder…. Select the source, review the count and confirm. Pluto recreates subfolders containing projects. Cancel between copies and run it again to skip unchanged originals.
+2. To practice on an independent copy, choose Import copy… in Projects. Select the package, then choose a name and virtual folder. Pluto opens the copy and leaves the source untouched.
+3. To work on the original, use Open project… on Home or File → Open folder… in the editor. Saving updates that external project.
+4. Choose File → Save as… to branch from the open project. Enter a name and choose a folder in Save in. You continue editing the copy.
+
+### Export an editable project
+
+Choose File → Export editable project… to share one standalone .celproj. The current shot stays open.
+
+1. Choose an unused name and location. Keep the manifest and artwork together by sending the entire exported folder.
+2. Press Cmd/Ctrl+S to save the open project too. Check for Saved next to the project name before closing.
+3. Large projects can contain up to 4,320 distinct image tiles and reference images. Identical tiles count once. Pluto uses a newer project format above 2,048 objects. If you share work with someone on an earlier build, keep a separate copy before expanding the project.
+
+### Check a project and set its Home thumbnail
+
+Move the playhead to the frame you want and choose File → Project information. Compare the stage and camera sizes, shot and project durations, library counts and saved storage.
+
+1. For a saved project, use the current frame as its Home thumbnail. The cover stays pinned across saves. Choose Restore automatic thumbnail to let Pluto choose again.
+2. Check Preview RAM and click Clear previews to release the canvas preview cache. Pluto rebuilds previews as you draw or play. Saved media, recovery copies, versions and Undo history remain intact.
+
+### Switch libraries or move to another drive
+
+The Pluto Library folder holds editable .celproj packages and a SQLite database called catalog.sqlite3. This catalog stores project metadata, virtual folders, thumbnails, pinned covers and recent activity.
+
+1. Use Home → Settings → Switch library… to select a different storage folder. Existing projects stay on their original drive. If a drive disconnects, reconnect it to resume work.
+2. To transfer a library, quit Pluto and copy the entire Pluto Library folder to the new drive. Open Pluto and choose the folder that contains Pluto Library. Check the projects and covers before retiring the original.
+3. Workspace settings, brushes, recovery copies and version history stay with the local user profile.
 
 ### Recover a session
 
 Pluto checks for changes every 30 seconds between strokes. You can keep drawing while it writes a recovery copy in the background. Backed up means the local copy includes the current edit. If you add a stroke during a backup, the status stays Unsaved until a later backup or save includes it. Saved confirms that Pluto wrote the named project.
 
 1. After an interruption, choose Recovery on Home and open the copy of your shot.
-2. Check the latest drawing and choose File → Save as to save it separately. If another writer changed the original, keep both versions.
+2. In the version list, check the scene and date. Open copy starts an unsaved project. Check the latest drawing and choose File → Save as to save it separately. If another writer changed the original, keep both versions.
+
+### Share with an earlier Pluto build
+
+Choose File → Export compatibility copy to render the active scene as a separate project for an older editor.
+
+1. Keep the original project for further edits. The copy contains flat rendered drawings and a mono mix. Individual effects, layer controls, rigs and animation keys remain in the original.
+2. Open the copy in the destination editor. Check the frame rate, first and last poses and audio timing before sharing it.
 
 > [!TIP]
 > A save does not preserve undo history, the playhead or a temporary pixel selection. Save a separate version before a major edit.
@@ -105,6 +157,22 @@ The inspector keeps the brush selector and layer list together. The vertical str
 1. Open View → Workspace. Try Drawing, Animation or Left-handed, then adjust the inspector width and timeline height.
 2. Choose Customize tools to reorder or hide drawing tools. Press + to save a named layout on this device.
 3. Click a drawer icon to open it. Click another icon to switch drawers or click the active icon again to close it.
+
+### Customize appearance
+
+Open View → Workspace and click the palette icon. Choose Light workspace for a pale timeline, layer list, drawing controls, inspectors and menus. Switching the workspace colors leaves the artwork and exported scene colors unchanged.
+
+1. Adjust Symbol context to dim the enclosing artwork while editing a source. Adjust Outside camera or turn off darkening while editing. Playback still shows the camera output.
+2. Choose drawing thumbnails, linked onion opacity and looping references. Save a named layout to reuse these settings.
+
+### Save keyframing preferences
+
+Open View → Workspace, click the palette icon and choose Keyframing preferences. These settings follow the active workspace on this computer.
+
+1. Auto key starts animation when you edit a static value. Anchor first keeps the original value on the first frame. The matching buttons in Motion stay in sync.
+2. Enable Anchor manually inserted Motion keys to keep the original value when you add the first key with a diamond, Key pose or a timeline double-click.
+3. Choose Show all layers or Only keyed properties to narrow the timeline. The two timeline filters update these settings too.
+4. Turn off Always show layer summary rows to hide the summary on a single unkeyed layer. Summaries stay visible for keyed layers, effects and filtered properties. Use Only properties of the selected effect to isolate its lanes and summary keys.
 
 ### Give the canvas more room
 
@@ -129,7 +197,7 @@ Shortcut `⌘ + ⌥ + K / Ctrl + Alt + K` · [Read online](https://complex1.gith
 
 ### Assign a command
 
-Open View → Keyboard shortcuts. Shortcut assignments follow you across saved layouts on this device.
+Right-click a tool and choose Edit shortcut, or open View → Keyboard shortcuts. Shortcut assignments follow you across saved layouts on this device.
 
 1. Search for a command name such as Brush or enter a key to see its current assignment.
 2. Select the keycap and press the combination you want. Review any conflicting command before transferring its shortcut.
@@ -164,7 +232,7 @@ Open View → Navigator. Its blue outline shows which part of the artwork fits o
 
 ### Keep your place
 
-Fit once keeps the current rotation and mirrors. Auto fit adjusts as you open and close panels.
+Tap Fit to keep the current rotation and mirrors. Hold Fit to peek at the stage and release to return. Use Back to view after a tap. Auto fit adjusts as you open and close panels.
 
 1. Press C to center the artwork or 0 to reset the view. Drag Navigator by its title and resize it from a lower corner.
 2. Collapse the panel with its chevron or press N to hide it. Save its placement in View → Workspace.
@@ -190,7 +258,15 @@ The camera rectangle sets the output dimensions. The drawing canvas can extend b
 
 1. In a new project, set the camera size and enable Start with a larger drawing canvas. In an existing project, choose Camera → Extend canvas.
 2. Drag the blue handles or enter dimensions. Add pixels to a specific side to leave room for an entrance. The amber outline shows the camera at the playhead.
-3. Apply the change. It extends every scene while preserving the scale of existing artwork. Save to a new folder if prompted.
+3. Apply the change. It extends every scene while preserving the scale of existing artwork. If prompted, choose a name and library folder for a copy.
+
+### Remove space from the canvas
+
+Cropping removes raster pixels outside the bounds in every scene before animation and effects. A later pose can lose artwork that moved in from outside. Undo restores the original canvas.
+
+1. Choose Camera → Crop canvas. Drag an edge inward, type an inset or set a smaller width and height. Choose a placement to distribute the cut.
+2. Keep part of the resting camera inside the new bounds. That part becomes the output. Turn on Show camera travel and choose a scene to check the camera bounds before choosing Crop all scenes. Shots longer than 4,096 frames use samples plus camera keys.
+3. Use Background → Infinite background to fill beyond the canvas when the camera crosses an edge. Turn it off for transparency there. Inside a symbol source, turn off Include in symbols to hide the working background in placed instances.
 
 ### Check the crop
 
@@ -219,7 +295,7 @@ Shortcut `Shift + I` · [Read online](https://complex1.github.io/Pluto-animation
 Open View → Reference boards. The first image creates a board. The project stores the boards and their embedded images.
 
 1. Drop an image, choose Add images or paste with Cmd/Ctrl+V. Use the camera button to capture a clean copy of the current frame.
-2. In Arrange, drag an image into place. Pull a corner to resize it or the round handle to rotate it.
+2. In Arrange, drag an image into place. Use the opacity slider along its edge and tap Lock to draw through it. Unlock from the board. Pull a corner to resize it or the round handle to rotate it.
 3. Scroll over the image to zoom into the reference. Hold Option/Alt and drag to pan its crop.
 
 ### Paint from a reference

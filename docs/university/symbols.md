@@ -9,7 +9,7 @@
 - [Turn one fish into a school](#turn-one-fish-into-a-school) · Beginner · 11 min
 - [Time a blink inside a walk cycle](#time-a-blink-inside-a-walk-cycle) · Intermediate · 13 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Turn one fish into a school
 

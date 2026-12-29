@@ -46,7 +46,7 @@ function projectPage(p) {
              <div><dt>Timeline</dt><dd>${p.frames} frame${p.frames===1?'':'s'} · ${p.fps} fps</dd></div>
            </dl>
            <div class="actions">${downloadProject(p)}${iconButton('link','copy','Copy project link',18)}</div>
-           <p class="small">Unzip the download. In Pluto choose File → Open folder and select the entire <b>${esc(p.title)}.celproj</b> folder.</p>
+           <p class="small">Unzip the download. Choose <a href="#/docs/projects">Projects → Import copy…</a> on Home and select the entire <b>${esc(p.title)}.celproj</b> folder.</p>
          </div>
         </div>
         ${ownLessons.length?`<section class="related"><h2>Try it in this project</h2><div class="tile-grid">${ownLessons.map(lessonTile).join('')}</div></section>`:''}
@@ -196,13 +196,13 @@ function docsPage(d) {
           ${d.shortcut ? `<div class="shortcuts"><span>Shortcut</span><kbd>${esc(d.shortcut)}</kbd></div>`:''}
           ${d.image?still(uiSrc(d.image),d.title+' in the editor',true):''}
           ${d.practice ? `<p><a href="${esc(d.practice)}" class="btn secondary" download>${icon('download',18)}Download Sunset study</a></p>
-          <p class="note">Unzip the project and choose File → Open folder. Select Sunset.celproj and open Paths to edit the shapes.</p>` : ''}
+          <p class="note">Unzip the project. In Home → Projects, choose Import copy… and select Sunset.celproj. Open Paths to edit the shapes.</p>` : ''}
           ${d.sections.map((s,i)=>`<section id="section-${i}"><h2>${esc(s.heading)}</h2>
           ${s.body?`<p>${esc(s.body)}</p>`:''}
           ${s.steps?.length ? `<ol>${s.steps.map(step=>`<li>${esc(step)}</li>`).join('')}</ol>`:''}
           </section>`).join('')}
           ${tipBox(d.tip)}
-          <p class="note">This guide covers the <a href="https://github.com/complex1/Pluto-animation-app/blob/main/docs/SETUP.md">current source build</a>. The 1.31.0 Mac preview has fewer tools. ${screenshotNote}</p>
+          <p class="note"><a href="https://github.com/complex1/Pluto-animation-app/blob/main/docs/SETUP.md">Set up Pluto 1.38.1</a>. ${screenshotNote}</p>
           ${neighbors(docs,d,'docs')}
        </article>
        <aside class="doc-aside"><h3>On this page</h3>
@@ -213,12 +213,15 @@ function docsPage(d) {
 }
 function bindDocs() {
     const links = $$('[data-doc]');
+    const guideText = new Map(docs.map(d => [d.id, [
+        d.title, d.category, d.summary, d.shortcut, d.id,
+        ...d.sections.flatMap(s=>[s.heading,s.body,...s.steps])
+    ].join(' ')]));
     $('#doc-search').oninput = e => {
         const q=e.target.value.trim();
         let count=0;
-        links.forEach((a,i)=>{
-            const d=docs[i].id===a.dataset.doc?docs[i]:docs.find(item=>item.id===a.dataset.doc);
-            a.hidden=!wordsMatch([d.title,d.category,d.summary,d.shortcut,d.id].join(' '),q);
+        links.forEach(a=>{
+            a.hidden=!wordsMatch(guideText.get(a.dataset.doc),q);
             if(!a.hidden) count++;
         });
         $$('.doc-nav details').forEach(section=>{

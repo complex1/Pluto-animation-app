@@ -3,8 +3,8 @@
 const features = [
     {id:'brush',name:'Drawing',icon:'brush',image:'docs/p8.4/brush-picker.png',
         title:'Find your brushstroke.', description:'Layer a chalk texture over a sketch, blend wet paint or design a brush from your own tip. Preview every stroke before it touches the canvas.'},
-    {id:'onion-skin',name:'Frame by frame',icon:'film',image:'docs/p7.6/assist.png',
-        title:'See the space between poses.', description:'Trace earlier drawings, offset your references and plan the next inbetween with onion skin and timing guides.'},
+    {id:'onion-skin',name:'Frame by frame',icon:'film',image:'docs/releases/1.38.1/onion-transform.png',
+        title:'See the space between poses.', description:'Move or resize a drawing while the poses on either side stay visible. Use timing guides to place the next inbetween.'},
     {id:'bones',name:'Rigging',icon:'bone',image:'docs/p8.4/ik.png',
         title:'Pose a character in motion.', description:'Build joint chains, bind artwork and keep a foot planted with inverse kinematics. A mesh gives fabric and hair a softer bend.'},
     {id:'keyframes',name:'Keyframes',icon:'diamond',image:'docs/p7.4/key-tracks.png',
@@ -77,7 +77,7 @@ function homePage() {
             </svg></em></span></h1>
             <p>Pluto brings frame-by-frame drawing, character rigging, and motion graphics together on one canvas.</p>
             <div class="actions">${downloadButton()}<button class="btn secondary reel" data-action="reel">${icon('play',16,'filled')} Watch showreel</button></div>
-            <div class="version">v1.31.0 <i></i> macOS 26+ <i></i> Apple silicon</div>
+            <div class="version">v1.38.1 <i></i> macOS 26+ <i></i> Apple silicon</div>
           </div>
           ${miniEditor()}
         </div>

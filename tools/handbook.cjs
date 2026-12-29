@@ -96,8 +96,10 @@ function contents() {
   page(index, [
     '# Pluto artist handbook',
     '[Pluto website](' + site + ') · [Set up Pluto](SETUP.md) · [Tool reference](#tool-reference) · [Pluto University](#pluto-university) · [Sample projects](#sample-projects)',
-    'This handbook covers the [current source build](SETUP.md). The 1.31.0 Mac preview predates Home, Shapes, Line Boil and timeline FPS editing.',
+    '**New in Pluto 1.38.1** · [Import a folder of projects](Project-Library.md#bring-in-existing-work) or use ' + guide('transform') + ' with onion skin to line up poses.',
     '## Start here',
+    '- **[Set up your library](Project-Library.md).** In **Home → Settings**, choose one storage folder. See ' + guide('projects') + ' to organize shots inside Pluto and move a library to another drive.\n' +
+    '- **Use a drawing tablet.** [Drawing with a pen](P10.7-P10.11.md) covers compact sliders, selection shortcuts and animation controls.\n' +
     '- **Try the Shapes tool.** Press Shift+S and draw a three-point arc with the ' + guide('shapes') + ' guide and its editable Sunset study.',
     '- **Draw your first shot.** Make two poses in ' + guide('getting-started') + ', then add a flash of light to a moving scene in ' + lesson('first-animation') + '.\n' +
     '- **Plan a flight.** ' + lesson('timing-spacing') + ', then ' + lesson('inbetween-assist') + '. Use the ' + guide('exposure-sheet') + ' to adjust the holds.\n' +
@@ -107,7 +109,7 @@ function contents() {
     'Browse ' + tools.length + ' guides or ' + link('search online', site + '#/docs') + '. Shortcuts use the default layout. On macOS, ⌘ means Command and ⌥ means Option. On Windows and Linux, use Ctrl and Alt. Some older screenshots show Pluto’s former name, Cel Studio.',
     table(['Chapter', 'Guides'], handbook.map(c => [link(c.name, local(index, c.file)), c.items.map(t => ref(index, t)).join(' · ')])),
     '## Pluto University',
-    'Follow ' + lessons.length + ' hands-on lessons here or ' + link('track your progress online', site + '#/university') + '. For each exercise, extract the ZIP, select the entire `.celproj` folder with **File → Open folder**, then use **File → Save as** to keep a practice copy.',
+    'Follow ' + lessons.length + ' hands-on lessons here or ' + link('track your progress online', site + '#/university') + '. Extract each ZIP, then use **Home → Projects → Import copy…** to select the whole `.celproj` folder and choose a destination for your practice copy.',
     ...university.flatMap(c => [
       '### ' + c.name,
       table(['Lesson', 'Level', 'Time', 'Practice ZIP'], c.items.map(l =>
@@ -138,7 +140,7 @@ function article(item, lesson) {
   if (item.practice) {
     assert.match(item.practice, /^downloads\/[A-Za-z0-9_-]+\.zip$/);
     blocks.push(link('Sunset practice ZIP', '../../website/' + item.practice) +
-      ' · Unzip the project, choose **File → Open folder** and select `Sunset.celproj`. Open Paths to edit the shapes.');
+      ' · Unzip the project, choose **Home → Projects → Import copy…** and select `Sunset.celproj`. Open Paths to edit the shapes.');
   }
   if (lesson) {
     item.steps.forEach((s,i) => blocks.push('### ' + (i + 1) + '. ' + s.title, s.body,
@@ -161,14 +163,15 @@ function chapter({name, file, items}, lesson) {
     '[Artist handbook](../README.md) · [Tool reference](../README.md#tool-reference) · [Pluto University](../README.md#pluto-university) · [Setup](../SETUP.md)',
     '## In this chapter',
     items.map(x => '- ' + ref(file,x) + (lesson ? ' · ' + x.level + ' · ' + x.minutes + ' min' : '')).join('\n'),
-    lesson && 'Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.',
+    lesson && 'Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.',
     ...items.flatMap(x => article(x, lesson))
   ]);
 }
 
 function checkLinks() {
   const targets = new Map();
-  for (const [file, text] of [...output, ['docs/SETUP.md', fs.readFileSync('docs/SETUP.md', 'utf8')]]) {
+  const manuals = ['docs/SETUP.md', 'docs/P10.7-P10.11.md', 'docs/Project-Library.md'];
+  for (const [file, text] of [...output, ...manuals.map(path => [path, fs.readFileSync(path, 'utf8')])]) {
     const headings = [...text.matchAll(/^#{1,6} (.+)$/gm)].map(m => anchor(m[1]));
     targets.set(file, new Set(headings));
   }

@@ -9,7 +9,7 @@
 - [Sync a sound to a frame](#sync-a-sound-to-a-frame) · Beginner · 8 min
 - [Duck music beneath chimes](#duck-music-beneath-chimes) · Intermediate · 13 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Sync a sound to a frame
 

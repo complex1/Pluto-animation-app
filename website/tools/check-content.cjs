@@ -38,7 +38,7 @@ const render=js=>vm.runInContext(js,sandbox);
 for(const script of ['data/icons.js','data/projects.js','data/docs.js','data/lessons.js','js/core.js','js/home.js','js/library.js'])render(read(script));
 const {PLUTO_PROJECTS:P,PLUTO_DOCS:D,PLUTO_LESSONS:L,PLUTO_ICONS:I}=sandbox.window;
 const routes={'docs':D,'projects':P,'university':L};
-for (const [section,total,groups] of [['docs',81,10],['projects',29,5],['university',22,6]]) {
+for (const [section,total,groups] of [['docs',82,10],['projects',29,5],['university',22,6]]) {
  const data=routes[section];
  check(Array.isArray(data)&&data.length===total,'record counts',section);
  check(new Set(data.map(x=>x.category)).size===groups,'topics',section);
@@ -72,7 +72,7 @@ for(const m of editor.matchAll(/command\(\w+,\s*"([^"]+)",\s*(?:QKeySequence\("(
 for(const m of editor.matchAll(/output\("([^"]+)…",\w+::\w+,QKeySequence\("([^"]+)"\)/g))bindings.set(m[1],m[2]);
 if(/Shape::Wand \? QKeySequence\("Alt\+W"\)/.test(editor)) bindings.set('Magic wand','Alt+W');
 const keyIds={
- 'getting-started':'New project',projects:'Open folder',workspace:'Workspace',shortcuts:'Keyboard shortcuts',navigator:'Navigator',canvas:'Extend canvas',references:'Reference boards',brush:'Brush','brush-studio':'Brush studio',eraser:'Eraser',fill:'Fill',shapes:'Shapes','shape-assist':'Shape Assist',selection:'Select','magic-wand':'Magic wand',liquify:'Liquify','color-picker':'Color picker','color-studio':'Color studio',rulers:'Ruler toolbar',guides:'Drawing guides',symmetry:'Enable symmetry',layers:'Find layer',transform:'Transform pixels',timeline:'Toggle timeline',scenes:'Scene duration',playback:'Play or pause','exposure-sheet':'Exposure sheet','timing-spacing':'Timing and spacing','onion-skin':'Onion skins','shift-trace':'Onion settings','inbetween-assist':'Onion settings',keyframes:'Motion mode','key-editing':'Motion mode',easing:'Custom easing','motion-paths':'Motion mode','property-loops':'Property loop',parenting:'New transform layer',camera:'Add or select camera',symbols:'Convert to symbol',poses:'Pose picker','group-playback':'Group playback',paths:'Draw paths',gradients:'Gradient',morph:'Morph paths',text:'New text',reveal:'Animate reveal',bones:'Set up bones',binding:'Bind artwork','animate-bones':'Animate bones',ik:'IK targets',mesh:'Mesh deformation',effects:'Layer effects','effect-keys':'Toggle property key',assets:'Project assets',audio:'Import sound',export:'Export MP4','image-sequences':'Export image sequence'
+ 'getting-started':'New project',projects:'Open folder',workspace:'Workspace',shortcuts:'Keyboard shortcuts',navigator:'Navigator',canvas:'Extend canvas',references:'Reference boards',brush:'Brush','brush-studio':'Brush studio',eraser:'Eraser',fill:'Fill',shapes:'Shapes','shape-assist':'Shape Assist',selection:'Select','magic-wand':'Magic wand','puppet-warp':'Puppet Warp',liquify:'Liquify','color-picker':'Color picker','color-studio':'Color studio',rulers:'Ruler toolbar',guides:'Drawing guides',symmetry:'Enable symmetry',layers:'Find layer',transform:'Transform pixels',timeline:'Toggle timeline',scenes:'Scene duration',playback:'Play or pause','exposure-sheet':'Exposure sheet','timing-spacing':'Timing and spacing','onion-skin':'Onion skins','shift-trace':'Onion settings','inbetween-assist':'Onion settings',keyframes:'Motion mode','key-editing':'Motion mode',easing:'Custom easing','motion-paths':'Motion mode','property-loops':'Property loop',parenting:'New transform layer',camera:'Add or select camera',symbols:'Convert to symbol',poses:'Pose picker','group-playback':'Group playback',paths:'Draw paths',gradients:'Gradient',morph:'Morph paths',text:'New text',reveal:'Animate reveal',bones:'Set up bones',binding:'Bind artwork','animate-bones':'Animate bones',ik:'IK targets',mesh:'Mesh deformation',effects:'Layer effects','effect-keys':'Toggle property key',assets:'Project assets',audio:'Import sound',export:'Export MP4','image-sequences':'Export image sequence'
 };
 for(const [id,cmd] of Object.entries(keyIds)){
  const d=D.find(x=>x.id===id);
@@ -82,7 +82,7 @@ for(const [id,cmd] of Object.entries(keyIds)){
 for(const d of D.filter(d=>d.shortcut))check(Object.hasOwn(keyIds,d.id),'shortcut audited',d.id);
 const docsByCategory={
  'Essentials':'getting-started projects workspace shortcuts navigator canvas references',
- 'Drawing':'brush brush-studio brush-library input-monitor brush-dynamics wet-mix eraser fill shapes shape-assist selection magic-wand liquify',
+ 'Drawing':'brush brush-studio brush-library input-monitor brush-dynamics wet-mix eraser fill shapes shape-assist selection magic-wand puppet-warp liquify',
  'Color & guides':'color-picker color-studio background rulers guides fisheye symmetry',
  Layers:'layers groups blend-modes masks transform pixel-clipboard',
  Timeline:'timeline scenes playback retiming exposure-sheet timing-spacing onion-skin shift-trace inbetween-assist',
@@ -222,7 +222,7 @@ fact('camera-pan',/3,072 × 720/,manifests['alpine-crossing'].width===3072&&mani
 fact('draw-bones',/tip/,src('live_rig.cpp').includes('start=tail')&&src('live_rig.cpp').includes('b.parent=root?0:selected')&&bindings.get('Animate bones')==='W');
 fact('bind-artwork',/Near forearm/,layer('stride','Near · Sleeve').binding.bones.map(id=>rig.bones.find(b=>b.id===id).name).join()==='Near upper arm,Near forearm'&&layer('stride','Near · Hand').binding.bones.join()==='11');
 fact('inverse-kinematics',/Near shin/,rig.chains.some(c=>c.count===2&&rig.bones.find(b=>b.id===c.tip).name==='Near shin')&&src('live_rig.cpp').includes('Pin tip with IK'));
-fact('mesh-deformation',/Check coverage/,layer('stride','Scarf · Mesh').mesh.vertices.length===65&&src('live_mesh.cpp').includes('Protect the selection from Push'));
+fact('mesh-deformation',/Check coverage/,layer('stride','Scarf · Mesh').mesh.vertices.length===65&&src('live_mesh.cpp').includes('Protect selected vertices from Push'));
 fact('reusable-symbols',/eight frames/,manifests['tidal-lights'].symbols[0].scene.layers[0].drawings.length===8&&bindings.get('Convert to symbol')==='Shift+B');
 const head=manifests.stroll.symbols.find(s=>s.id==='head').scene.layers.find(l=>l.name==='Eyes · Poses');
 fact('nested-symbols',/frame 114/,head.instance.time.some(k=>k.name==='Joy'&&k.at===113)&&head.instance.time.some(k=>k.name==='Look'&&k.at===73));

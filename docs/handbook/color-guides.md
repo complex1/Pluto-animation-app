@@ -45,7 +45,7 @@ Hold Option/Alt with Brush, Eraser or Fill to sample a color temporarily.
 
 ## Color Studio and palettes
 
-Edit the two active inks, save reusable color pairs and share a palette.
+Mix two inks and share solids, ink pairs and complete gradients in one palette.
 
 Shortcut `⌘ + ⌥ + C / Ctrl + Alt + C` · [Read online](https://complex1.github.io/Pluto-animation-app/#/docs/color-studio)
 
@@ -60,10 +60,19 @@ Click the two-color sample beside the swap arrows or choose Draw → Color studi
 
 ### Build a palette
 
-Open the three-dot menu and create a palette. A single entry can hold a matched pair with separate opacity values.
+Open the three-dot menu and create a palette. Each palette holds up to 30 entries and is shared with Graphics → Gradient.
 
 1. Click + to save one color or use the two-color swatch to store a pair. Drag entries into order and right-click to replace or remove one.
-2. Choose a pair and use Mix on the Color tab in Brush Studio to blend its endpoints. Export a .celpalette to share your inks.
+2. Choose a pair and use Mix on the Color tab in Brush Studio to blend its endpoints. Each ink keeps its own opacity.
+3. Save a full gradient from the Gradient drawer. To reuse it from Color Studio, select an editable vector path, right-click the swatch and choose Apply gradient to vector.
+4. Choose Export palette to share all entries in a .celpalette file. Use Import palette to add the collection on another computer.
+
+### Keep a picker over the canvas
+
+Right-click the two-color swatch beside the brush or choose Draw → Floating color picker. The picker stays inside the editor while you work in Motion, Effects or another drawer.
+
+1. Drag the title to reposition the panel. The swap icon switches which ink you edit. A value updates the corresponding swatch immediately.
+2. Use the eyedropper to sample the canvas or adjust the RGBA controls. Close the picker to reveal the area beneath it.
 
 > [!TIP]
 > Save a light and shadow pair for each character material. One click recalls both colors for the next scene.
@@ -91,7 +100,7 @@ White paper can act as a viewing aid over transparent artwork. Choose the intend
 
 A background image is an embedded layer. You can keep foreground animation independent of it.
 
-1. Drop a PNG or JPEG onto the canvas or choose File → Import background. Adjust its scale and offset.
+1. Drop a PNG, JPEG, BMP, TIFF, HEIF, GIF or WebP onto the canvas or choose File → Import background. Adjust its scale and offset.
 2. Inspect the locked bottom row. Select an unlocked row above it before drawing. Use its eye to check the foreground silhouette.
 
 > [!TIP]
@@ -112,12 +121,12 @@ Shortcut `⌘ + ⌥ + R / Ctrl + Alt + R` · [Read online](https://complex1.gith
 Choose Graphics → Ruler toolbar. Add up to 32 rulers per canvas. In Edit, drag the body to move one or pull its handles to reshape it.
 
 1. Choose Straight for a line through two endpoints. Choose Parallel to keep the same angle for lines starting anywhere.
-2. For Curve, move the diamond to bend the line between its endpoints. For Ellipse, adjust center, radii and angle.
-3. Use Measure to read distance in pixels and angle clockwise from horizontal. Open the three-dot menu for precise dimensions.
+2. For Curve, move the diamond to bend the line between its endpoints. For Ellipse or Rectangle, adjust center, radii and angle.
+3. Use Measure to read distance in pixels and angle clockwise from horizontal. Open the three-dot menu for precise dimensions. Preview on the canvas, then accept or cancel.
 
 ### Draw along an edge
 
-Press Return to leave Edit. Show controls visibility. Snap attracts strokes to a visible edge.
+Press Return to leave Edit. Show controls visibility. Snap attracts strokes to a visible edge. Freehand 1× ignores snap and guide constraints for one stroke.
 
 1. Start within 12 screen pixels of an assisted edge. Hold Shift when rotating a ruler for 15° steps.
 2. Hide a ruler to keep its position without snapping. In Edit, Delete removes the selected ruler.
@@ -169,7 +178,7 @@ Build a curved five-point perspective using a circular 180° lens.
 
 ### Position the lens
 
-Open Graphics → Fisheye perspective. The lens center and four opposing rim points define two families of arcs and the depth rays.
+Open Graphics → Fisheye perspective. The lens center and four opposing rim points define two families of arcs and the depth rays. Use Auto to pick the closest direction as you draw or lock Arc X, Arc Y or Ray.
 
 1. Drag the center over your focal point. Pull a rim handle to change the lens radius and orientation. Hold Shift to rotate in 15° steps.
 2. Set spacing and choose distinct colors for the two arc families and depth rays. Use the numerical fields for an exact center and radius.
@@ -211,6 +220,6 @@ Choose Draw. Brush and Eraser create real copies on pixel and vector artwork. Th
 2. Toggle Axes to hide the construction. Press Shift+R to switch symmetry itself on or off. Save the project to keep the setup.
 
 > [!TIP]
-> Switch symmetry off before painting a single catchlight or another deliberate asymmetry. Hiding the axes alone keeps the copies active.
+> Tap the copy count to pause symmetry for a catchlight, then tap Paused to resume. Hiding the axes alone keeps the copies active.
 
 [Back to chapter contents](#in-this-chapter)

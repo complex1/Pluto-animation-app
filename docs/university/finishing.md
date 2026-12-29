@@ -10,7 +10,7 @@
 - [Open a flower with vector keys](#open-a-flower-with-vector-keys) · Advanced · 14 min
 - [Export a transparent animation](#export-a-transparent-animation) · Beginner · 8 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Pull focus across a river
 
@@ -108,11 +108,11 @@ Open Firefly. Choose File → Export animated GIF and keep the range at frames 1
 
 ### 2. Compare transparent edges
 
-Switch the format to Transparent MOV. Alternate between black and white preview backgrounds and inspect the glow at the tail. Omit the scene color and hide painted background layers if your own scene needs a clear backdrop.
+Switch the format to Transparent video. Alternate between black and white preview backgrounds and inspect the glow at the tail. Omit the scene color and hide painted background layers if your own scene needs a clear backdrop.
 
 ### 3. Choose the delivery format
 
-For compositing, use Transparent MOV with ProRes 4444 to keep the soft edges. For a small silent animation, switch to GIF and enable Loop forever. Adjust the alpha cutoff if the glow becomes a hard fringe. Check the preview again.
+For compositing, choose ProRes 4444 in MOV to keep the soft edges. To export a transparent WebM, use VP9 with alpha and check the glow in a player that supports it. For a small silent animation, switch to GIF and enable Loop forever. Adjust the alpha cutoff if the glow becomes a hard fringe. Check the preview again.
 
 ### 4. Try a frame sequence
 
@@ -125,7 +125,7 @@ For a still-image handoff, switch to Image sequence and choose PNG. Keep the ful
 Switch back to the format you need. Pick a fresh file or folder name, click Export and wait for completion. Open the output to check its duration and edges. For a PNG sequence, count the files and verify the first and last frame.
 
 > [!TIP]
-> An animated GIF has one transparent palette entry. A transparent MOV can keep intermediate opacity in the wings and tail. The preview backdrop helps inspect those edges and stays out of the file.
+> An animated GIF has one transparent palette entry. A transparent MOV or WebM can keep intermediate opacity in the wings and tail. The preview backdrop helps inspect those edges and stays out of the file.
 
 **Tool guides** · [Export an animation](../handbook/media-export.md#export-an-animation) · [Transparent video](../handbook/media-export.md#transparent-video) · [Animated GIF](../handbook/media-export.md#animated-gif) · [PNGs and image sequences](../handbook/media-export.md#pngs-and-image-sequences)
 

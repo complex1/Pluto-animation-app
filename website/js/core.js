@@ -76,11 +76,11 @@ function openDownload() {
     showDialog('compact-modal download-modal', `
         <img src="media/brand/icon.png" width="76" height="76" alt="">
         <h2 id="dialog-title">Pluto for Mac</h2>
-        <p>Preview 1.31.0 · 26.8 MB</p>
-        <p class="small">Shapes, Line Boil and timeline FPS editing require the newer source build linked below.</p>
+        <p>Preview 1.38.1 · 29.9 MB</p>
+        <p class="small">Import a folder of projects and keep neighboring poses visible in Transform.</p>
         <div class="requirement">${icon('laptop',21)}<strong>Apple silicon · macOS 26 or later</strong></div>
         <p class="small">This preview build is locally signed and hasn’t been notarized by Apple. macOS may block it. Download only from a source you trust.</p>
-        <a class="btn primary" href="downloads/Pluto-1.31.0-mac-arm64.zip" download>${icon('download')}Download ZIP</a>
+        <a class="btn primary" href="downloads/Pluto-1.38.1-mac-arm64.zip" download>${icon('download')}Download ZIP</a>
         <a class="small-link" href="downloads/SHA256SUMS" download>Download SHA-256 checksum</a>
         <p class="small">Unzip and move Pluto to Applications. Keep the Qt licenses. Some media tools require FFmpeg.</p>
         <p class="small">Includes <a href="licenses/qt/README.txt">Qt 6.12.1 under LGPLv3</a> · <a href="https://download.qt.io/archive/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz">Qt source</a></p>

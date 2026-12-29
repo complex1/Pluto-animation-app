@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 site = Path(__file__).resolve().parents[1]
 dist = site.parent / 'dist'
 dist.mkdir(exist_ok=True)
-name = 'Pluto-Website-1.31.0.zip'
+name = 'Pluto-Website-1.38.1.zip'
 files = [site / 'index.html']
 for folder in ['css', 'data', 'downloads', 'js', 'licenses', 'media']:
     files.extend(sorted(f for f in (site / folder).rglob('*') if f.is_file()

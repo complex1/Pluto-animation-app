@@ -7,33 +7,25 @@
 **A desktop 2D animation studio for frame-by-frame drawing, character rigs and motion graphics.**
 
 [![Desktop builds](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml/badge.svg)](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml)
-![Version](https://img.shields.io/badge/Pluto-1.31.0-875bed)
+![Version](https://img.shields.io/badge/Pluto-1.38.1-875bed)
 ![C++](https://img.shields.io/badge/C%2B%2B-20-5b68a4)
 ![Qt](https://img.shields.io/badge/Qt-6.5%2B-297650)
 
 [Website](https://complex1.github.io/Pluto-animation-app/) · [Handbook](docs/README.md) · [Pluto University](https://complex1.github.io/Pluto-animation-app/#/university) · [Sample projects](https://complex1.github.io/Pluto-animation-app/#/projects)
 
-[macOS](docs/SETUP.md#macos) · [Windows](docs/SETUP.md#windows) · [Linux](docs/SETUP.md#linux) · [Troubleshooting](docs/SETUP.md#troubleshooting)
+[Download for Apple silicon](https://complex1.github.io/Pluto-animation-app/downloads/Pluto-1.38.1-mac-arm64.zip) · [macOS](docs/SETUP.md#macos) · [Windows](docs/SETUP.md#windows) · [Linux](docs/SETUP.md#linux)
 
-<img src="website/media/ui/docs/p8.4/ik.webp" alt="Pluto animating a character on a mountain bridge with IK controls, layers and the timeline visible">
+<img src="docs/releases/1.38.1/onion-transform.png" alt="A paper plane in Transform on frame 8 of Between flights. The previous pose is red and the next pose is blue.">
 
 </div>
 
-## New in the source build
+## New in Pluto 1.38.1
 
-Pluto opens on [Home](docs/handbook/essentials.md#open-save-and-recover). Search **Recent** or browse **Projects**. Choose **Change folder…** to set where new projects go. In **Projects**, open a folder or create one with **New folder**, then choose **New project** to save your shot there. Click the Pluto logo or choose **File → Home** to return. **Back to editor** resumes your work.
+**Line up a pose without losing the frames around it.** Turn on [onion skin](docs/handbook/timeline.md#onion-skin), select a drawing and press **⌘/Ctrl + T**. The previous and next poses stay fixed while you move or resize the drawing. Use **Apply** or **Cancel** below the box. [See the Transform controls](docs/handbook/layers.md#pixel-transform).
 
-Press **Shift + S** or choose **Draw → Shapes**. Pick Line, Arc, Rectangle, Square, Ellipse, Circle, Triangle or Polygon. For an arc, drag between the endpoints, release and click where the curve should pass. Press **Esc** to cancel.
+**Bring your projects into one library.** In **Home → Settings**, choose a folder on your computer or an external drive. Then open **Projects → Import folder…** and pick your existing collection. Pluto copies the saved projects into your library, recreates their folders inside the app and skips unchanged projects on a repeat import. [See how to import, organize and back up a library](docs/Project-Library.md).
 
-[Shapes guide](docs/handbook/drawing.md#shapes) · [Download the editable Sunset study](https://complex1.github.io/Pluto-animation-app/downloads/Sunset.zip) · [Build the current source](docs/SETUP.md)
-
-![A three-point arc over the sun in the Sunset vector study](website/media/ui/docs/shapes/arc.webp)
-
-- Click [FPS on the timeline](docs/handbook/timeline.md#change-fps-and-keep-sound-in-sync) to retime a project and keep audio aligned.
-- Use [Line Boil](docs/handbook/effects.md#line-boil-pixelate-halftone-and-turbulence) on held drawings, or [merge and rasterize layers](docs/handbook/layers.md).
-- See the [HD and 4K drawing benchmarks](docs/STROKE_PERFORMANCE.md) for brush, onion skin and save performance. Projects above 2,048 distinct image tiles and reference images need the updated reader. Keep a copy before sharing with earlier builds.
-
-The **1.31.0 Mac preview** predates these changes. Build from `main` to use the new tools.
+![Pluto Home showing the Projects grid, a sequence folder and the Import folder button](docs/releases/1.38.1/projects.png)
 
 ## What you can make
 
@@ -48,39 +40,39 @@ The **1.31.0 Mac preview** predates these changes. Build from `main` to use the 
 
 ## Try Pluto
 
-[Watch the showreel](https://complex1.github.io/Pluto-animation-app/media/reel.mp4) or start with one of the 29 [editable projects](docs/README.md#sample-projects). Unzip a download, choose **Open project…** on Home or **File → Open folder** in the editor and select the entire `.celproj` folder. Save a working copy before experimenting.
+[Watch the showreel](https://complex1.github.io/Pluto-animation-app/media/reel.mp4) or start with one of the 29 [editable projects](docs/README.md#sample-projects). Unzip a download, choose **Home → Projects → Import copy…** and select the entire `.celproj` folder. Name your practice copy and choose its destination. **Open project…** opens the original in place.
 
 | [Golden hour](https://complex1.github.io/Pluto-animation-app/#/projects/golden-hour) | [Stride](https://complex1.github.io/Pluto-animation-app/#/projects/stride) | [Afterglow](https://complex1.github.io/Pluto-animation-app/#/projects/afterglow) |
 | --- | --- | --- |
 | ![Paper plane at sunset](website/media/projects/golden-hour.jpg) | ![Hiker on a mountain bridge](website/media/projects/stride.jpg) | ![Lantern over a river](website/media/projects/afterglow.jpg) |
 | [Draw your first glint](docs/university/animation.md#animate-your-first-glint) | [Build a two-bone rig](docs/university/rigging.md#draw-a-two-bone-arm-rig) | [Animate an effect](docs/handbook/effects.md) |
 
-The [artist handbook](docs/README.md) contains **81 tool guides** and **22 practical lessons**. Learn to [reuse symbols](docs/university/symbols.md), [edit exposures](docs/handbook/timeline.md) or [sync a sound to a frame](docs/university/audio.md#sync-a-sound-to-a-frame).
+The [artist handbook](docs/README.md) contains **82 tool guides** and **22 practical lessons**. Learn to [reuse symbols](docs/university/symbols.md), [edit exposures](docs/handbook/timeline.md) or [sync a sound to a frame](docs/university/audio.md#sync-a-sound-to-a-frame).
 
 ## Install and build
 
-**Mac preview** · [Download 1.31.0 for Apple silicon](https://complex1.github.io/Pluto-animation-app/downloads/Pluto-1.31.0-mac-arm64.zip) · [SHA-256 checksum](website/downloads/SHA256SUMS) · [Qt notices](website/licenses/qt/README.txt)
+**Mac preview** · [Download 1.38.1 for Apple silicon](https://complex1.github.io/Pluto-animation-app/downloads/Pluto-1.38.1-mac-arm64.zip) · [SHA-256 checksum](website/downloads/SHA256SUMS) · [Qt notices](website/licenses/qt/README.txt)
 
 The preview requires macOS 26 or later. It is locally signed and has not been notarized by Apple, so macOS may block it. It includes the Qt runtime. Install FFmpeg separately for movie workflows.
 
-Clone the repository and follow the instructions for your operating system. Building Pluto requires a C++20 compiler, CMake 3.22+, a Qt 6.5+ desktop kit and zlib. Include Qt Network on macOS and Linux.
+Clone the repository and follow the instructions for your operating system. Building Pluto requires a C++20 compiler, CMake 3.22+, a Qt 6.5+ desktop kit, zlib and SQLite 3.16+. Include Qt Network on macOS and Linux.
 
 ```sh
 git clone https://github.com/complex1/Pluto-animation-app.git
 cd Pluto-animation-app
 ```
 
-| Platform | How to run | Previously verified for 1.31.0 |
-| --- | --- | --- |
-| [macOS](docs/SETUP.md#macos) | Download the preview or build with Apple Clang | Apple silicon, macOS 26.5.1, Qt 6.12.1. All 134 tests passed at 1× and 2×. |
-| [Windows x64](docs/SETUP.md#windows) | Build with Visual Studio 2022, Qt MSVC and vcpkg | Windows Server 2022, MSVC 19.44, Qt 6.8.3. Editor built and four offscreen tests passed. |
-| [Linux x86-64](docs/SETUP.md#linux) | Build with GCC, Qt Widgets and zlib | Ubuntu 24.04, GCC 13.3, Qt 6.8.3. Editor built and four offscreen tests passed. |
+| Platform | Setup |
+| --- | --- |
+| [macOS](docs/SETUP.md#macos) | Download the preview for Apple silicon or build with Apple Clang. |
+| [Windows x64](docs/SETUP.md#windows) | Build with Visual Studio 2022, Qt MSVC and vcpkg. |
+| [Linux x86-64](docs/SETUP.md#linux) | Build with GCC, Qt Widgets, zlib and SQLite. |
 
-On Apple silicon, the current source passed 148 local tests, including three checks that use private input recordings. A second run at 2× display scale passed all 44 selected tests. [Desktop checks](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) cover motion, transforms, the brush picker, Shapes and inspector drawers. Windows and Linux use `ffplay` for audio preview. Native microphone capture is available on macOS only. Physical tablet, audio and display behavior on Windows and Linux still need hands-on testing.
+Pluto 1.38.1 passed all 164 tests at both 1× and 2× on Apple silicon. See the [Windows and Linux build results](https://github.com/complex1/Pluto-animation-app/actions/workflows/desktop.yml) and [platform limitations](docs/SETUP.md#platform-checks).
 
 ### Setup helper
 
-After [installing dependencies](docs/SETUP.md#what-to-install), run the included setup helper from the repository root. It builds the editor, runs two smoke tests and optionally extracts the sample projects into `dist/`. It skips existing project folders.
+After [installing dependencies](docs/SETUP.md#what-to-install), run the included setup helper from the repository root. It builds the editor, runs three smoke tests covering the editor, drawers and Home, and optionally extracts the sample projects into `dist/`. It skips existing project folders.
 
 ```sh
 # macOS or Linux
@@ -96,13 +88,17 @@ For a custom Qt installation, pass `--qt` followed by the desktop kit directory.
 
 ## Development
 
-For chat-driven editing, see [Connect Pluto to Codex](integration/codex/README.md). The source build adds a live canvas connection on macOS and Linux with frame previews, character rigs, symbols and native Undo. The packaged 1.31.0 download predates this feature.
+[Connect Pluto to Codex](integration/codex/README.md) on macOS or Linux to preview frames and edit rigs and symbols on the live canvas. Changes support native Undo.
 
 With [AI Character Preparation](integration/codex/README.md#ai-character-preparation), give Codex one full-body drawing to preview the cutouts and create an editable rig, seven expressions and twelve lip-sync poses in Pluto.
 
 The editor and compositor are in [src](src). [Tests](tests) run through CTest. [Tools](tools) include sample generators, media checks and performance probes. See [build and test instructions](docs/SETUP.md#testing) for the full suite.
 
 The [website source](website/README.md) uses HTML, CSS and JavaScript. Open `website/index.html` locally or use the [published site](https://complex1.github.io/Pluto-animation-app/). See [website maintenance](website/README.md#hosting) for checks and deployment.
+
+### Earlier releases
+
+[1.37 · Pen controls and palette](docs/P10.7-P10.11.md) · [1.36 · Canvas shortcuts](docs/P10.2-P10.6.md) · [1.35 · Timing and trimming](docs/P10.1.md) · [1.34 · Keyframes and export](docs/P10.md) · [1.32–1.33 · Artwork, PSD and brushes](docs/P9.md)
 
 ### Project and third-party terms
 

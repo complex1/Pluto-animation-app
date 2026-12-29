@@ -11,7 +11,7 @@
 - [Plant a foot with inverse kinematics](#plant-a-foot-with-inverse-kinematics) · Intermediate · 15 min
 - [Send a ripple down a scarf](#send-a-ripple-down-a-scarf) · Advanced · 16 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Draw a two-bone arm rig
 
@@ -134,7 +134,7 @@ On frame 72 choose IK and Near shin again. Drag the pink ring slightly upward an
 Play the step once with Space, then pause and inspect each contact frame. The foot should lift only during the swing. Undo the test lift if you want to preserve the original plant.
 
 > [!TIP]
-> One bone can belong to only one IK chain. Keep separate targets for the two legs and leave the shared hips outside both chains.
+> If both chains reach the hips, give the planted leg Priority 1. Scrub the shot to check the shared joints. Pinning an ancestor gives that pin control of its own tip.
 
 **Tool guides** · [Inverse kinematics](../handbook/rigging.md#inverse-kinematics) · [Animate bones](../handbook/rigging.md#animate-bones)
 
@@ -177,7 +177,7 @@ Switch to Move and select a vertex where the curve looks sharp. Nudge it with th
 ![Pluto editor · Polish the silhouette](../../website/media/ui/docs/p7.2/compact-mesh.webp)
 
 > [!TIP]
-> Replace grid rebuilds the topology and removes existing vertex keys. Save a separate copy before changing the grid on an animated mesh.
+> Try Replace grid with a slightly denser grid. Compare the original keyed points with the interpolated motion of new vertices. If the new grid exceeds the key budget, reduce its density.
 
 **Tool guides** · [Mesh deformation](../handbook/rigging.md#mesh-deformation) · [Motion and keyframes](../handbook/motion.md#motion-and-keyframes)
 

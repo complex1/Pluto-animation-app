@@ -27,7 +27,7 @@ Shortcut `K` · [Read online](https://complex1.github.io/Pluto-animation-app/#/d
 
 ### Build a first move
 
-Select a drawing that holds across at least 13 frames. Press K for Motion mode. Auto key and Anchor first start enabled.
+Select a drawing that holds across at least 13 frames. Press K for Motion mode. Turn on Auto key and Anchor first for this exercise. Traditional projects start with Auto key off.
 
 1. Go to frame 13 and drag inside the box. Pluto anchors the initial position on the layer’s first frame and records the new position at the playhead.
 2. Pull a white corner for uniform scale, a side handle for one axis or the top handle to rotate. Move the pivot to choose the center of rotation.
@@ -37,11 +37,18 @@ Select a drawing that holds across at least 13 frames. Press K for Motion mode. 
 
 Click the diamond beside one property or press Cmd/Ctrl+K to toggle that key at the playhead. Shift+K records a complete pose.
 
-1. With Auto key off, a property with no keys stays static. A lone key can be adjusted. Once two keys exist, edits still create or change a key at the playhead.
+1. With Auto key off, unkeyed properties stay static. Once opacity has a key, changing it writes at the playhead in both Layers and Motion. Other properties can adjust a lone key. The label under the values identifies which frame changes. Click it to edit an existing key on its own frame.
 2. Press Option/Alt+Left or Right to jump between keys. Double-click a property lane to insert a key.
 
+### Reuse a Bézier curve
+
+Select a segment between two keys. Choose Custom to edit the curve in the drawer. Drag a handle to change the timing. Overshoot lets the curve travel beyond the endpoints.
+
+1. Copy the curve, choose a different keyed property and open its Custom graph. Paste to apply the same timing. Motion, Effects, Bones, IK, Mesh, Morph and Puppet pins share this clipboard.
+2. For exact timing enter X1, Y1, X2 and Y2 under the graph. X controls time and Y controls progress. The handles update on the main screen. Use Undo to restore the prior segment.
+
 > [!TIP]
-> Motion mode clears the current pixel selection. If you need to move just one painted detail over time, put that detail on a separate scene layer first.
+> With a timeline group selected in Motion mode, double-click visible artwork on the canvas to select its child. Double-click again to descend through a nested group. Motion mode clears the current pixel selection. To move one part within a hold, select it in Layers → Artwork and press K.
 
 **Practice** · [Give a balloon a gentle dip](../university/animation.md#give-a-balloon-a-gentle-dip) · [Send a ripple down a scarf](../university/rigging.md#send-a-ripple-down-a-scarf)
 
@@ -69,6 +76,15 @@ Use the Keys menu to reverse or stretch a selection. An edit that would collide 
 1. Copy with Cmd/Ctrl+C. Move the playhead and paste with Cmd/Ctrl+V. Pasting replaces keys already at matching times.
 2. Use Backspace to remove selected keys. Check both ends of the move. A property with its final key removed becomes static.
 
+### Edit one property alongside the timeline
+
+Select the layer or artwork part and choose Motion → Property keyframes, or use the corresponding button above the timeline. The strip follows your current selection.
+
+1. Use the menu to select a property such as Opacity, an effect, a Puppet pin, a bone, an IK target, a mesh vertex or a path point. The list depends on the selected content. Create the initial target in its tool if needed.
+2. Click the strip to seek. Use the arrows to visit the previous or next key. Drag a diamond to an empty frame inside the exposure. Use the diamond button to add or remove a key.
+3. On a keyed frame choose Copy key, move to a destination and choose Paste key. Use the full timeline lanes for linked values that must move together.
+4. Choose the outgoing easing on the earlier key and use the curve icon to tune it. Available actions depend on the property. Symbol action cues and audio gain use their own timing rules.
+
 > [!TIP]
 > Changing the length of a drawing and retiming motion keys are separate edits. Enable Move keys with drawings when both should travel together.
 
@@ -89,12 +105,20 @@ Select a property with two different keys. The easing at a key describes its mov
 1. Try Sine for a gentle start and finish, Hold for an abrupt switch or Bounce for a settling movement.
 2. Set Step to 2 to hold intermediate values for two frames. The final key still lands on its exact frame.
 
+### Tune a preset
+
+Choose an easing preset on the earlier key in Motion, an animation inspector or the Property keyframes strip. Use the curve button where available. The parameters follow the preset.
+
+1. Set Strength from 0% for linear travel to 100% for the full preset. Hold, Linear and Custom use their own timing.
+2. Try Back for overshoot, Bounce for rebounds or Elastic for a spring. Adjust the amount from 0% to 300%. For Elastic, Period sets the length of each oscillation as a fraction of the interval. A smaller number gives more oscillations.
+3. Click Reset to restore the preset settings. The keys, frame step and custom Bézier handles stay in place. A curved position path shares the adjustment across X and Y.
+
 ### Draw the timing curve
 
-Press Shift+E. Time runs from left to right and progress increases upward.
+In Motion press Shift+E for the inline curve controls. Time runs from left to right and progress increases upward.
 
-1. Drag the curve handles or enter values. Make the start flatter to give the object more time to accelerate. Click the graph to scrub.
-2. Enable Allow overshoot to pass the endpoint where the property permits it. Copy curve and Paste curve reuse the timing across intervals of different lengths.
+1. Drag the curve handles or enter the X1, Y1, X2 and Y2 values. Make the start flatter to give the object more time to accelerate. Scrub the timeline to check the result.
+2. Enable Overshoot to pass the endpoint where the property permits it. Copy curve and Paste curve reuse the timing across intervals of different lengths.
 
 > [!TIP]
 > A Bézier motion path controls the route across the canvas. Use the easing curve to change the speed along that route.
@@ -116,7 +140,7 @@ Shortcut `K` · [Read online](https://complex1.github.io/Pluto-animation-app/#/d
 In Motion mode, key one position and move to a different position on a later frame. Set the playhead between those keys.
 
 1. Click Bézier path and check the interval shown in the control. Pluto pairs the X and Y keys at both ends.
-2. Drag the spatial handles to shape the departure and arrival. Check the gold dots along the route for the pivot’s path, including inherited movement.
+2. Drag the spatial handles to shape the departure and arrival. For an exact arc, click the sliders beside Bézier path and enter Out X and Out Y at the departure and In X and In Y at the arrival. These offsets are in pixels. Check the gold dots along the route for the pivot’s path, including inherited movement.
 
 ### Refine the motion
 
@@ -142,17 +166,17 @@ Shortcut `Shift + L` · [Read online](https://complex1.github.io/Pluto-animation
 
 ### Choose the interval
 
-Select an animated property and open Motion → Property loop. Choose the end key and the number of earlier keys to include.
+Select a motion property with at least two keys and press Shift+L or choose Motion → Property loop. In the drawer, set End to the final key frame and Keys to the number of earlier keys to include. Check the range and choose Apply.
 
 1. Try keys at frames 1, 4, 6 and 20. At frame 6, include one previous key. Frames 4, 5 and 6 repeat in order until the authored key at 20.
 2. Check the seam. The loop includes both endpoints, so matching endpoints can create an extra beat.
 
 ### Coordinate several properties
 
-Repeat together aligns the checked values to a shared range. Pluto samples missing boundary values and inserts keys there.
+Check additional motion properties in the drawer to align them to the same range. Pluto samples missing boundary values and inserts keys there.
 
 1. Add a later key to interrupt the loop on that property. Other properties keep repeating until their own next keys.
-2. Click Remove loop to keep the existing keys and stop the repetition.
+2. Click the trash icon for Remove loop to keep the existing keys and stop the repetition.
 
 > [!TIP]
 > L sets a temporary playback range. Shift+L changes animated values in your project and the resulting export.
@@ -206,7 +230,7 @@ Press Shift+C to add or select the camera. Use Camera → Camera guide to dim th
 
 ### Check the output
 
-Press J for a read-only camera preview. Play with Space and watch the edges for empty canvas. Press J again to return to drawing.
+Click the preview icon beside Camera in Motion to keep a live thumbnail visible while framing. The number on the guide shows magnification. Press J for a read-only camera preview. Play with Space and watch the edges for empty canvas. Press J again to return to drawing.
 
 1. Hide the camera guide with its eye if the overlay distracts you. Playback and export still follow the camera.
 2. Camera → Remove camera restores the original framing. On an expanded canvas that shot remains inside the larger drawing.
@@ -228,9 +252,9 @@ Shortcut `Shift + B` · [Read online](https://complex1.github.io/Pluto-animation
 
 ### Create and place
 
-Select a drawing layer or group and press Shift+B. Alternatively choose Symbols → New symbol for a blank source with its own canvas, timing and rate.
+Select a drawing layer, group or adjacent unlocked layers and press Shift+B. Choose Current exposure only to extract a single drawing for its original hold. Other drawings stay on the original row. Alternatively choose Symbols → New symbol for a blank source with its own canvas, timing and rate.
 
-1. Open Symbols → Symbol library with Cmd/Ctrl+L to add another placement. Each instance can have its own position, blending and clipping.
+1. Open Symbols → Symbol library with Cmd/Ctrl+L to add another placement. Each instance can have its own position, blending and clipping. Choose Pass through to blend the source layers with the artwork below. A spatial filter or painted source background can isolate the result.
 2. Press U on an instance or right-click its row in Pluto Live and choose Edit symbol. Press Cmd/Ctrl+Return to apply and move up one level. Linked placements update together.
 3. Use the breadcrumbs to return through a nested symbol. Saving inside a source applies open source changes to the project.
 

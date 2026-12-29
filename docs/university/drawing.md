@@ -12,7 +12,7 @@
 - [Sketch from a floating reference](#sketch-from-a-floating-reference) · Beginner · 7 min
 - [Draw a fisheye skyline](#draw-a-fisheye-skyline) · Intermediate · 12 min
 
-Extract your practice ZIP. In Pluto, use **File → Open folder** to select the whole `.celproj` folder and **File → Save as** to work on a copy.
+Extract your practice ZIP. In Pluto, use **Home → Projects → Import copy…** to select the whole `.celproj` folder. Choose a name and destination for your practice copy.
 
 ## Fit an orbit by hand
 

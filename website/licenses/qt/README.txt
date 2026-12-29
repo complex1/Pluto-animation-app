@@ -1,4 +1,4 @@
-PLUTO 1.31.0 FOR MACOS — QT RUNTIME NOTICE
+PLUTO 1.38.1 FOR MACOS — QT RUNTIME NOTICE
 
 This Apple silicon preview uses Qt Base 6.12.1, dynamically linked under
 the GNU Lesser General Public License, version 3 (LGPLv3).
@@ -16,18 +16,24 @@ without warranty as described in the accompanying licenses.
 
 INCLUDED RUNTIME
 
-In Pluto-1.31.0.app/Contents/Frameworks/
+In Pluto-1.38.1.app/Contents/Frameworks/
   QtCore.framework
   QtDBus.framework
   QtGui.framework
+  QtNetwork.framework
   QtWidgets.framework
 
-In Pluto-1.31.0.app/Contents/PlugIns/
-  platforms/libqcocoa.dylib
-  styles/libqmacstyle.dylib
+In Pluto-1.38.1.app/Contents/PlugIns/
   imageformats/libqgif.dylib
   imageformats/libqico.dylib
   imageformats/libqjpeg.dylib
+  networkinformation/libqapplenetworkinformation.dylib
+  platforms/libqcocoa.dylib
+  platforms/libqoffscreen.dylib
+  styles/libqmacstyle.dylib
+  tls/libqcertonlybackend.dylib
+  tls/libqopensslbackend.dylib
+  tls/libqsecuretransportbackend.dylib
 
 The application loads these libraries at runtime. The copy in this preview
 was deployed for macOS and signed locally. No Qt source patches were made
@@ -61,7 +67,7 @@ interface and support the CPU architecture used by this application.
 2. Prepare a shared macOS framework build of Qt Base with arm64 support.
    Start from the archive above to modify the same version. Use the
    release configuration with framework packaging and include Core, Gui,
-   Widgets, DBus and the listed plugins. Keep the frameworks and plugins
+   Widgets, Network, DBus and the listed plugins. Keep the frameworks and plugins
    from the same build. Qt's build and deployment guides are available at
 
    https://doc.qt.io/qt-6/macos-building.html
