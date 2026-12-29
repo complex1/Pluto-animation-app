@@ -96,6 +96,14 @@ RGB overlap(Blend mode,const RGB &b,const RGB &s) {
 }
 } // namespace
 
+QRgb brushBlendColor(QRgb backdrop,QRgb source,Blend mode,bool locked) {
+    if (mode==Blend::Normal || !qAlpha(backdrop)) return source;
+    auto mixed=overlap(mode,straight(backdrop),straight(source|0xff000000u));
+    double covered=locked ? 1. : qAlpha(backdrop)/255.;
+    auto channel=[&](int v,double m){return std::clamp(qRound(v*(1.-covered)+255*m*covered),0,255);};
+    return qRgb(channel(qRed(source),mixed[0]),channel(qGreen(source),mixed[1]),channel(qBlue(source),mixed[2]));
+}
+
 void blendImage(QImage &dest,const QImage &source,double opacity,Blend mode) {
     if (source.isNull() || !(opacity>0) || mode<Blend::Normal || mode>=Blend::Count) return;
     if (dest.isNull()) {

@@ -3,7 +3,7 @@
 #include <QColorTransform>
 
 namespace cel {
-enum class PaintMode { Front, Behind, Erase };
+enum class PaintMode { Front, Behind, Erase, Automatic };
 // Source-atop preserves even fractional destination alpha. Erase deliberately
 // ignores transparency lock while still honoring the selection.
 inline QRgb blended(QRgb dest, QRgb color, int alpha, PaintMode mode, bool locked, bool linear) {

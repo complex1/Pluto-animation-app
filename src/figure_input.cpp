@@ -1,5 +1,8 @@
 #include "canvas.h"
 #include "figure_paint.h"
+#include "ui_theme.h"
+#include <QHBoxLayout>
+#include <QPushButton>
 #include <QToolTip>
 #include <QScopeGuard>
 #include <algorithm>
@@ -13,6 +16,7 @@ bool Canvas::currentFigure() const {
 void Canvas::cancelFigure() {
     if (!figure) return;
     figureTexture.stop();
+    if (arcActions) arcActions->hide();
     if (bendingArc()) {
         setMouseTracking(motion || rulerMode || inspector);
         setAttribute(Qt::WA_TabletTracking,false);
@@ -20,6 +24,48 @@ void Canvas::cancelFigure() {
     figure.reset();
     if (previewChanged) previewChanged();
     update();
+}
+
+void Canvas::showArcActions() {
+    if (!bendingArc()) return;
+    if (!arcActions) {
+        arcActions=new QWidget(this);
+        arcActions->setObjectName("arcActions");
+        auto *row=new QHBoxLayout(arcActions);
+        row->setContentsMargins(0,0,0,0);
+        row->setSpacing(4);
+        auto button=[row](QString label){
+            auto *b=new QPushButton(label);
+            b->setObjectName("arc"+label);
+            b->setAccessibleName(label+" arc");
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setFixedSize(70,40);
+            b->setStyleSheet(ui::style("QPushButton{color:@text;background:@panel;border:1px solid @edge;border-radius:6px;padding:0;}"
+                "QPushButton#arcApply:enabled{color:@well;background:@accent;}QPushButton:disabled{color:@dim;}"));
+            row->addWidget(b);
+            return b;
+        };
+        connect(button("Back"),&QPushButton::clicked,this,[this]{
+            if (!bendingArc() || !currentFigure()) return cancelFigure();
+            auto &draft=*figure;
+            draft.bendSet=false;
+            draft.bend.reset();
+            draft.shape.path=figurePath(FigureKind::Arc,draft.start,draft.end);
+            previewFigure();
+            showArcActions();
+        });
+        connect(button("Cancel"),&QPushButton::clicked,this,&Canvas::cancelFigure);
+        connect(button("Apply"),&QPushButton::clicked,this,&Canvas::commitFigure);
+    }
+    arcActions->findChild<QPushButton *>("arcBack")->setEnabled(figure->bendSet);
+    arcActions->findChild<QPushButton *>("arcApply")->setEnabled(figure->bendSet);
+    arcActions->adjustSize();
+    const auto box=artworkTransform().map(figure->shape.path).boundingRect();
+    const int y=box.center().y()<height()*.5 ? height()-arcActions->height()-8 : 8;
+    arcActions->move(std::clamp(qRound(box.center().x())-arcActions->width()/2,4,
+        std::max(4,width()-arcActions->width()-4)),std::max(4,y));
+    arcActions->show();
+    arcActions->raise();
 }
 
 // A preview always starts from the saved pixels of this gesture. Neither
@@ -33,7 +79,7 @@ void Canvas::previewFigure(bool moving) {
     draft.error.clear();
     const auto &shape=draft.shape;
     if (shape.path.isEmpty() || (!shape.fill.alpha() && !shape.stroke.alpha())) return;
-    auto doc=s.project.doc;
+    auto doc=s.graphicDraft();
     auto &row=doc.layers[draft.target.row];
     if (row.vectorArt) {
         auto &shapes=row.vectorArt->shapes;
@@ -64,7 +110,7 @@ void Canvas::previewFigure(bool moving) {
         if (!paintFigure(art.pixels,shape,ink,draft.transforms,selection.mask,
                          row.alphaLocked || art.alphaLocked)) return;
     }
-    draft.preview=std::move(doc);
+    draft.preview=s.restoreGraphic(std::move(doc));
 }
 
 void Canvas::commitFigure() {
@@ -72,7 +118,7 @@ void Canvas::commitFigure() {
     if (figureTexture.isActive()) previewFigure();
     auto &draft=*figure;
     QString error=draft.error;
-    if (draft.preview && (!s.row().vectorArt || fitsStorage(*draft.preview,error))) {
+    if (draft.preview && (!s.graphicRow().vectorArt || fitsStorage(*draft.preview,error))) {
         if (!s.commit(std::move(*draft.preview),draft.target)) error="Cannot apply this shape.";
         else if (draft.ink.brush.active()) ++brushSequence;
     }
@@ -91,9 +137,9 @@ void Canvas::figureEvent(bool start,bool stop,bool pen,QPointF screen,Qt::Keyboa
         if (prepare) prepare();
         if (!traceImage.isNull()) return;
         QString reason;
-        if (s.row().vectorArt) {
-            if (!s.atSource() || stackLocked(s.project.doc.layers,s.target.row) ||
-                !stackVisible(s.project.doc.layers,s.target.row) || s.row().reveal.at(s.sourceFrame())<=0)
+        if (s.graphicRow().vectorArt) {
+            if (!s.atSource() || s.targetLocked() ||
+                !s.graphicVisible() || s.graphicRow().reveal.at(s.sourceFrame())<=0)
                 reason="Choose a visible, unlocked source frame to draw shapes.";
         } else reason=s.blocked();
         if (!reason.isEmpty()) {
@@ -115,7 +161,7 @@ void Canvas::figureEvent(bool start,bool stop,bool pen,QPointF screen,Qt::Keyboa
         ink.variant=brushSequence;
         ink.linearBlend=linearBlend;
         const auto style=closedFigure(figureKind) ? figureStyle : FigureStyle::Outline;
-        if (!s.row().vectorArt && style!=FigureStyle::Fill) ink.brush=brush;
+        if (!s.graphicRow().vectorArt && style!=FigureStyle::Fill) ink.brush=brush;
         draft.shape.stroke=style==FigureStyle::Fill ? QColor(Qt::transparent) : ink.color;
         draft.shape.width=style==FigureStyle::Fill ? 0 : ink.width;
         draft.shape.join=Qt::MiterJoin;
@@ -129,12 +175,24 @@ void Canvas::figureEvent(bool start,bool stop,bool pen,QPointF screen,Qt::Keyboa
     }
     if (draft.pressed && draft.pen!=pen) return;
     if (draft.placingBend) {
-        if (start) {draft.pressed=true;draft.pen=pen;}
+        const auto a=QLineF(view.map(draft.start),screen).length();
+        const auto b=QLineF(view.map(draft.end),screen).length();
+        if (start) {
+            draft.pressed=true;
+            draft.pen=pen;
+            draft.endpoint=std::min(a,b)<=14 ? (a<b?0:1) : -1;
+            update();
+        }
         if (stop && !draft.pressed) return;
-        draft.bend=local;
+        if (draft.endpoint>=0) {
+            auto &handle=draft.endpoint==0?draft.start:draft.end;
+            if (QLineF(local,draft.endpoint==0?draft.end:draft.start).length()>=1.) handle=local;
+        } else if (draft.pressed || (!draft.bendSet && std::min(a,b)>14)) draft.bend=local;
     } else {
         draft.end=local;
-        draft.constrain=mods.testFlag(Qt::ShiftModifier);
+        draft.constrain=mods.testFlag(Qt::ShiftModifier) ||
+            (figureAngleSnap && (figureKind==FigureKind::Line || figureKind==FigureKind::Arc)) ||
+            (figureRegular && (figureKind==FigureKind::Polygon || figureKind==FigureKind::Triangle));
     }
     const auto path=figurePath(figureKind,draft.start,draft.end,draft.bend,draft.constrain,figureSides);
     if (path!=draft.shape.path) {
@@ -142,11 +200,22 @@ void Canvas::figureEvent(bool start,bool stop,bool pen,QPointF screen,Qt::Keyboa
         previewFigure(!stop);
     }
     if (!stop) return;
+    if (draft.placingBend) {
+        if (draft.endpoint<0) draft.bendSet=true;
+        draft.endpoint=-1;
+        draft.pressed=false;
+        showArcActions();
+        update();
+        return;
+    }
     if (!draft.placingBend && figureKind==FigureKind::Arc && !path.isEmpty()) {
         draft.placingBend=true;
+        draft.end=path.currentPosition();
+        draft.constrain=false;
         draft.pressed=false;
         setMouseTracking(true);
         setAttribute(Qt::WA_TabletTracking);
+        showArcActions();
         update();
         return;
     }
@@ -167,14 +236,17 @@ void Canvas::paintFigureGuides(QPainter &p) const {
     p.setBrush(Qt::white);
     p.drawEllipse(a,4.5,4.5);
     p.drawEllipse(b,4.5,4.5);
-    if (draft.bend) {
-        p.setBrush(QColor("#84baff"));
-        p.drawEllipse(view.map(*draft.bend),5.,5.);
-    }
+    p.setBrush(QColor("#84baff"));
+    p.drawEllipse(draft.bend?view.map(*draft.bend):(a+b)*.5,5.,5.);
+    // Stay near the next point without chasing the hovering stylus. Hide as
+    // soon as the pen touches down so the arc is clear during adjustment.
+    if (draft.pressed) {p.restore();return;}
     p.setClipping(false);
-    const QString hint="Click to set the bend   ·   Esc to cancel";
-    const QRectF banner(0,0,p.fontMetrics().horizontalAdvance(hint)+24,28);
-    const auto box=banner.translated((width()-banner.width())/2,height()-42);
+    const QString hint=draft.bendSet ? "Move bend  ·  Apply to finish" : "Set bend  ·  Drag ends to adjust";
+    const qreal w=p.fontMetrics().horizontalAdvance(hint)+22.;
+    const auto mid=(a+b)*.5;
+    const QRectF box(std::clamp(mid.x()-w/2,6.,std::max(6.,width()-w-6.)),
+                     std::clamp(mid.y()<51 ? mid.y()+16 : mid.y()-44,6.,height()-34.),w,28);
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(19,23,30,225));
     p.drawRoundedRect(box,6,6);

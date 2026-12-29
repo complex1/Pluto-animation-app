@@ -189,6 +189,19 @@ void ReferenceOverlay::hideEvent(QHideEvent *event) {
     cancel();
 }
 
+QRectF ReferenceOverlay::edgeBar() const {
+    if (!editing || sampling || current<0 || current>=images.size() || width()<198 || height()<68) return {};
+    const auto &r=images.at(current);
+    if (!shown(r) || r.locked) return {};
+    const Frame f(r,size());
+    const auto box=f.view.mapRect(f.box);
+    const auto area=actionViewport ? actionViewport().intersected(rect()) : rect();
+    if (area.width()<198) return {};
+    const auto x=std::clamp(box.center().x()-94,area.left()+5.,area.right()-192.);
+    const auto y=box.bottom()+46<=height()?box.bottom()+12:box.top()-64;
+    return {x,std::clamp(y,5.,height()-35.),188,30};
+}
+
 void ReferenceOverlay::paintEvent(QPaintEvent *) {
     if (suppressed || size().isEmpty()) return;
     QPainter p(this);
@@ -223,12 +236,32 @@ void ReferenceOverlay::paintEvent(QPaintEvent *) {
         }
         p.restore();
     }
+    const auto bar=edgeBar();
+    if (!bar.isEmpty()) {
+        const int opacity=images.at(current).opacity;
+        p.translate(bar.topLeft());
+        p.setPen(QColor(ui::edge));p.setBrush(QColor(ui::panel));p.drawRoundedRect(QRectF(0,0,188,30),6,6);
+        p.setPen(QColor(ui::text));
+        auto font=p.font();font.setPixelSize(12);p.setFont(font);
+        p.drawText(QRect(0,0,48,30),Qt::AlignCenter,"Lock");
+        p.drawText(QRect(141,0,47,30),Qt::AlignCenter,QString::number(opacity)+"%");
+        p.setPen(QPen(QColor(ui::edge),3));p.drawLine(56,15,136,15);
+        p.setPen(QPen(handleColor,3));p.drawLine(QPointF(56,15),QPointF(56+opacity*.8,15));
+        p.setBrush(QColor(ui::text));p.drawEllipse(QPointF(56+opacity*.8,15),4,4);
+    }
 }
 
 bool ReferenceOverlay::begin(QPointF point,Qt::KeyboardModifiers mods,bool tablet) {
     // A click can interrupt trackpad momentum before the ScrollEnd event.
     if (gesture.action==Action::Zoom) apply(images.at(gesture.index),true);
     if (dragging()) return true;
+    const auto bar=edgeBar();
+    if (!bar.isEmpty() && bar.contains(point)) {
+        const auto kind=point.x()-bar.left()<48 ? Action::Lock : Action::Opacity;
+        gesture={kind,current,point,images.at(current),tablet};
+        if (kind==Action::Opacity) move(point,mods,tablet,false);
+        return true;
+    }
     for (int i=int(images.size())-1;i>=0;--i) {
         const auto &r=images.at(i);
         if (!shown(r) || (r.locked && !sampling)) continue;
@@ -244,7 +277,7 @@ bool ReferenceOverlay::begin(QPointF point,Qt::KeyboardModifiers mods,bool table
         } else if (current==i && f.atCorner(pt)) {
             action=Action::Scale;
         } else if (f.box.contains(pt)) {
-            action=mods.testFlag(Qt::AltModifier) ? Action::Pan : Action::Move;
+            action=(panInside || mods.testFlag(Qt::AltModifier)) ? Action::Pan : Action::Move;
         }
         if (action==Action::None) continue;
         gesture={action,i,point,r,tablet};
@@ -266,7 +299,7 @@ void ReferenceOverlay::apply(ReferenceImage value,bool final) {
     const int i=gesture.index;
     const auto &r=images.at(i);
     const bool changed=value.center!=r.center || value.size!=r.size || value.angle!=r.angle ||
-                       value.focus!=r.focus || value.zoom!=r.zoom;
+                       value.focus!=r.focus || value.zoom!=r.zoom || value.locked!=r.locked || value.opacity!=r.opacity;
     if (changed) {
         images[i]=value;
         gesture.changed=true;
@@ -308,7 +341,12 @@ bool ReferenceOverlay::move(QPointF point,Qt::KeyboardModifiers mods,bool tablet
     const Frame f(value,size());
     const QPointF start=gesture.start;
     const QPointF delta=point-start;
-    if (gesture.action==Action::Move) {
+    if (gesture.action==Action::Lock) {
+        if (!final) return true;
+        value.locked=edgeBar().contains(point) && point.x()<edgeBar().left()+48;
+    } else if (gesture.action==Action::Opacity) {
+        value.opacity=std::clamp(qRound((point.x()-edgeBar().left()-56)/.8),0,100);
+    } else if (gesture.action==Action::Move) {
         value.center=constrain(value.center+QPointF(delta.x()/width(),delta.y()/height()));
     } else if (gesture.action==Action::Scale) {
         const double distance=QLineF(start,f.pivot).length();

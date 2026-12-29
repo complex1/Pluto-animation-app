@@ -21,7 +21,7 @@ bool Canvas::commitTools(DrawingTools next) {
 }
 
 bool Canvas::curvedGuideStroke() const {
-    return guide.assist && guide.mode==GuideMode::Fisheye &&
+    return !freeStroke && guide.assist && guide.mode==GuideMode::Fisheye &&
         QLineF(snapOrigin,{guide.origin.x()*s.project.doc.size.width(),guide.origin.y()*s.project.doc.size.height()}).length()
         <=guide.radius*std::min(s.project.doc.size.width(),s.project.doc.size.height())+1.e-8;
 }
@@ -114,7 +114,7 @@ void Canvas::rulerEvent(bool start,bool stop,bool pen,QPointF point,Qt::Keyboard
     const auto &original=list[drag.index];
     Ruler current=original;
     const auto offset=stage-drag.start;
-    const bool shift=modifiers.testFlag(Qt::ShiftModifier);
+    const bool shift=angleSnapRuler || modifiers.testFlag(Qt::ShiftModifier);
     if (drag.handle==-1) {
         current.a+=offset;current.b+=offset;current.c+=offset;
     } else if (drag.handle==-2) {
@@ -146,6 +146,7 @@ void Canvas::paintRulers(QPainter &p) const {
     const auto &doc=s.project.doc;
     if (doc.rulers.isEmpty()) return;
     auto rulers=doc.rulers;
+    if (rulerPreview && activeRuler()>=0) rulers[activeRuler()]=*rulerPreview;
     if (rulerDrag && rulerDrag->index<rulers.size()) rulers[rulerDrag->index]=rulerDrag->current;
     drawRulers(p,rulers,doc.size,rulerMode?activeRuler():-1,rulerMode);
 }

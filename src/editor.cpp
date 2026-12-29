@@ -1,5 +1,16 @@
+#include "color_controls.h"
+#include "slider_style.h"
+#include "pen_text.h"
+#include "pen_value.h"
+#include "artwork_space.h"
+#include "editor_palette.h"
+#include "property_keys.h"
+#include "compatibility.h"
+#include "gif.h"
 #include "../tools/stroke_bench.h"
 #include "../tools/figure_study.h"
+#include "../tools/puppet_study.h"
+#include "live_puppet.h"
 #include "canvas.h"
 #ifdef PLUTO_CODEX_BRIDGE
 #include "codex_bridge.h"
@@ -10,11 +21,15 @@
 #include "navigator_map.h"
 #include "canvas_size.h"
 #include "ruler_bar.h"
+#include "guide_actions.h"
 #include "expand_canvas.h"
 #include "selection_panel.h"
+#include "selection_actions.h"
 #include "figure_panel.h"
 #include "brush_editor.h"
+#include "brush_context.h"
 #include "brush_picker.h"
+#include "vector_erase_bar.h"
 #include "inspector_drawer.h"
 #include "live_liquify.h"
 #include "live_transform.h"
@@ -40,8 +55,11 @@
 #include "export.h"
 #include "export_dialog.h"
 #include "psd_document.h"
+#include "psd_animation.h"
+#include "floating_color.h"
 #include "psd_dialog.h"
 #include "layers.h"
+#include "layer_bake.h"
 #include "hierarchy.h"
 #include "movie.h"
 #include "motion_panel.h"
@@ -53,7 +71,7 @@
 #include "live_gradient.h"
 #include "live_background.h"
 #include "live_title.h"
-#include "svg_import.h"
+#include "svg_preview.h"
 #include "record.h"
 #include "video.h"
 #include "symbols.h"
@@ -72,7 +90,8 @@
 
 using namespace cel;
 namespace {
-const QColor accent(ui::accent), ink(ui::text);
+const QColor &accent=ui::accentRole.color;
+const QColor &ink=ui::textRole.color;
 QStringList colors={"#26243C","#FDF8ED","#FF836D","#F6C66A","#71D5C4","#72B5FF","#AD93FF"};
 QString two(int n) {return QString::number(n).rightJustified(2,'0');}
 
@@ -107,7 +126,7 @@ public:
         const int n=int(buttons.size());
         const int gap=std::clamp((height()-18-36*n)/n,1,5);
         layout()->setSpacing(gap);
-        const int cap=std::clamp((height()-18-gap*n)/n,21,36);
+        const int cap=std::clamp((height()-18-gap*n)/n,20,36);
         for (auto *button:buttons) {
             if (!button->property("toolHeight").isValid())
                 button->setProperty("toolHeight",button->height());
@@ -159,9 +178,15 @@ public:
 // recovery identity, after the worker has verified and published the save.
 class BackupTask final : public QThread {
     const Document snapshot;
-    void run() override { saved=library.backup(snapshot,error); }
+    void run() override {
+        saved=library.backup(snapshot,error);
+        if (saved && !projectId.isEmpty() && interval>0)
+            library.keepVersion(snapshot,projectId,interval,retention,error);
+    }
 public:
     ProjectLibrary library;
+    QString projectId;
+    int interval=0,retention=5;
     const quint64 version;
     QString error;
     bool saved=false;
@@ -174,6 +199,26 @@ class Editor final : public QMainWindow {
     Session s;
 #ifdef PLUTO_CODEX_BRIDGE
     CodexBridge codex{s};
+    QPushButton *connectionBadge=nullptr;
+    QAction *connectionTarget=nullptr,*lastAction=nullptr,*disconnectCodex=nullptr;
+    QString lastEdit;
+    void syncConnection(const QString &change={}) {
+        if (!connectionBadge) return;
+        connectionBadge->setVisible(codex.running());
+        if (!codex.running()) {lastEdit.clear();return;}
+        const auto &doc=s.project.doc;
+        const auto scene=QString("%1 · %2").arg(doc.activeScene+1).arg(doc.sceneName);
+        if (!change.isEmpty())
+            lastEdit=QString("%1 · %2 · %3 · F%4").arg(QTime::currentTime().toString("HH:mm:ss"),change,
+                doc.sceneName).arg(s.target.frame+1);
+        const auto target=inSource()?QString("Paused · editing a symbol"):name()+" / "+scene;
+        const auto last=lastEdit.isEmpty()?QString("No Codex edits"):lastEdit;
+        connectionTarget->setText(target.left(96).replace("&","&&"));
+        lastAction->setText(last.left(96).replace("&","&&"));
+        connectionBadge->setText(inSource()?"Paused":QString("Codex · %1").arg(doc.activeScene+1));
+        connectionBadge->setToolTip(("Connected · "+target+"\n"+last+"\nClick for Disconnect").toHtmlEscaped());
+        connectionBadge->setAccessibleName("Codex connected · "+target+" · "+last);
+    }
 #endif
     struct SourceContext {
         Session session;
@@ -203,6 +248,7 @@ class Editor final : public QMainWindow {
     bool atHome() const {return home && !home->isHidden();}
     Canvas *canvas = new Canvas(s);
     Timeline *timeline = new Timeline(s.project.doc);
+    PropertyKeys *properties = new PropertyKeys(s);
     Layers *layers = new Layers(s);
     MotionPanel *motion = new MotionPanel(s);
     LiveEffects *live = new LiveEffects(s);
@@ -216,20 +262,29 @@ class Editor final : public QMainWindow {
     QPushButton *motionButton;
     QMenu *drawingMenu, *motionMenu;
     QWidget *drawingControls, *keyControls;
+    QPushButton *compactHold=nullptr,*timeSelect=nullptr;
+    QPushButton *holdPresets[3]{}, *holdExact{}, *reverseDrawings{}, *stretchDrawings{}, *clipStart{}, *clipDuration{}, *videoTime{}, *splitExposure{};
     QList<int> drawingSplit;
     QDockWidget *dock = new QDockWidget("Inspector", this);
     QScrollArea *tracks = new QScrollArea;
     QSplitter *splitter = new QSplitter(Qt::Vertical);
-    QPushButton *pen, *eraser, *picker, *hand, *undo, *redo, *play, *onion, *preview, *traceOut;
+    QPushButton *pen, *eraser, *smudge, *picker, *hand, *undo=nullptr, *redo=nullptr, *play, *onion, *preview, *traceOut;
     QPushButton *counter, *rate, *durationButton, *loopButton, *collapse, *swatch;
     QSlider *sizeSlider, *strength;
-    QSpinBox *sizeValue;
+    QSpinBox *sizeValue,*strengthValue,*smoothValue;
+    QPushButton *brushMore,*pickerDone;
+    Tool beforePicker=Tool::Pen;
+    Selection penTarget{};
+    quint64 penRevision=0;
     bool savedExpanded=false,savedTools=false,savedSpacing=false,savedReferences=false,showRulers=false;
     RulerBar *rulerBar=nullptr;
+    GuideActions *guideActions=nullptr;
     QPushButton *rulerTool=nullptr;
     QPushButton *scale;
-    QLabel *title, *status, *input, *values, *strengthLabel;
+    QLabel *title, *status, *input, *values;
     CanvasNotice *tip;
+    VectorEraseBar *eraseBar;
+    QLabel *smudgeMode;
     QWidget *top, *transport, *caption, *rail;
     using TimeMode = TimelineInputs::Mode;
     QStackedWidget *timeStack = new QStackedWidget;
@@ -245,9 +300,11 @@ class Editor final : public QMainWindow {
     QMenu *layoutMenu=nullptr;
     QPushButton *workspaceButton=nullptr;
     WorkspaceProfiles profiles;
+    bool applyingKeyPreferences=false;
     ShortcutMap shortcuts;
     WorkspacePanel *settingsPanel=nullptr;
     NavigatorPanel *navigator=nullptr;
+    QFrame *handBar=nullptr;
     std::unique_ptr<QSettings> preferences;
     QTimer flushPreferences;
     int beforeDockWidth=0;
@@ -258,17 +315,21 @@ class Editor final : public QMainWindow {
     QElapsedTimer clock;
     Loop loop;
     int first = 0, pausePosition = 0;
-    bool playingWithAudio=false;
+    bool playingWithAudio=false,reversePass=false;
     std::optional<quint64> backupVersion;
     BackupTask *pendingBackup=nullptr;
+    QThread *savedVersionTask=nullptr;
     bool focusedView = false, restoreDock = true, restoreTracks = true;
     ColorStudio *inks = nullptr;
+    FloatingColor *floatingColor=nullptr;
     LivePaths *paths = new LivePaths(s);
     LiveTitle *letters = new LiveTitle(s);
     LiveRig *bones = new LiveRig(s);
     LiveMesh *meshPanel = new LiveMesh(s);
     LiveLiquify *liquid = new LiveLiquify(s);
     LiveTransform *transform = new LiveTransform(s,*canvas);
+    LivePuppet *puppet=new LivePuppet(s,*canvas);
+    QPushButton *puppetTool=nullptr;
     HierarchyPanel *parentPanel = new HierarchyPanel(s);
     bool parentingFromMotion=false;
     LiveSpacing *spacing = new LiveSpacing(s);
@@ -293,6 +354,7 @@ class Editor final : public QMainWindow {
         if (page==meshPanel) return meshPanel;
         if (page==liquid) return liquid;
         if (page==transform) return transform;
+        if (page==puppet) return puppet;
         if (page==parentPanel) return parentPanel;
         if (page==spacing) return spacing;
         if (page==onions) return onions;
@@ -308,10 +370,12 @@ class Editor final : public QMainWindow {
     }
     bool inspectorKeys() const {
         const auto *p=activeInspector();
-        return (p==paths && paths->morphing()) || p==bones || p==meshPanel;
+        return (p==paths && paths->morphing()) || p==bones || p==meshPanel || (p==puppet && puppet->animating());
     }
     bool creativeOpen() const {return (masks && pages->currentWidget()==masks) || activeInspector() || pages->currentWidget()==references || (inks && pages->currentWidget()==inks);}
     BrushPicker *brushButton;
+    BrushOutput *brushOutput;
+    PressureTest *pressureTest;
     QPushButton *brushStudioButton,*wandTool;
     QPushButton *shapeToggle,*figureTool;
     FigurePanel *figurePanel;
@@ -320,6 +384,9 @@ class Editor final : public QMainWindow {
     QSlider *smooth,*fillThreshold;
     QSpinBox *fillThresholdValue;
     SelectionPanel *selectionPanel;
+    SelectionActions *selectionActions=nullptr;
+    FillPanel *fillPanel=nullptr;
+    bool fillExpanded=false;
     PickerPanel *pickerPanel;
     using Shape=SelectionOptions::Shape;
     Shape lastLasso=Shape::Freehand;
@@ -378,6 +445,7 @@ class Editor final : public QMainWindow {
     }
 
     void prepare() {
+        if (canvas->navigationHand) setHand(false);
         references->cancel();
         layers->cancel();
         canvas->cancelInspectorGesture();
@@ -387,7 +455,23 @@ class Editor final : public QMainWindow {
         scene();
     }
 
+    // Resolve pending pixels before reading a document to edit or changing
+    // any selection. Apply may replace the document. Stay must leave the
+    // original drawer, target and checked controls intact.
+    bool resolveTransform() {
+        if (activeInspector()!=transform || transform->resolvePreview()) return true;
+        refresh();
+        return false;
+    }
+
+    bool prepareChange() {
+        if (!resolveTransform()) return false;
+        prepare();
+        return true;
+    }
+
     void select(int row, int frame) {
+        if ((row!=s.target.row || frame!=s.target.frame) && !resolveTransform()) return;
         references->cancel();
         layers->cancel();
         canvas->cancelInspectorGesture();
@@ -416,14 +500,31 @@ class Editor final : public QMainWindow {
 
     void updateTransportLabels(int width) {
         const auto &doc=s.project.doc;
+        if (holdExact && !doc.layers.isEmpty() && s.target.row>=0 && s.target.row<doc.layers.size()) {
+            const auto selection=timeline->selectedDrawings();
+            const bool hold=selection.size()==1 && !timeline->soundSelected();
+            const bool multi=selection.size()>1 && !timeline->soundSelected();
+            const bool clip=timelineClip(doc,s.target.row).has_value() && !timeline->soundSelected();
+            const auto &ref=s.row().instance;
+            const auto *source=ref.time.isEmpty() ? nullptr : doc.symbol(ref.source);
+            for (auto *b:holdPresets) b->setVisible(hold && width>=1240);
+            holdExact->setVisible(hold && width>=1240);
+            compactHold->setVisible(hold && width<1240);
+            for (auto *b:{reverseDrawings,stretchDrawings}) b->setVisible(multi && width>=1170);
+            for (auto *b:{clipStart,clipDuration}) b->setVisible(clip && width>=1170);
+            videoTime->setVisible(source && source->video && width>=1000);
+            const auto warning=clip ? clipSplitWarning(doc,s.target.row,s.target.frame) : QString{};
+            splitExposure->setToolTip(warning.isEmpty() ? withKey(actions["Split hold"]->text(),"Split hold") : warning);
+        }
         const auto range=QString("%1–%2").arg(loop.first+1).arg(loop.last+1);
         const auto fps=QString("%1 fps").arg(doc.fps);
+        const auto mode=loop.mode==PreviewMode::Once ? "Once" : loop.mode==PreviewMode::Boomerang ? "Boomerang" : "Loop";
         const auto duration=QString::number(double(doc.length)/doc.fps,'f',2)+" s";
         // Keep the playhead and all five transport buttons visible on a
         // laptop, including when the counter has six digits on each side.
         const bool compact=width<890 || (width<970 && doc.length>=1000);
         loopButton->setText(compact ? QString{} : range);
-        loopButton->setToolTip(withKey("Loop range…","Loop range…")+"\n"+range);
+        loopButton->setToolTip(withKey("Loop range…","Loop range…")+"\n"+mode+"  ·  "+range);
         loopButton->setAccessibleDescription(range);
         rate->setText(fps);
         rate->setToolTip(withKey(inSource()?"Change symbol frame rate":"Change project frame rate","Project frame rate…")+
@@ -436,16 +537,17 @@ class Editor final : public QMainWindow {
         durationButton->setAccessibleDescription(duration);
     }
 
-    bool playRange(int start, int end) {
+    bool playRange(int start, int end,bool reverse=false) {
         const auto &doc = s.project.doc;
         if (!doc.hasSound(true)) return false;
         const auto from = frameSample(start, doc.fps);
-        player.playRange(doc, doc.fps, from, frameSample(end, doc.fps) - from, doc.symbols);
+        player.playRange(doc, doc.fps, from, frameSample(end, doc.fps) - from, doc.symbols,reverse);
         return true;
     }
 
     void togglePlayback() {
-        if (activeInspector()==transform || activeInspector()==parentPanel) leaveInspector();
+        if (!resolveTransform()) return;
+        if (activeInspector()==transform || (activeInspector()==puppet && !puppet->animating()) || activeInspector()==parentPanel) leaveInspector();
         references->cancel();
         closeTime();
         layers->cancel();
@@ -459,7 +561,9 @@ class Editor final : public QMainWindow {
         } else {
             pausePosition = s.target.frame;
             first = pausePosition;
-            if (first < loop.first || first > loop.last) first = loop.first;
+            reversePass=false;
+            if (first < loop.first || first > loop.last || (loop.mode==PreviewMode::Once && first==loop.last))
+                first = loop.first;
             s.select({s.target.row, first, s.target.art});
             canvas->playing = true;
             scrub.stop();
@@ -476,20 +580,32 @@ class Editor final : public QMainWindow {
     void tick() {
         const auto fps = s.project.doc.fps;
         const auto elapsed=clock.elapsed();
-        const auto step=silentPlayback(elapsed,fps,first,loop.first,loop.last);
-        int frame=step.frame;
+        const auto step=silentPlayback(elapsed,fps,first,loop.first,loop.last,loop.mode);
+        const auto finish=[this] {
+            stop();
+            presentFrame(loop.last);
+            refresh();
+        };
         if (!playingWithAudio) {
-            // Sleep until the next frame boundary, including after a late draw.
+            if (step.finished) return finish();
             timer.start(step.delayMs);
-        } else if (const auto played=player.positionSamples();played>=0) {
-            const auto sample=frameSample(first,fps)+played;
-            frame=std::min(loop.last,int(((sample+1)*fps-1)/SampleRate));
-        } else if (elapsed*fps/1000>loop.last-first) {
-            first=frame=loop.first;
-            playingWithAudio=playRange(first,loop.last+1);
-            clock.restart();
+            return presentFrame(step.frame);
         }
-        presentFrame(frame);
+        const auto played=player.positionSamples();
+        // Reverse only the inner frames so neither turn repeats an endpoint.
+        const int end=reversePass ? loop.last : loop.last+1;
+        const auto from=frameSample(first,fps),to=frameSample(end,fps);
+        const auto samples=played>=0 ? played : elapsed*SampleRate/1000;
+        if (samples<to-from) {
+            const auto sample=reversePass ? to-1-samples : from+samples;
+            return presentFrame(std::clamp(int(((sample+1)*fps-1)/SampleRate),first,end-1));
+        }
+        if (loop.mode==PreviewMode::Once) return finish();
+        reversePass=!reversePass && loop.mode==PreviewMode::Boomerang && loop.last-loop.first>1;
+        first=loop.first+int(reversePass);
+        playingWithAudio=playRange(first,reversePass ? loop.last : loop.last+1,reversePass);
+        clock.restart();
+        presentFrame(reversePass ? loop.last-1 : first);
     }
 
     void presentFrame(int frame) {
@@ -497,7 +613,9 @@ class Editor final : public QMainWindow {
         s.select({s.target.row, frame, s.target.art});
         updateCounter(frame);
         if (navigator) navigator->sync(true);
+        timeline->setArtworkFocus(s.childTarget() && (effectsOpen() || pages->currentWidget()==motion || !s.propertyMotion().tracks[Opacity].keys.isEmpty()) ? s.target.art : -1);
         timeline->sync(s.target.row, frame);
+        if (!properties->isHidden()) properties->sync();
         if (effectsOpen()) live->sync();
         else if (auto *panel=activeInspector()) panel->sync();
         else if (posesOpen()) poses->sync(editingMarkers());
@@ -506,7 +624,66 @@ class Editor final : public QMainWindow {
         canvas->update();
     }
 
+    void beginDrawerHistory() {
+        // Changing symbol workspaces can replace the Session without
+        // changing pages. In that case Qt emits no currentChanged signal.
+        if (s.toolHistory) return;
+        auto *panel=activeInspector();
+        if (pages->currentWidget()==motion || effectsOpen() || panel==paths || panel==letters ||
+            panel==liquid || panel==puppet || panel==bones || panel==meshPanel)
+            s.beginToolHistory(canvas->pixelSelection());
+    }
+
+    void syncDrawerTarget() {
+        if (pages->currentIndex()<=0) return;
+        const auto *art=s.artwork();
+        const QString row=s.row().name,paint=art?art->name:row;
+        const QString target=s.childTarget()?row+" › "+paint:row;
+        const auto tool=canvas->tool;
+        const QString brush=tool==Tool::Eraser?"Eraser":tool==Tool::Smudge?"Smudge":
+            tool==Tool::Fill?"Fill":tool==Tool::Figure?"Shape":"Brush";
+        const bool painting=canvas->drawingWithDrawer;
+        const QString scope=activeInspector()==transform || activeInspector()==puppet || activeInspector()==liquid ?
+            paint:target;
+        drawer->setTarget((painting?brush+" → "+paint+"  ·  ":"")+scope+"   F"+QString::number(s.target.frame+1),
+            drawerTitle()+" → "+scope+"\n"+brush+" → "+row+" › "+paint);
+    }
+
+    void syncHistory() {
+        const bool transforming=activeInspector()==transform && transform->active();
+        const bool warping=activeInspector()==puppet && puppet->active() && !puppet->animating();
+        const QString scope=transforming?"Transform step":warping?"Puppet pose":s.toolHistory?
+            drawerTitle()+" edit":"Project edit";
+        for(const auto *id:{"Undo","Redo"}) {
+            auto *b=id[0]=='U' ? undo : redo;
+            const auto label=withKey(QString(id)+" · "+scope,id);
+            actions[id]->setToolTip(label);
+            if (b) {b->setToolTip(label);b->setAccessibleName(label);}
+        }
+        actions["Undo"]->setEnabled(transforming ? transform->canUndo() :
+                                   warping ? puppet->canUndo() : !s.before.isEmpty());
+        actions["Redo"]->setEnabled(transforming ? transform->canRedo() :
+                                   warping ? puppet->canRedo() : !s.after.isEmpty());
+    }
+
     void history(bool back) {
+        if (activeInspector()==transform && transform->active()) {transform->history(back);return;}
+        if (activeInspector()==puppet && puppet->active() && !puppet->animating()) {puppet->history(back);return;}
+        if (s.toolHistory) {
+            // An unfinished gesture is itself the edit to cancel. Never also
+            // remove the last completed pin, slider or timeline adjustment.
+            if (timeline->cancelInteraction() || layers->cancel() || canvas->cancelMotion() ||
+                canvas->cancelInspectorGesture()) {
+                refresh();
+                return;
+            }
+            if (effectsOpen() && live->dragging()) {
+                canvas->cancelEffectDrag();
+                if (live->dragging()) live->cancel();
+                return;
+            }
+            if (back ? s.before.isEmpty() : s.after.isEmpty()) return;
+        }
         prepare();
         timeline->resetSelection();
         layers->clearSelection();
@@ -519,7 +696,7 @@ class Editor final : public QMainWindow {
             else if (fps!=doc.fps) {
                 if (length!=doc.length) retimeLoop({fps,doc.fps,length});
                 resetRatePreviews();
-            } else if (length != doc.length) loop = {0,doc.length-1,loop.returnToStart};
+            } else if (length != doc.length) loop = {0,doc.length-1,loop.returnToStart,loop.mode};
         }
         refresh();
         timeline->revealPlayhead();
@@ -532,13 +709,13 @@ class Editor final : public QMainWindow {
             return;
         }
         if (activeInspector()==spacing) {tip->setText("Finish the timing guide before editing drawings.");return;}
-        prepare();
+        if (!prepareChange()) return;
         if (!s.atSource()) { tip->setText(s.blocked()); return; }
         if (timeline->editSelected(action)) return;
         const int oldLength = s.project.doc.length;
         const bool changed = s.edit(action);
         if (oldLength != s.project.doc.length)
-            loop = {0, s.project.doc.length-1, loop.returnToStart};
+            loop = {0, s.project.doc.length-1, loop.returnToStart,loop.mode};
         refresh();
         if (!changed) {
             if (s.row().stack.group) tip->setText("Select a drawing inside the group.");
@@ -552,6 +729,7 @@ class Editor final : public QMainWindow {
 
     void resetSceneView() {
         canvas->releasePreviews();
+        timeline->resetThumbnails();
         onions->resetScene();
         sheet->resetScene();
         closeTime();
@@ -565,7 +743,7 @@ class Editor final : public QMainWindow {
         layers->clearSelection();
         canvas->clearSelection();
         canvas->fillOptions = {};
-        loop = {0, s.project.doc.length - 1, loop.returnToStart};
+        loop = {0, s.project.doc.length - 1, loop.returnToStart,loop.mode};
         tracks->horizontalScrollBar()->setValue(0);
         tracks->verticalScrollBar()->setValue(0);
     }
@@ -585,11 +763,12 @@ class Editor final : public QMainWindow {
     }
 
     void showPoses(bool on) {
+        if (!resolveTransform()) return;
         if (effectsOpen()) setMotion(false);
         prepare();
         if (on) {
             if (focusedView) toggleFocus();
-            if (!inSource() && s.row().instance.source.isEmpty() && !selectTimeTrack(s.target.frame,true))
+            if (!markersRequested && !inSource() && s.row().instance.source.isEmpty() && !selectTimeTrack(s.target.frame,true))
                 selectTimeTrack(s.target.frame,false);
             dock->show();
             tracks->show();
@@ -600,7 +779,7 @@ class Editor final : public QMainWindow {
     }
 
     void splitSymbol() {
-        prepare();
+        if (!prepareChange()) return;
         const auto result=symbolops::split(s);
         timeline->resetSelection();
         refresh();
@@ -652,7 +831,7 @@ class Editor final : public QMainWindow {
     }
 
     void switchScene(int index) {
-        prepare();
+        if (!prepareChange()) return;
         if (index != s.project.doc.activeScene && s.project.doc.switchScene(index)) {
             selectFirstTrack(0);
             resetSceneView();
@@ -662,10 +841,10 @@ class Editor final : public QMainWindow {
     }
 
     void resizeTimeline(int frames, bool continueHolds, int playhead = -1) {
-        prepare();
+        if (!prepareChange()) return;
         if (s.setLength(frames,continueHolds,playhead)) {
             timeline->resetSelection();
-            loop = {0,frames-1,loop.returnToStart};
+            loop = {0,frames-1,loop.returnToStart,loop.mode};
             refresh();
             timeline->revealPlayhead();
             canvas->setFocus();
@@ -724,7 +903,7 @@ class Editor final : public QMainWindow {
     }
 
     void applyRate(int fps,bool keepDuration) {
-        prepare();
+        if (!prepareChange()) return;
         const auto &doc=s.project.doc;
         if (fps==doc.fps) return;
         const FrameScale scale{doc.fps,fps,doc.length};
@@ -739,8 +918,17 @@ class Editor final : public QMainWindow {
             if (skipped.keys) what<<QString("%1 keyframe%2").arg(skipped.keys).arg(skipped.keys==1?"":"s");
             const auto warning=QString("At %1 fps, keeping the duration will remove %2 from the timeline. "
                 "Choose a higher rate to keep everything. Continue?").arg(fps).arg(what.join(" and "));
-            if (QMessageBox::warning(this,"Shorter timeline",warning,
-                                      QMessageBox::Ok|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Ok ||
+            QStringList affected;
+            for (const auto &scene:skipped.scenes)
+                affected<<QString("%1 · %2 → %3 frames · %4 drawings and %5 keys skipped")
+                    .arg(scene.name).arg(scene.before).arg(scene.after).arg(scene.drawings).arg(scene.keys);
+            QMessageBox report(QMessageBox::Warning,"Shorter timeline",warning,
+                               QMessageBox::Ok|QMessageBox::Cancel,this);
+            report.setTextFormat(Qt::PlainText);
+            report.setDefaultButton(QMessageBox::Cancel);
+            report.setInformativeText(affected.mid(0,4).join("\n"));
+            if (affected.size()>4) report.setDetailedText(affected.join("\n"));
+            if (report.exec()!=QMessageBox::Ok ||
                 version!=s.version || !timeCurrent()) return;
         }
         auto where=s.target;
@@ -754,6 +942,11 @@ class Editor final : public QMainWindow {
     }
 
     void connectTimeInputs() {
+        timeInputs->drawingRange=[this]() -> std::optional<QPair<int,int>> {
+            const auto block=DrawingBlock::capture(s.project.doc,timeline->selectedDrawings());
+            if (block.parts.isEmpty() || block.end>s.project.doc.length || timeline->soundSelected()) return {};
+            return QPair{block.first,block.end-1};
+        };
         timeInputs->playhead=[this]{return s.target.frame;};
         timeInputs->cancelRequested=[this]{closeTime();};
         timeInputs->accepted=[this](int value,bool holds) {
@@ -787,14 +980,14 @@ class Editor final : public QMainWindow {
         timeline->rangeChanged=[this](int first,int last){
             closeTime();
             prepare();
-            loop={first,last,loop.returnToStart};
+            loop={first,last,loop.returnToStart,loop.mode};
             refresh();
         };
     }
 
     enum class SceneEdit { Add, Duplicate, Rename, Earlier, Later, Remove, Duration };
     void editScene(SceneEdit action) {
-        prepare();
+        if (!prepareChange()) return;
         auto next = s.project.doc;
         auto selection = s.target;
         const int i = next.activeScene;
@@ -809,7 +1002,7 @@ class Editor final : public QMainWindow {
         } else {
             QString name = action == SceneEdit::Add ? QString("Scene %1").arg(next.sceneCount()+1) : next.sceneName;
             if (action == SceneEdit::Duplicate) name += " copy";
-            name = QInputDialog::getText(this, "Scene", "Scene name", QLineEdit::Normal, name).trimmed();
+            name = penPrompt(this, "Scene", "Scene name", QLineEdit::Normal, name).trimmed();
             if (name.isEmpty()) return;
             if (action == SceneEdit::Rename) {
                 if (next.sceneName == name) return;
@@ -828,15 +1021,15 @@ class Editor final : public QMainWindow {
 
     enum class GraphicEdit { Vector, Blank, Title, Import, Edit, Separate, Combine, Reveal, Morph };
     void graphic(GraphicEdit action,QString path={}) {
-        prepare();
+        if (!prepareChange()) return;
         QString error;
         if (action==GraphicEdit::Edit || action==GraphicEdit::Morph || action==GraphicEdit::Reveal) {
-            if (!s.row().graphic()) return;
-            if (action==GraphicEdit::Reveal || s.row().title) {
-                openInspector(letters);
+            if (!s.graphicRow().graphic() || s.targetLocked()) return;
+            if (action==GraphicEdit::Reveal || s.graphicRow().title) {
+                if (!openInspector(letters)) return;
                 letters->open(action==GraphicEdit::Reveal);
             } else {
-                openInspector(paths);
+                if (!openInspector(paths)) return;
                 paths->setInk(canvas->color);
                 paths->open(action==GraphicEdit::Morph);
             }
@@ -849,6 +1042,7 @@ class Editor final : public QMainWindow {
         else if (action==GraphicEdit::Combine) success=compactPaths(s,error);
         else {
             const auto page=s.project.doc.size;
+            bool splitSvg=false;
             Layer layer{0,"Vector",true,false,{}};
             if (action==GraphicEdit::Title) {
                 Title text;
@@ -866,22 +1060,26 @@ class Editor final : public QMainWindow {
                     if (path.isEmpty()) return;
                     const auto imported=importSvg(path,page,error);
                     if (!imported) return alert(error);
-                    if (!imported->warnings.isEmpty()) {
-                        QMessageBox report(QMessageBox::Information,"Import SVG",
-                            QString("%1 editable shapes. Some features need attention.").arg(imported->art.shapes.size()),
-                            QMessageBox::Ok|QMessageBox::Cancel,this);
-                        report.setInformativeText(imported->warnings.mid(0,6).join("\n"));
-                        report.setDetailedText(imported->warnings.join("\n"));
-                        report.button(QMessageBox::Ok)->setText("Import");
-                        if (report.exec()!=QMessageBox::Ok) return;
-                    }
+                    const auto choice=previewSvg(this,s,*imported);
+                    if (!choice) return;
+                    splitSvg=*choice;
                     art=imported->art;
                     layer.name=QFileInfo(path).completeBaseName();
                     if (layer.name.isEmpty()) layer.name="SVG";
                 }
                 layer.vectorArt=std::move(art);
             }
-            success=putGraphic(s,std::move(layer),false,error);
+            // Layer insertion belongs to project history. The next drawer
+            // starts with the new layer intact, even for Text → Text.
+            if (s.toolHistory) leaveInspector();
+            if (s.artworkScope) {
+                success=s.addArtworkContent(layer);
+                if (!success) error="Choose an unlocked drawing with room for another artwork layer.";
+            } else if (splitSvg) {
+                Session trial{s.project,s.target,{},{},{},{}};
+                if (putGraphic(trial,std::move(layer),false,error) && separatePaths(trial,error))
+                    success=s.commit(std::move(trial.project.doc),trial.target);
+            } else success=putGraphic(s,std::move(layer),false,error);
         }
         if (!error.isEmpty()) {tip->setText(error);return;}
         if (!success) return;
@@ -889,11 +1087,11 @@ class Editor final : public QMainWindow {
         layers->clearSelection();
         canvas->clearSelection();
         if (action==GraphicEdit::Vector) {
-            openInspector(paths);
+            if (!openInspector(paths)) return;
             paths->setInk(canvas->color);
             paths->open(false,true);
         } else if (action==GraphicEdit::Title) {
-            openInspector(letters);
+            if (!openInspector(letters)) return;
             letters->open(false,true);
         } else {
             chooseTool(Tool::Pen);
@@ -904,12 +1102,36 @@ class Editor final : public QMainWindow {
         timeline->revealSelectedRow();
     }
 
+    // The pin inspector borrows the property timeline and transport, while
+    // the canvas continues routing pointer gestures to the pin handles.
+    bool pinLanes=false;
+    void syncPinTimeline() {
+        const bool on=activeInspector()==puppet && puppet->animating();
+        if (pinLanes!=on) {
+            pinLanes=on;
+            if (!on) timeline->setPuppetFocus(-1,-1,-1,PositionX);
+            const bool keyView=on || canvas->motionMode();
+            timeline->setMotionMode(keyView);
+            drawingControls->setVisible(!keyView);
+            keyControls->setVisible(keyView);
+            drawingMenu->setEnabled(!keyView);
+            motionMenu->setEnabled(keyView);
+        }
+        if (on && !canvas->playing && s.drawing()) {
+            timeline->effectAnchorFirst=canvas->anchorFirst;
+            timeline->setPuppetFocus(s.drawing()->id,s.target.art,puppet->focusPin(),puppet->property());
+        }
+    }
+
     void focusEffect(int index,int param) {
         if (!effectsOpen()) return;
-        if (index<0 || index>=s.row().effects.size()) index=-1;
+        if (index<0 || index>=s.propertyEffects().size()) index=-1;
         timeline->effectAnchorFirst=canvas->anchorFirst;
         timeline->setEffectFocus(index<0 ? -2 : index,param);
         canvas->fx.index=index;
+        canvas->fx.property=param;
+        live->setPreviewQuality(canvas->effectDivisor);
+        canvas->fx.inspect=live->inspection();
         canvas->fx.comparison=live->compare();
         canvas->fx.draft=live->draft();
         canvas->fx.picking=live->picking();
@@ -927,6 +1149,8 @@ class Editor final : public QMainWindow {
             scene();
         };
         live->closeRequested=[this]{setMotion(returnToMotion);};
+        live->rasterizeRequested=[this]{layers->rasterizeEffects();};
+        live->resetAllOrigins=[this]{resetParallaxOrigin();};
         live->seek=[this](int frame){seek(frame);timeline->revealPlayhead();};
         live->chooseRow=[this](int row){timeline->resetSelection();select(row,s.target.frame);};
         live->notice=timeline->notice;
@@ -966,6 +1190,23 @@ class Editor final : public QMainWindow {
             canvas->updateCursor();
             canvas->update();
         };
+        live->inspectionChanged=[this](EffectInspection state){
+            if (!effectsOpen()) return;
+            canvas->fx.inspect=state;
+            canvas->update();
+        };
+        live->actualSize=[this]{canvas->setViewScale(1.);};
+        live->positionKeys=[this]{
+            if (!effectsOpen() || !prepareChange()) return;
+            setMotion(true);
+            const auto &tracks=s.propertyMotion().tracks;
+            const int channel=tracks[PositionX].keys.isEmpty() && !tracks[PositionY].keys.isEmpty()?PositionY:PositionX;
+            motion->setProperty(channel);
+            timeline->setProperty(channel);
+            timeline->revealPlayhead();
+            refresh();
+        };
+        canvas->returnToEffect=[this]{live->returnToEditing();};
         live->displayChanged=[this](int mode,bool draft){
             canvas->fx.comparison=mode;
             canvas->fx.draft=draft;
@@ -981,7 +1222,7 @@ class Editor final : public QMainWindow {
     }
 
     void effects(bool bake=false) {
-        prepare();
+        if (!prepareChange()) return;
         if (!bake) {
             if (effectsOpen()) {
                 if (focusedView || !dock->isVisible()) {
@@ -1030,7 +1271,7 @@ class Editor final : public QMainWindow {
     }
 
     void rig(RigPage page=RigPage::Setup,bool mesh=false) {
-        openInspector(mesh?static_cast<CanvasInspector *>(meshPanel):static_cast<CanvasInspector *>(bones));
+        if (!openInspector(mesh?static_cast<CanvasInspector *>(meshPanel):static_cast<CanvasInspector *>(bones))) return;
         if (mesh) meshPanel->open();
         else bones->open(page);
         refresh();
@@ -1040,6 +1281,7 @@ class Editor final : public QMainWindow {
 
     void toggleRulers(bool show) {
         if (show) {
+            if (!resolveTransform()) return;
             if (creativeOpen()) leaveInspector();
             if (focusedView) toggleFocus();
             chooseTool(Tool::Pen);
@@ -1053,7 +1295,7 @@ class Editor final : public QMainWindow {
     void syncKeyActions() {
         const bool keys=canvas->motionMode() || inspectorKeys();
         const bool writable=s.atSource() && !stackLocked(s.project.doc.layers,s.target.row)
-            && (!effectsOpen() || !s.row().effects.isEmpty());
+            && (!effectsOpen() || !s.propertyEffects().isEmpty());
         actions["Toggle property key"]->setEnabled(keys && writable);
         actions["Previous key"]->setEnabled(keys);
         actions["Next key"]->setEnabled(keys);
@@ -1071,11 +1313,13 @@ class Editor final : public QMainWindow {
         meshTool->setChecked(pages->currentWidget()==meshPanel);
         liquifyTool->setChecked(pages->currentWidget()==liquid);
         transformButton->setChecked(pages->currentWidget()==transform);
-        if (activeInspector()==transform || activeInspector()==parentPanel) {
-            for (auto *tool : {pen,eraser,hand,picker,selectTool,wandTool,fill,figureTool}) tool->setChecked(false);
+        if (puppetTool) puppetTool->setChecked(pages->currentWidget()==puppet);
+        if (activeInspector()==transform || activeInspector()==puppet || activeInspector()==parentPanel) {
+            for (auto *tool : {pen,eraser,smudge,hand,picker,selectTool,wandTool,fill,figureTool}) tool->setChecked(false);
         }
         morphButton->setChecked(pages->currentWidget()==paths && paths->morphing());
         revealButton->setChecked(pages->currentWidget()==letters && letters->revealing());
+        timeline->setRevealEditing(revealButton->isChecked() && !s.childTarget());
         layersTab->setEnabled(pages->currentIndex()!=0);
         transformTab->setChecked(pages->currentWidget()==transform);
         motionTab->setChecked(pages->currentWidget()==motion);
@@ -1102,13 +1346,13 @@ class Editor final : public QMainWindow {
         refresh();
     }
 
-    void openInspector(QWidget *page) {
-        prepare();
+    bool openInspector(QWidget *page) {
+        if (!prepareChange()) return false;
         if (focusedView) toggleFocus();
         if (canvas->motionMode()) setMotion(false);
         if (canvas->editingRulers()) canvas->setRulerMode(false);
         canvas->cameraPreview=false;
-        if (page!=liquid && page!=transform) canvas->restArtwork=false;
+        if (page!=liquid && page!=transform && page!=puppet) canvas->restArtwork=false;
         if (page==liquid || page==onions) canvas->tool=Tool::Pen;
         if (page==gradients || page==aids || (page==inks && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Pen && canvas->tool!=Tool::Figure))
             canvas->tool=Tool::Pen;
@@ -1117,24 +1361,25 @@ class Editor final : public QMainWindow {
             canvas->tool=Tool::Pen;
         }
         dock->show();
-        tracks->setVisible(profiles.current.timeline || page==sheet || page==onions || page==spacing);
+        tracks->setVisible(profiles.current.timeline || page==sheet || page==onions || page==spacing || page==puppet);
         pages->setCurrentWidget(page);
         canvas->setFocus();
+        return true;
     }
 
     void openReferences() {
-        openInspector(references);
+        if (!openInspector(references)) return;
         closeTime();
-        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
+        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Smudge && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
             canvas->tool=Tool::Pen;
         references->open();
         refresh();
     }
 
     void openSheet() {
-        openInspector(sheet);
+        if (!openInspector(sheet)) return;
         closeTime();
-        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
+        if (canvas->tool!=Tool::Pen && canvas->tool!=Tool::Eraser && canvas->tool!=Tool::Smudge && canvas->tool!=Tool::Fill && canvas->tool!=Tool::Figure)
             canvas->tool=Tool::Pen;
         const auto rows=drawingTracks(s.project.doc);
         if (!rows.contains(s.target.row) && !rows.isEmpty()) s.select({rows.first(),s.target.frame});
@@ -1146,7 +1391,7 @@ class Editor final : public QMainWindow {
     }
 
     void openOnions() {
-        openInspector(onions);
+        if (!openInspector(onions)) return;
         onions->open();
         refresh();
     }
@@ -1158,7 +1403,7 @@ class Editor final : public QMainWindow {
         const auto &p=doc.spacing.paths.at(index);
         if (p.points.isEmpty()) return;
         if (doc.layers.size()>=MaxLayers) {
-            tip->setText("This scene already has 32 layers.");
+            tip->setText("This scene already has 128 layers.");
             return;
         }
         // Snapshot the plan once. Revising a guide later must never retime,
@@ -1166,7 +1411,7 @@ class Editor final : public QMainWindow {
         Layer row{doc.nextId++,QString("Timing %1 · Ink").arg(index+1),true,false,{}};
         for (int i=0;i<p.points.size();++i) {
             const int end=i+1<p.points.size()?p.points.at(i+1).frame:p.last+1;
-            row.drawings.append(doc.blankDrawing(p.points.at(i).frame,end));
+            if (end>p.points[i].frame) row.drawings.append(doc.blankDrawing(p.points[i].frame,end));
         }
         doc.layers.prepend(std::move(row));
         const int initial=p.points.first().frame;
@@ -1186,25 +1431,27 @@ class Editor final : public QMainWindow {
     }
 
     void openSpacing(int path=-1,int point=-1) {
-        openInspector(spacing);
+        if (!openInspector(spacing)) return;
+        // Lay out the drawer before calculating the first guide hit or zoom.
+        centralWidget()->layout()->activate();
         spacing->open(path,point);
         refresh();
     }
 
     void symmetrySettings() {
-        openInspector(aids);
+        if (!openInspector(aids)) return;
         aids->open(true);
         refresh();
     }
 
     void guides(bool fisheye=false) {
-        openInspector(aids);
+        if (!openInspector(aids)) return;
         aids->open(false,fisheye);
         refresh();
     }
 
     void openGradient(int shape=-1) {
-        openInspector(gradients);
+        if (!openInspector(gradients)) return;
         gradients->open(shape);
         refresh();
     }
@@ -1556,7 +1803,8 @@ class Editor final : public QMainWindow {
         shape.gradient=g;
         layer.vectorArt=VectorArt{{shape}};
         QString error;
-        if (!putGraphic(s,std::move(layer),false,error)) {
+        const bool created=s.artworkScope?s.addArtworkContent(layer):putGraphic(s,std::move(layer),false,error);
+        if (!created) {
             tip->setText(error.isEmpty()?"Could not add this gradient layer.":error);
             return;
         }
@@ -1579,7 +1827,35 @@ class Editor final : public QMainWindow {
             }
             return area;
         };
-        for (CanvasInspector *panel:std::array<CanvasInspector *,13>{gradients,aids,background,letters,bones,meshPanel,paths,liquid,spacing,onions,sheet,transform,parentPanel}) {
+        for (CanvasInspector *tool:QList<CanvasInspector *>{puppet,letters,bones,paths,gradients})
+            tool->actionViewport=transform->actionViewport;
+        references->setActionViewport(transform->actionViewport);
+        transform->historyChanged=[this]{syncHistory();};
+        transform->reopen=[this]{transformPixelsOnCanvas();};
+        transform->animate=[this]{setMotion(true);};
+        puppet->historyChanged=[this]{syncHistory();};
+        puppet->chooseArtwork=[this](int index){
+            if (!puppet->animating() || !s.drawing() || index<0 ||
+                index>=s.drawing()->artwork.size() || index==s.target.art) return;
+            prepare();
+            timeline->resetSelection();
+            layers->clearSelection();
+            s.select({s.target.row,s.target.frame,index});
+            refresh();
+            canvas->setFocus();
+        };
+        puppet->modeChanged=[this]{refresh();};
+        puppet->focusChanged=[this]{syncPinTimeline();};
+        puppet->canvasPressed=[this]{timeline->resetSelection();};
+        puppet->autoKeyChanged=[this](bool on){
+            canvas->autoKey=on;
+            motion->setAutoKey(on);
+            live->setAutoKey(on);
+        };
+        timeline->puppetPropertySelected=[this](int pin,int channel){
+            if (puppet->animating()) puppet->focusProperty(pin,channel);
+        };
+        for (CanvasInspector *panel:std::array<CanvasInspector *,14>{gradients,aids,background,letters,bones,meshPanel,paths,liquid,spacing,onions,sheet,transform,puppet,parentPanel}) {
             pages->addWidget(panel);
             panel->prepare=[this] {
                 // A widget may already own the first sample of a gesture.
@@ -1691,6 +1967,12 @@ class Editor final : public QMainWindow {
                 canvas->onions.before.pinned>=0,canvas->onions.after.pinned>=0);
         };
         onions->controlsChanged=[this]{
+            auto &l=profiles.current;
+            if (preferences && (l.wrapOnions!=canvas->onions.wrap || l.linkOnions!=canvas->onions.linked)) {
+                l.wrapOnions=canvas->onions.wrap;
+                l.linkOnions=canvas->onions.linked;
+                saveWorkspace();
+            }
             onion->setChecked(canvas->onion);
             pen->setChecked(canvas->tool==Tool::Pen && onions->allowsDrawing());
         };
@@ -1700,6 +1982,7 @@ class Editor final : public QMainWindow {
             if (activeInspector()!=onions || !dock->isVisible()) openOnions();
             onions->pin(f);
         };
+        spacing->attach(canvas);
         spacing->repaintCanvas=[this]{canvas->update();};
         spacing->focusPath=[this](int path){timeline->setSpacingFocus(path,activeInspector()==spacing);};
         spacing->createDrawings=[this](int index){createTimedDrawings(index);};
@@ -1711,9 +1994,26 @@ class Editor final : public QMainWindow {
         liquid->canEditAt=[this](QPointF point){return canvas->canEditPixels(point);};
         liquid->artworkTransform=[this]{return canvas->artworkTransform();};
         liquid->repaintCanvas=[this]{if (activeInspector()==liquid) canvas->update();};
+        background->backdropChanged=[this](int choice){canvas->previewBackdrop=choice;canvas->update();};
         letters->history=[this](bool back){history(back);};
         paths->gradientRequested=[this](int shape){openGradient(shape);};
+        paths->propertyRequested=letters->propertyRequested=[this](QString name){
+            if (properties->isHidden()) actions["Property keyframes"]->trigger();
+            properties->sync();
+            properties->findChild<QComboBox *>("propertyTarget")->setCurrentText(name);
+        };
+        gradients->setLibrary(inks);
         gradients->createLayer=[this]{addGradientLayer();};
+        inks->applyGradient=[this](const Gradient &g,bool pair){
+            const auto &row=s.graphicRow();
+            if (!row.vectorArt || row.vectorArt->shapes.isEmpty() || !openInspector(gradients)) {
+                tip->setText("Choose a vector path to apply a gradient.");
+                return;
+            }
+            gradients->open();
+            if (!gradients->useGradient(g,pair)) tip->setText("Choose a visible, unlocked vector path.");
+            refresh();
+        };
         pages->addWidget(references);
         references->changed=[this]{refresh();};
         references->closeRequested=[this]{leaveInspector();};
@@ -1744,9 +2044,17 @@ class Editor final : public QMainWindow {
             if (pages->currentIndex()!=0) layers->cancel();
             canvas->drawingWithDrawer=false;
             canvas->setInspector(activeInspector());
+            spacing->showBar(activeInspector()==spacing && !canvas->playing && !canvas->cameraPreview);
+            // A live tool owns both Undo and Redo until its drawer closes.
+            // Transform previews have a private pose stack until Apply.
+            s.endToolHistory();
+            beginDrawerHistory();
             if (activeInspector()!=liquid) liquid->closeTool();
             if (activeInspector()!=transform) transform->closeTool();
+            if (activeInspector()!=puppet) puppet->closeTool();
+            syncPinTimeline();
             if (activeInspector()!=parentPanel) parentPanel->closeTool();
+            syncHistory();
             syncInspectorTabs();
             placeDrawer();
         });
@@ -1754,7 +2062,7 @@ class Editor final : public QMainWindow {
 
     void toggleMasks() {
         if (pages->currentWidget()==masks) {leaveInspector();return;}
-        openInspector(masks);
+        if (!openInspector(masks)) return;
         refresh();
     }
 
@@ -1767,6 +2075,7 @@ class Editor final : public QMainWindow {
         if (page==meshPanel) return "Mesh";
         if (page==live) return "Effects";
         if (page==transform) return "Transform";
+        if (page==puppet) return "Puppet Warp";
         if (page==parentPanel) return "Hierarchy";
         if (page==liquid) return "Liquify";
         if (page==onions) return "Onion skin";
@@ -1785,14 +2094,17 @@ class Editor final : public QMainWindow {
         if (atHome()) return;
         if (!dockBody || !stageRow || !centralWidget() || !isVisible()) return;
         const bool left=dockWidgetArea(dock)==Qt::LeftDockWidgetArea;
-        dockBody->setDirection(left ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight);
+        const auto direction=left ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight;
+        dockBody->setDirection(direction);
+        setPenSide(this,left);
+        if (selectionActions) static_cast<QHBoxLayout *>(selectionActions->layout())->setDirection(direction);
+        if (handBar) static_cast<QHBoxLayout *>(handBar->layout())->setDirection(direction);
         const bool open=pages->currentIndex()>0 && dock->isVisible() && !focusedView;
-        // Opening a drawer preserves the current zoom, pan and hit coordinates.
-        // A pinned drawer reserves space, leaving every canvas handle reachable.
+        // Reserve space for manipulation handles even in a temporary drawer.
         const int available=centralWidget()->width()-(rail->isHidden() ? 0 : rail->width());
         const int w=std::clamp(available/3,300,334);
         const bool sameEdge=!rail->isHidden() && (left!=profiles.current.toolsRight);
-        const int inset=open && (drawer->pinned() || sameEdge) ?
+        const int inset=open && (drawer->pinned() || sameEdge || activeInspector()==spacing || activeInspector()==transform || activeInspector()==meshPanel || activeInspector()==puppet || pages->currentWidget()==motion) ?
                         std::min(w,std::max(0,available-canvas->minimumWidth())) : 0;
         const QMargins margins(left?inset:0,0,left?0:inset,0);
         if (margins!=stageRow->contentsMargins()) stageRow->setContentsMargins(margins);
@@ -1801,6 +2113,7 @@ class Editor final : public QMainWindow {
             const int y=canvas->mapTo(this,QPoint()).y();
             drawer->setGeometry(x,y,w,canvas->height());
             drawer->setTitle(drawerTitle());
+            syncDrawerTarget();
             drawer->raise();
             if (settingsPanel && settingsPanel->isVisible()) settingsPanel->raise();
         }
@@ -1814,8 +2127,8 @@ class Editor final : public QMainWindow {
         tabs->setFixedWidth(42);
         tabs->setStyleSheet(ui::style("QWidget#inspectorTabs{background:@bg;border-left:1px solid @line;border-right:1px solid @line;}"));
         auto *row=new QVBoxLayout(tabs);
-        row->setContentsMargins(4,8,4,8);
-        row->setSpacing(4);
+        row->setContentsMargins(4,6,4,6);
+        row->setSpacing(3);
         auto tab=[this,row](QString action,Glyph glyph,QString name) {
             auto *a=actions[action];
             auto *b=button(row,{},withKey(action,action));
@@ -1829,7 +2142,9 @@ class Editor final : public QMainWindow {
             connect(b,&QPushButton::clicked,this,[this,b,a](bool on){
                 // Clicking the active tab closes the drawer, including tabs
                 // whose menu commands normally switch sub-tools or add content.
-                if (!on) leaveInspector();
+                if (!on && b->objectName()=="inspectorTransform" && activeInspector()==transform)
+                    transformPixelsOnCanvas();
+                else if (!on) leaveInspector();
                 else a->trigger();
                 syncInspectorTabs();
                 if (b==fxButton) b->setChecked(effectsOpen());
@@ -1843,6 +2158,12 @@ class Editor final : public QMainWindow {
             row->addSpacing(2);row->addWidget(line);row->addSpacing(2);
         };
         transformTab=tab("Transform pixels…",Glyph::Transform,"inspectorTransform");
+        transformTab->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(transformTab,&QPushButton::customContextMenuRequested,this,[this](QPoint pos){
+            QMenu menu;
+            for (auto id:{"Transform pixels…","Puppet Warp…","Liquify…"}) menu.addAction(actions[id]);
+            menu.exec(transformTab->mapToGlobal(pos));
+        });
         boneTool=tab("Set up bones…",Glyph::Bones,"boneTool");
         boneTool->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(boneTool,&QPushButton::customContextMenuRequested,this,[this](QPoint pos){
@@ -1852,10 +2173,12 @@ class Editor final : public QMainWindow {
             menu.exec(boneTool->mapToGlobal(pos));
         });
         fxButton=tab("Layer effects…",Glyph::Effects,"liveFxButton");
+        puppetTool=tab("Puppet Warp…",Glyph::Pin,"puppetTool");
         fxButton->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(fxButton,&QPushButton::customContextMenuRequested,this,[this](QPoint pos){
             QMenu menu;
             menu.addAction(actions["Bypass effects preview"]);
+            menu.addAction(actions["Rasterize effects"]);
             menu.addAction(actions["Bake frame to pixels"]);
             menu.exec(fxButton->mapToGlobal(pos));
         });
@@ -1877,17 +2200,17 @@ class Editor final : public QMainWindow {
         onionTab=tab("Onion settings…",Glyph::Onion,"inspectorOnion");
         sheetTab=tab("Exposure sheet",Glyph::Sheet,"inspectorSheet");
         row->addStretch();
-        layersTab=button(row,{},"Drawing tools and layers",[this]{leaveInspector();});
+        layersTab=button(row,{},"Drawing tools and layers",[this]{if (resolveTransform()) leaveInspector();});
         layersTab->setObjectName("inspectorLayers");
         iconButton(layersTab,Glyph::Layers,"Return to drawing and layers",34);
         dockBody->addWidget(tabs);
     }
 
     void addMedia(bool recording,QString path={}) {
-        prepare();
+        if (!prepareChange()) return;
         const int before=s.project.doc.length;
         if (recording ? recordDialog(this,s) : videoDialog(this,s,path)) {
-            if (before!=s.project.doc.length) loop={0,s.project.doc.length-1,loop.returnToStart};
+            if (before!=s.project.doc.length) loop={0,s.project.doc.length-1,loop.returnToStart,loop.mode};
             canvas->clearSelection();
             timeline->resetSelection();
             layers->clearSelection();
@@ -1897,7 +2220,7 @@ class Editor final : public QMainWindow {
     }
 
     void mediaFlag(bool guide) {
-        prepare();
+        if (!prepareChange()) return;
         auto next=s.project.doc;
         auto &row=next.layers[s.target.row];
         if (stackLocked(next.layers,s.target.row)) return alert("Unlock the layer before changing playback.");
@@ -1907,11 +2230,11 @@ class Editor final : public QMainWindow {
         refresh();
     }
 
-    void audioEdit(bool add) {
-        prepare();
+    void audioEdit(bool add,int preferred=-1) {
+        if (!prepareChange()) return;
         auto next = s.project.doc;
         const int frame = s.target.frame;
-        if (add ? importSound(this, next, frame) : editSound(this, next, frame)) {
+        if (add ? importSound(this, next, frame) : editSound(this, next, frame,preferred)) {
             QString error;
             if (!fitsStorage(next, error)) return alert(error);
             if (!s.commit(std::move(next), s.target)) alert("Could not apply the audio edits.");
@@ -1920,13 +2243,13 @@ class Editor final : public QMainWindow {
     }
 
     void importFrames() {
-        prepare();
+        if (!prepareChange()) return;
         auto next = s.project.doc;
         if (importSequence(this, next, s.target.frame)) {
             const int oldLength = s.project.doc.length;
             if (!s.commit(std::move(next), {0, s.target.frame, 0})) alert("Could not import this sequence.");
             if (oldLength != s.project.doc.length) {
-                loop = {0,s.project.doc.length-1,loop.returnToStart};
+                loop = {0,s.project.doc.length-1,loop.returnToStart,loop.mode};
                 timeline->resetSelection();
                 layers->clearSelection();
                 canvas->clearSelection();
@@ -1937,12 +2260,12 @@ class Editor final : public QMainWindow {
 
     bool editableLayer(bool row) const {
         if (!s.atSource() || s.row().special() || s.row().stack.group || stackLocked(s.project.doc.layers,s.target.row)) return false;
-        return row || (s.artwork() && !s.artwork()->stack.group &&
+        return row || (s.artwork() && !s.artwork()->stack.group && !s.artwork()->special() &&
                        !stackLocked(s.drawing()->artwork,s.target.art));
     }
 
     void toggleAlpha(bool row) {
-        prepare();
+        if (!prepareChange()) return;
         if (!editableLayer(row)) return;
         auto next = s.project.doc;
         auto &layer = next.layers[s.target.row];
@@ -1962,21 +2285,21 @@ class Editor final : public QMainWindow {
         canvas->setFocus();
     }
 
-    void extendCanvas() {
-        prepare();
+    void extendCanvas(bool crop=false) {
+        if (!prepareChange()) return;
         if (inSource()) return;
-        const auto extra=chooseCanvasExtension(this,s.project.doc,s.target.frame);
+        const auto extra=chooseCanvasExtension(this,s.project.doc,s.target.frame,crop);
         if (!extra) return;
         auto next=s.project.doc;
         QString error;
-        if (!expandCanvas(next,*extra,error)) return alert(error);
-        if (!s.commit(std::move(next),s.target)) return alert("Could not extend this canvas.");
+        if (!(crop ? cropCanvas(next,*extra,error) : expandCanvas(next,*extra,error))) return alert(error);
+        if (!s.commit(std::move(next),s.target)) return alert("Could not resize this canvas.");
         resetCanvasView();
         refresh();
     }
 
     void selectCamera() {
-        prepare();
+        if (!prepareChange()) return;
         const auto &doc = s.project.doc;
         int row = doc.cameraRow();
         if (row<0) {
@@ -2006,15 +2329,18 @@ class Editor final : public QMainWindow {
     }
 
     void resetParallaxOrigin() {
-        prepare();
+        if (!prepareChange()) return;
         auto next=s.project.doc;
         const int frame=s.target.frame;
         if (next.cameraRow()<0) return;
+        QStringList impacted;
         int changed=0;
         for (int i=0;i<next.layers.size();++i) {
             if (stackLocked(next.layers,i)) continue;
             const int local=layerFrame(next,i,frame);
-            for (auto &fx:next.layers[i].effects) {
+            auto reset=[&](Effects &effects,const QString &target) {
+              const int prior=changed;
+              for (auto &fx:effects) {
                 if (fx.type!=Fx::Parallax) continue;
                 auto &track=fx.params[1];
                 if (track.keys.isEmpty()) {
@@ -2028,24 +2354,77 @@ class Editor final : public QMainWindow {
                     track.keys.insert(local,key);
                 }
                 ++changed;
+              }
+              if (changed!=prior) impacted.append(target);
+            };
+            auto &row=next.layers[i];
+            reset(row.effects,row.name);
+            const int exposure=row.indexAt(local);
+            if (exposure>=0) {
+                auto &parts=row.drawings[exposure].artwork;
+                for (int part=0;part<parts.size();++part)
+                    if (!stackLocked(parts,part)) reset(parts[part].effects,row.name+" / "+parts[part].name);
             }
         }
         if (!changed) {tip->setText("No unlocked parallax origins to change at this frame.");return;}
         QString error;
         if (!next.valid() || !fitsStorage(next,error)) return alert(error.isEmpty() ? "Too many effect keys." : error);
+        // Scrub the exact proposed composite. Don't move the timeline or
+        // temporarily install the proposed origins for comparison.
+        const auto version=s.version;
+        QMenu menu(this);
+        menu.setObjectName("parallaxReview");
+        auto *preview=new QWidgetAction(&menu);
+        auto *panel=new QWidget;
+        auto *layout=new QVBoxLayout(panel);
+        layout->addWidget(new QLabel(QString("Set %1 unlocked origins at frame %2").arg(changed).arg(frame+1)));
+        auto *names=new QListWidget;
+        names->addItems(impacted);
+        names->setMaximumHeight(88);
+        names->setSelectionMode(QAbstractItemView::NoSelection);
+        layout->addWidget(names);
+        auto *caption=new QLabel;
+        auto *compare=new QLabel;
+        auto *scrub=new QSlider(Qt::Horizontal);
+        scrub->setAccessibleName("Preview camera pan");
+        scrub->setRange(0,next.extent()-1);
+        scrub->setValue(frame);
+        scrub->setTracking(false);
+        auto showAt=[&](int f) {
+            const QSize size=next.outputSize().scaled(184,138,Qt::KeepAspectRatio).expandedTo({1,1});
+            QPixmap pair(2*size.width()+4,size.height());
+            pair.fill(QColor("#24262a"));
+            QPainter painter(&pair);
+            painter.drawImage(0,0,s.project.doc.imageAtSize(f,size));
+            painter.drawImage(size.width()+4,0,next.imageAtSize(f,size));
+            painter.end();
+            caption->setText(QString("Camera · frame %1     Before  /  After").arg(f+1));
+            compare->setPixmap(pair);
+        };
+        layout->addWidget(caption);
+        layout->addWidget(compare);
+        layout->addWidget(scrub);
+        connect(scrub,&QSlider::valueChanged,&menu,showAt);
+        showAt(frame);
+        preview->setDefaultWidget(panel);
+        menu.addAction(preview);
+        auto *cancel=menu.addAction("Cancel");
+        auto *apply=menu.addAction("Set all listed origins");
+        menu.setDefaultAction(cancel);
+        if (menu.exec(QCursor::pos())!=apply || s.version!=version || s.target.frame!=frame) return;
         if (!s.commit(std::move(next),s.target)) return;
         refresh();
         tip->setText(QString("Set %1 parallax origin(s) at frame %2.").arg(changed).arg(frame+1));
     }
 
     void toggleGuide() {
-        prepare();
+        if (!prepareChange()) return;
         const int camera = s.project.doc.cameraRow();
         if (camera>=0) rowToggle(camera,false);
     }
 
     void removeCamera() {
-        prepare();
+        if (!prepareChange()) return;
         const auto row = s.project.doc.cameraRow();
         if (row<0 || s.project.doc.layers[row].locked) return;
         auto next = s.project.doc;
@@ -2058,7 +2437,7 @@ class Editor final : public QMainWindow {
     }
 
     void previewCamera() {
-        prepare();
+        if (!prepareChange()) return;
         if (s.project.doc.cameraRow()<0 && !s.project.doc.expanded()) return;
         canvas->cameraPreview = !canvas->cameraPreview;
         canvas->setFocus();
@@ -2067,7 +2446,7 @@ class Editor final : public QMainWindow {
 
     bool inSource() const { return !parents.empty(); }
     bool editingMarkers() const {
-        return inSource() && (markersRequested || s.row().instance.source.isEmpty());
+        return markersRequested || (inSource() && s.row().instance.source.isEmpty());
     }
     bool unsaved() const {
         return s.dirty() || std::any_of(parents.cbegin(),parents.cend(),
@@ -2102,22 +2481,26 @@ class Editor final : public QMainWindow {
             b->setStyleSheet(ui::style("QPushButton{color:@onSelected;background:@selected;}"));
         }
         const auto &name=s.project.doc.name;
-        sourceName->setText(fontMetrics().elidedText(name,Qt::ElideRight,155));
-        sourceName->setToolTip(name);
+        const int placements=symbolops::uses(parents.back().session.project.doc,parents.back().source);
+        const QString links=QString(" · %1 linked").arg(placements);
+        sourceName->setText(fontMetrics().elidedText(name,Qt::ElideRight,114)+links);
+        sourceName->setToolTip(name+links+" placements in this workspace. Nested symbols keep their own links.");
         contextButton->setEnabled(!canvas->context.isNull());
         contextButton->setChecked(canvas->showContext && !canvas->context.isNull());
     }
 
     void enterSource(const QString &id) {
         if (id.isEmpty()) return;
-        prepare();
+        if (!prepareChange()) return;
         const auto &doc=s.project.doc;
         const auto *source=doc.symbol(id);
         if (!source) return;
         auto content=symbolops::workspace(doc,*source);
         const int t=layerFrame(doc,s.target.row,s.target.frame);
-        const bool placed=s.row().instance.source==id;
-        const int local=placed ? symbolFrame(*source,s.row().instance,t,doc.fps) : -1;
+        const bool child=s.childTarget() && s.artwork()->instance.source==id;
+        const auto &instance=child?s.artwork()->instance:s.row().instance;
+        const bool placed=instance.source==id;
+        const int local=placed ? symbolFrame(*source,instance,t,doc.fps) : -1;
         const int frame=std::max(0,local);
         auto view=canvas->viewState();
         canvas->context={};
@@ -2125,10 +2508,12 @@ class Editor final : public QMainWindow {
             // The active instance is omitted from the frozen reference.
             // Project the enclosing artwork back into the source's space.
             auto parent=doc;
-            parent.layers[s.target.row].visible=false;
+            if (child) s.propertyArt(parent).visible=false;
+            else parent.layers[s.target.row].visible=false;
+            const auto space=child?artworkSpace(doc,s.target.row,*s.drawing(),s.target.art,t,s.target.frame):QTransform{};
             const auto center=QTransform::fromTranslate((doc.size.width()-source->size.width())*.5,
                                                      (doc.size.height()-source->size.height())*.5);
-            const auto matrix=content.cameraFrame(local).inverted()*center*
+            const auto matrix=content.cameraFrame(local).inverted()*center*space*
                               worldTransform(doc,doc.size,s.target.row,s.target.frame);
             bool ok=false;
             canvas->contextToStage=matrix.inverted(&ok);
@@ -2146,6 +2531,7 @@ class Editor final : public QMainWindow {
         const bool showMarkers=posesOpen() || !content.markers.isEmpty();
         // A symbol workspace has its own version sequence.
         finishPendingBackup();
+        s.endToolHistory();
         parents.push_back({std::move(s),id,loop,timeline->zoom(),motion->property(),
             tracks->horizontalScrollBar()->value(),tracks->verticalScrollBar()->value(),
             canvas->motionMode(),posesOpen(),markersRequested,std::move(view)});
@@ -2160,6 +2546,7 @@ class Editor final : public QMainWindow {
         setMotion(animated);
         pages->setCurrentIndex(animated ? 1 : 0);
         if (showMarkers) showPoses(true);
+        beginDrawerHistory();
         breadcrumbs();
         canvas->setFocus();
         refresh();
@@ -2175,7 +2562,7 @@ class Editor final : public QMainWindow {
 
     bool leaveSource(bool apply) {
         if (!inSource()) return true;
-        prepare();
+        if (!prepareChange()) return false;
         auto &prior=parents.back();
         if (s.dirty() && apply) {
             QString error;
@@ -2204,6 +2591,7 @@ class Editor final : public QMainWindow {
         motion->setProperty(saved.property);
         timeline->setProperty(saved.property);
         canvas->restoreView(saved.view);
+        beginDrawerHistory();
         breadcrumbs();
         backupVersion.reset();
         if (!unsaved()) library.clearBackup();
@@ -2216,7 +2604,7 @@ class Editor final : public QMainWindow {
     }
 
     void groupPlayback(bool wrap) {
-        prepare();
+        if (!prepareChange()) return;
         const auto ids=wrap ? timeline->selectedDrawings() : QSet<int>{};
         if (wrap && ids.isEmpty()) {
             tip->setText("Select the drawings to repeat first.");
@@ -2233,27 +2621,44 @@ class Editor final : public QMainWindow {
 
     void assets() {
         if (inSource()) return;
-        prepare();
+        if (!prepareChange()) return;
         timeline->resetSelection();
         layers->clearSelection();
         const int previousLength=s.project.doc.length;
         const auto version=s.version;
-        const auto id=assetDialog(this,s);
-        if (previousLength!=s.project.doc.length) loop={0,s.project.doc.length-1,loop.returnToStart};
+        AssetLocation location;
+        const auto id=assetDialog(this,s,&location);
+        if (previousLength!=s.project.doc.length) loop={0,s.project.doc.length-1,loop.returnToStart,loop.mode};
         if (s.version!=version) {
             canvas->clearSelection();
             if (!s.row().instance.source.isEmpty()) setMotion(true);
         }
         refresh();
         if (!id.isEmpty()) enterSource(id);
+        else if (location.scene>=0 || !location.source.isEmpty()) {
+            if (!location.source.isEmpty()) enterSource(location.source);
+            else if (location.scene!=s.project.doc.activeScene) switchScene(location.scene);
+            setMotion(false);
+            s.select(location.target);
+            refresh();
+            if (location.sound>=0) timeline->focusSound(location.sound);
+            timeline->revealSelectedRow();
+            timeline->revealPlayhead();
+        }
     }
 
     void symbols(SymbolAction action) {
-        prepare();
+        if (action==SymbolAction::Edit && s.childTarget() && !s.artwork()->instance.source.isEmpty()) {
+            const QString id=s.artwork()->instance.source;
+            enterSource(id);
+            return;
+        }
+        const auto rows=layers->selectedRows();
+        if (!prepareChange()) return;
         timeline->resetSelection();
         layers->clearSelection();
         const auto version = s.version;
-        const auto id = symbolDialog(this,s,action);
+        const auto id = symbolDialog(this,s,action,rows);
         if (s.version!=version && !s.row().instance.source.isEmpty()) {
             canvas->clearSelection();
             canvas->cameraPreview = false;
@@ -2279,22 +2684,24 @@ class Editor final : public QMainWindow {
         actions["Reference only"]->setEnabled(canChange && media);
         actions["Reference only"]->setChecked(s.row().referenceOnly);
         for (const auto &key : {"New project…","Open project…","Open folder…","Open demo",
-                                "Extend canvas…","Rename scene…","Project assets…"})
+                                "Extend canvas…","Crop canvas…","Rename scene…","Project assets…","Project information…"})
             actions[key]->setEnabled(!editing);
         actions["New transform layer…"]->setEnabled(doc.layers.size()<MaxLayers);
         actions["Select parent"]->setEnabled(transformParent(doc,s.target.row)>=0);
         actions["New scene…"]->setEnabled(!editing && doc.sceneCount()<MaxScenes);
         actions["Duplicate scene…"]->setEnabled(!editing && doc.sceneCount()<MaxScenes);
-        actions["Convert to symbol…"]->setEnabled(!s.row().special() || s.row().graphic());
-        const bool fxAllowed=canChange && !stackGuide(s.row());
-        actions["Layer effects…"]->setEnabled(effectsOpen() || fxAllowed || !s.row().effects.isEmpty());
-        actions["Bake frame to pixels"]->setEnabled(fxAllowed && !s.row().effects.isEmpty());
+        actions["Convert to symbol…"]->setEnabled(!s.row().special() || s.row().graphic() || layers->selectedRows().size()>1);
+        const bool fxAllowed=canChange && !stackGuide(s.row()) && !s.targetLocked();
+        actions["Layer effects…"]->setEnabled(effectsOpen() || fxAllowed || !s.propertyEffects().isEmpty());
+        actions["Rasterize effects"]->setEnabled(fxAllowed && !s.propertyEffects().isEmpty() &&
+                                                 layerops::rasterizeEffectsWarning(s).isEmpty());
+        actions["Bake frame to pixels"]->setEnabled(fxAllowed && !s.artworkScope && !s.propertyEffects().isEmpty());
         actions["Bypass effects preview"]->setChecked(canvas->bypassEffects);
         fxButton->setChecked(effectsOpen());
-        fxButton->setToolTip(withKey(QString("Layer effects  ·  %1").arg(s.row().effects.size()),"Layer effects…")+
+        fxButton->setToolTip(withKey(QString("Layer effects  ·  %1").arg(s.propertyEffects().size()),"Layer effects…")+
             "\nRight-click for preview and baking");
         fxButton->setIcon(workspaceIcon(Glyph::Effects,canvas->bypassEffects ? QColor(ui::playhead) :
-            s.row().effects.isEmpty() ? ink : accent));
+            s.propertyEffects().isEmpty() ? ink : accent));
         const int owner=rigOwner(doc,s.target.row);
         const bool canRig=!stackGuide(s.row()) && !stackLocked(doc.layers,owner>=0 ? owner : s.target.row);
         actions["Set up bones…"]->setEnabled(canRig);
@@ -2309,23 +2716,29 @@ class Editor final : public QMainWindow {
         meshButton->setVisible(bool(s.row().mesh));
         actions["Enable symmetry"]->setChecked(canvas->symmetry.enabled);
         actions["Erase whole paths"]->setChecked(canvas->wholePathEraser);
+        actions["Trim to intersections"]->setChecked(canvas->trimEraser);
         actions["Show guides"]->setChecked(canvas->guide.visible);
         actions["Drawing assist"]->setChecked(canvas->guide.assist);
-        const bool graphic=s.row().graphic();
+        const auto &graphicRow=s.graphicRow();
+        const bool graphic=graphicRow.graphic();
+        const bool nestedSymbol=s.childTarget() && !s.artwork()->instance.source.isEmpty();
         for (const auto key : {"New vector layer","Draw paths…","New text…","Import SVG…"})
-            actions[key]->setEnabled(doc.layers.size()<MaxLayers);
-        actions["Edit graphic…"]->setEnabled(graphic && canChange);
-        actions["Animate reveal…"]->setEnabled(graphic && canChange);
-        actions["Morph paths…"]->setEnabled(canChange && s.row().vectorArt && !s.row().vectorArt->shapes.isEmpty());
-        morphButton->setVisible(bool(s.row().vectorArt));
+            actions[key]->setEnabled(s.artworkScope ? canChange && (!s.drawing() || s.drawing()->artwork.size()<MaxLayers)
+                                                   : doc.layers.size()<MaxLayers);
+        actions["Edit graphic…"]->setEnabled(graphic && !s.targetLocked());
+        actions["Animate reveal…"]->setEnabled(graphic && !s.targetLocked());
+        actions["Morph paths…"]->setEnabled(!s.targetLocked() && graphicRow.vectorArt && !graphicRow.vectorArt->shapes.isEmpty());
+        morphButton->setVisible(bool(graphicRow.vectorArt));
         actions["Separate paths"]->setEnabled(canChange && s.row().vectorArt && s.row().vectorArt->shapes.size()>1);
         actions["Combine paths"]->setEnabled(canChange && s.row().stack.group);
         editGraphicButton->setVisible(graphic);
-        editGraphicButton->setToolTip(withKey(s.row().title ? "Edit text" : "Edit paths","Edit graphic…"));
+        editGraphicButton->setToolTip(withKey(graphicRow.title ? "Edit text" : "Edit paths","Edit graphic…"));
         editGraphicButton->setAccessibleName(editGraphicButton->toolTip());
         revealButton->setVisible(graphic);
         for (const auto &key : {"Edit source","Instance settings…","Make independent…"})
             actions[key]->setEnabled(instance);
+        actions["Edit source"]->setEnabled(instance || nestedSymbol);
+        actions["Make independent…"]->setEnabled((instance || nestedSymbol) && !s.targetLocked());
         actions["Apply and return"]->setEnabled(editing);
         actions["Discard source edits"]->setEnabled(editing);
         actions["Remove camera"]->setEnabled(camera>=0 && !doc.layers[camera].locked);
@@ -2346,10 +2759,10 @@ class Editor final : public QMainWindow {
         originalFrame->setVisible(original>=0 && original!=s.target.frame && layerFrame(doc,s.target.row,original)==original);
         originalFrame->setToolTip(QString("Edit original frame %1").arg(original+1));
         originalFrame->setAccessibleName(originalFrame->toolTip());
-        editSourceButton->setVisible(instance && !posesOpen());
+        editSourceButton->setVisible((instance || nestedSymbol) && !posesOpen());
         actions["Pose picker"]->setEnabled(editing || posesOpen() || !doc.symbols.isEmpty());
         actions["Pose picker"]->setChecked(posesOpen());
-        actions["Add frame marker…"]->setEnabled(editing && doc.markers.size()<MaxMarkers);
+        actions["Add frame marker…"]->setEnabled(doc.markers.size()<MaxMarkers && s.target.frame<doc.length);
         poseButton->setVisible(editing || instance || posesOpen());
         poseButton->setIcon(workspaceIcon(editingMarkers() ? Glyph::Marker : Glyph::Poses));
         poseButton->setToolTip(withKey(editingMarkers() ? "Frame markers" : "Pose picker","Pose picker"));
@@ -2400,24 +2813,35 @@ class Editor final : public QMainWindow {
         const bool animate = canvas->motionMode();
         motionButton->setChecked(animate && !effectsOpen());
         actions["Motion mode"]->setChecked(animate && !effectsOpen());
-        actions["Custom easing…"]->setEnabled(!effectsOpen());
-        actions["Property loop…"]->setEnabled(!effectsOpen());
+        const bool keyView=animate || puppet->animating();
+        actions["Custom easing…"]->setEnabled(!effectsOpen() && !puppet->animating());
+        actions["Property loop…"]->setEnabled(!effectsOpen() && !puppet->animating());
         for (const auto &key : {"Add drawing", "Duplicate drawing", "Extend drawing", "Split hold",
                                 "Clear artwork", "Delete drawing", "Invert selection"})
-            actions[key]->setEnabled(!animate && s.atSource() && !s.row().special());
+            actions[key]->setEnabled(!keyView && s.atSource() && !s.row().special());
         const bool symbol=!s.row().instance.source.isEmpty();
-        actions["Split hold"]->setText(symbol ? "Split symbol" : "Split hold");
-        if (symbol) actions["Split hold"]->setEnabled(s.atSource() && !stackLocked(doc.layers,s.target.row));
+        const bool clip=timelineClip(doc,s.target.row).has_value();
+        const bool sound=timeline->soundSelected();
+        actions["Split hold"]->setText(sound ? "Split sound" : clip ? (s.row().title ? "Split text" : "Split video") :
+            symbol ? "Split symbol" : "Split hold");
+        if (symbol || clip) actions["Split hold"]->setEnabled(s.atSource() && !stackLocked(doc.layers,s.target.row));
         for (const auto &key : {"Copy keys", "Paste keys", "Delete keys"})
-            actions[key]->setEnabled(animate);
+            actions[key]->setEnabled(keyView);
         const bool unlocked = s.atSource() && !stackLocked(doc.layers,s.target.row)
-            && (!effectsOpen() || !s.row().effects.isEmpty());
-        actions["Key pose"]->setEnabled(animate && unlocked);
+            && (!effectsOpen() || !s.propertyEffects().isEmpty());
+        actions["Key pose"]->setEnabled(keyView && unlocked);
         syncKeyActions();
         if (editingStudio()) {
             for (const auto &key:{"Add drawing","Duplicate drawing","Extend drawing","Split hold",
                  "Clear artwork","Delete drawing","Invert selection"}) actions[key]->setEnabled(false);
         }
+        actions["Delete drawing"]->setText(sound ? "Remove audio clip" : "Delete drawing");
+        if (sound) {
+            actions["Split hold"]->setEnabled(true);
+            actions["Delete drawing"]->setEnabled(true);
+            actions["Delete keys"]->setEnabled(false);
+        } else if (clip && activeInspector()==letters)
+            actions["Split hold"]->setEnabled(s.atSource() && !stackLocked(doc.layers,s.target.row));
         const bool ink = art && !art->stack.group && !art->pixels.tiles.isEmpty();
         const bool writable = !canvas->cameraPreview && s.blocked().isEmpty();
         const bool folder=s.row().stack.group || (art && art->stack.group);
@@ -2429,13 +2853,17 @@ class Editor final : public QMainWindow {
         transformButton->setToolTip(transformHint);
         transformButton->setAccessibleName(transformHint);
         transformTab->setToolTip(transformHint);
+        actions["Puppet Warp…"]->setEnabled(ink && writable);
         actions["Transform pixels…"]->setEnabled(canTransform);
         actions["Transform pixels…"]->setText(folder ? "Transform group…" : "Transform pixels…");
-        actions["Cut pixels"]->setEnabled(!animate && ink && writable);
-        actions["Clear selected pixels"]->setEnabled(!animate && ink && writable && canvas->hasSelection());
-        actions["Copy pixels"]->setEnabled(!animate && ink);
-        actions["Paste as artwork"]->setEnabled(!animate && writable && canvas->hasPixelClipboard());
-        actions["Paste and merge"]->setEnabled(!animate && writable && canvas->hasPixelClipboard());
+        actions["Cut pixels"]->setEnabled(!keyView && ink && writable);
+        actions["Clear selected pixels"]->setEnabled(!keyView && ink && writable && canvas->hasSelection());
+        actions["Copy pixels"]->setEnabled(!keyView && ink);
+        actions["Duplicate & Move"]->setEnabled(!keyView && ink && writable && canvas->hasSelection() &&
+            s.drawing()->artwork.size()<MaxLayers && !canvas->selectingPixels());
+        actions["Preview paste…"]->setEnabled(!keyView && writable);
+        actions["Paste as artwork"]->setEnabled(!keyView && writable && canvas->hasPixelClipboard());
+        actions["Paste and merge"]->setEnabled(!keyView && writable && canvas->hasPixelClipboard());
         const auto tool = canvas->tool;
         const bool bucket=(canvas->drawingWithDrawer || !animate) && tool==Tool::Fill;
         const bool rasterFill=bucket && !s.row().special() && !s.row().stack.group;
@@ -2451,12 +2879,15 @@ class Editor final : public QMainWindow {
         figurePanel->setVisible(shapes);
         if (shapes) figurePanel->sync();
         sizeSlider->parentWidget()->setVisible(!bucket && !fillOnly);
-        smooth->parentWidget()->setVisible(!bucket && !shapes);
         fillThreshold->parentWidget()->setVisible(rasterFill);
         if (rasterFill) syncFillThreshold();
-        const bool drawing=(!animate || canvas->drawingWithDrawer) && tool==Tool::Pen;
-        shapeToggle->setVisible(drawing);
-        shapeDelay->setVisible(drawing);
+        const bool drawing=(!animate || canvas->drawingWithDrawer) && (tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Smudge);
+        brushMore->setVisible(drawing);
+        const bool advanced=drawing && brushMore->isChecked();
+        brushMore->setIcon(workspaceIcon(advanced?Glyph::Up:Glyph::Down));
+        smooth->parentWidget()->setVisible(advanced);
+        shapeToggle->setVisible(advanced);
+        shapeDelay->setVisible(advanced);
         shapeToggle->setChecked(canvas->shapeAssist);
         actions["Shape Assist"]->setChecked(canvas->shapeAssist);
         shapeDelay->setEnabled(canvas->shapeAssist);
@@ -2465,17 +2896,27 @@ class Editor final : public QMainWindow {
         inkFields->setVisible(!select);
         selectionPanel->setVisible(select);
         pickerPanel->setVisible(sampling);
+        pickerDone->setVisible(sampling);
         if (select) selectionPanel->sync();
         if (sampling) pickerPanel->sync();
         sizeSlider->setEnabled(!select && !sampling);
         sizeValue->setEnabled(!select && !sampling);
         strength->setEnabled(tool!=Tool::Eraser);
-        toolSettings->setVisible(!select && (rasterFill || canvas->hasSelection()));
-        toolSettings->setText(rasterFill ? "Fill settings…" : "Deselect");
+        strengthValue->setEnabled(strength->isEnabled());
+        strength->parentWidget()->setVisible(tool!=Tool::Eraser);
+        const bool fillControls=rasterFill || (bucket && s.graphicRow().vectorArt);
+        toolSettings->setVisible(!select && (fillControls || canvas->hasSelection()));
+        toolSettings->setText(fillControls ? "Fill options" : "Deselect");
+        toolSettings->setIcon(workspaceIcon(!fillControls ? Glyph::Close : fillExpanded ? Glyph::Up : Glyph::Down));
+        toolSettings->setToolTip(fillControls ? "Show or hide boundary and paint options · Shift+G" : "Remove selection");
+        fillPanel->setVisible(fillControls && fillExpanded);
+        if (fillControls && fillExpanded) fillPanel->sync();
+        fillPanel->syncRetry(rasterFill && !s.graphicRow().vectorArt && (!activeInspector() ||
+                             canvas->drawingWithDrawer || activeInspector()->allowsDrawing()));
     }
 
     void rowToggle(int row, bool lock) {
-        prepare();
+        if (!prepareChange()) return;
         auto next = s.project.doc;
         if (stackLocked(next.layers, stackParent(next.layers,row))) {
             tip->setText("Unlock the parent group first.");
@@ -2489,11 +2930,11 @@ class Editor final : public QMainWindow {
     }
 
     void editParents(bool create) {
-        prepare();
+        if (!prepareChange()) return;
         auto selected=layers->selectedRows();
         if (selected.isEmpty()) selected.append(s.target.row);
         if (activeInspector()!=parentPanel) parentingFromMotion=canvas->motionMode();
-        openInspector(parentPanel);
+        if (!openInspector(parentPanel)) return;
         closeTime();
         parentPanel->open(selected,create);
         refresh();
@@ -2513,7 +2954,7 @@ class Editor final : public QMainWindow {
     }
 
     void editTiming(bool loops) {
-        prepare();
+        if (!prepareChange()) return;
         setMotion(true);
         pages->setCurrentWidget(motion);
         dock->show();
@@ -2523,10 +2964,12 @@ class Editor final : public QMainWindow {
     }
 
     void setMotion(bool on,bool openingFx=false) {
+        if (on && !resolveTransform()) return;
         const bool leavingFx=effectsOpen();
         if (leavingFx) {
             canvas->cancelEffectDrag();
             if (live->dragging() || live->picking()) live->cancel();
+            live->returnToEditing();
             canvas->endEffects();
             timeline->setEffectPreview(nullptr);
             timeline->setEffectFocus(-1,0);
@@ -2566,8 +3009,11 @@ class Editor final : public QMainWindow {
     }
 
     void chooseTool(Tool tool) {
+        cancelPenEdit();
+        if (!resolveTransform()) return;
+        if (tool==Tool::Picker && canvas->tool!=Tool::Picker) beforePicker=canvas->tool;
         if (pages->currentWidget()==references) references->draw();
-        const bool paint=tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Fill || tool==Tool::Figure;
+        const bool paint=tool==Tool::Pen || tool==Tool::Eraser || tool==Tool::Smudge || tool==Tool::Fill || tool==Tool::Figure;
         const auto *inspector=activeInspector();
         const bool handles=effectsOpen() || pages->currentWidget()==motion ||
                            inspector==bones || inspector==meshPanel;
@@ -2605,6 +3051,7 @@ class Editor final : public QMainWindow {
     }
 
     void chooseSelection(Shape shape) {
+        if (!resolveTransform()) return;
         canvas->finish();
         if (shape!=Shape::Wand) {
             lastLasso=shape;
@@ -2615,26 +3062,42 @@ class Editor final : public QMainWindow {
         chooseTool(Tool::Select);
     }
 
+    void toggleFloatingColor() {
+        if (!floatingColor) {
+            floatingColor=new FloatingColor(canvas);
+            if (preferences) floatingColor->restorePosition(preferences->value("color/position",QPoint(14,14)).toPoint());
+            floatingColor->moved=[this](QPoint p){if (preferences) preferences->setValue("color/position",p);};
+            floatingColor->closeRequested=[this]{actions["Floating color picker"]->trigger();};
+            floatingColor->changed=[this](QColor color,bool secondary,bool final){
+                (secondary?canvas->secondary:canvas->color)=color;
+                inks->setColors(canvas->color,canvas->secondary,final,secondary);
+                syncColors();
+                canvas->update();
+                if (final) saveInksSoon();
+            };
+            floatingColor->pick=[this](bool secondary){
+                prepare();
+                canvas->sampleForInspector([this,secondary](QColor color){
+                    if (color.isValid()) (secondary?canvas->pickedSecondary:canvas->picked)(color);
+                });
+            };
+        }
+        floatingColor->sync(canvas->color,canvas->secondary);
+        floatingColor->setVisible(actions["Floating color picker"]->isChecked());
+        if (floatingColor->isVisible()) floatingColor->raise();
+        else canvas->setFocus();
+    }
+
     void syncColors() {
+        if (floatingColor) floatingColor->sync(canvas->color,canvas->secondary);
         auto hex=canvas->color.name().toUpper();
         if (canvas->color.alpha()!=255) hex+=QString::number(canvas->color.alpha(),16).rightJustified(2,'0').toUpper();
-        swatch->setToolTip("Edit color  ·  "+hex);
+        swatch->setToolTip("Edit color  ·  "+hex+"\nRight-click for a floating picker");
         swatch->setAccessibleName("Edit color "+hex);
-        QPixmap sample(36,16);
-        QPainter paint(&sample);
-        for (int y=0;y<4;++y) for (int x=0;x<9;++x)
-            paint.fillRect(4*x,4*y,4,4,(x+y)%2 ? QColor("#a5a6ad") : QColor("#fafafa"));
-        paint.fillRect(0,0,22,16,canvas->color);
-        paint.fillRect(22,0,14,16,canvas->secondary);
-        paint.end();
-        swatch->setIcon(QIcon(sample));
-        swatch->setIconSize({36,16});
-        for (int i = 0; i < swatches.size(); ++i) {
-            const bool selected=canvas->color==QColor(colors[i]);
-            const QString border=selected ? "2px solid white" : "1px solid #52565B";
-            swatches[i]->setStyleSheet(QString("QPushButton{min-height:0;padding:0;background:%1;border-radius:4px;border:%2;}"
-                                               "QPushButton:hover{border-color:white;}").arg(colors[i],border));
-        }
+        swatch->setIcon(color_controls::swatchIcon(canvas->color,canvas->secondary));
+        swatch->setIconSize({2*color_controls::swatchSide+3,color_controls::swatchSide});
+        for (int i=0;i<swatches.size();++i)
+            swatches[i]->setChecked(canvas->color==QColor(colors[i]));
     }
 
     // Active tools belong to the user's workspace, independent of the project.
@@ -2671,13 +3134,56 @@ class Editor final : public QMainWindow {
     void openColors() {
         prepare();
         inks->setColors(canvas->color,canvas->secondary);
-        openInspector(inks);
+        if (!openInspector(inks)) return;
+        refresh();
+    }
+
+    void previewPixels(bool duplicate) {
+        if (!prepareChange() || !s.blocked().isEmpty()) return;
+        std::optional<PixelClip> clip;
+        bool merge=false;
+        if (!duplicate) {
+            QMenu choices;
+            const auto rev=s.version;
+            const auto where=s.target;
+            const auto *art=s.artwork();
+            const auto target=art?art->name:s.row().name;
+            auto add=[&](const QString &label,bool system){
+                choices.addSection(label);
+                for(bool into:{false,true}){
+                    auto *a=choices.addAction(into?"Paste and merge → "+target:"Paste as new artwork");
+                    a->setData((system?2:0)+(into?1:0));
+                    a->setEnabled(into?bool(art):!s.drawing() || s.drawing()->artwork.size()<MaxLayers);
+                }
+            };
+            if (canvas->hasPixelClipboard()) add("Pluto selection",false);
+            const auto *data=QApplication::clipboard()->mimeData();
+            if (data && data->hasImage()) add("System clipboard",true);
+            if (choices.isEmpty()) {tip->setText("Copy pixels or an image first.");return;}
+            auto *choice=choices.exec(canvas->mapToGlobal(canvas->rect().center()));
+            if (!choice || s.version!=rev || where.row!=s.target.row || where.art!=s.target.art || where.frame!=s.target.frame) return;
+            merge=choice->data().toInt()&1;
+            clip=choice->data().toInt()&2 ? PixelClip::fromImage(QApplication::clipboard()->image()):canvas->copiedPixels();
+            if (!clip) {tip->setText("Choose a supported image with visible pixels.");return;}
+        }
+        if (!openInspector(transform)) return;
+        closeTime();
+        timeline->resetSelection();
+        if (!(duplicate ? transform->openDuplicate() : transform->openPaste(*clip,merge))) {
+            leaveInspector();
+            tip->setText("Select painted pixels on an editable artwork layer with room to paste.");
+            return;
+        }
         refresh();
     }
 
     void transformPixelsOnCanvas() {
-        if (activeInspector()==transform) {leaveInspector();return;}
-        openInspector(transform);
+        if (activeInspector()==transform && transform->active()) {
+            transform->quickSelect();
+            syncInspectorTabs();
+            return;
+        }
+        if (!openInspector(transform)) return;
         closeTime();
         timeline->resetSelection();
         if (!transform->open()) {
@@ -2690,9 +3196,22 @@ class Editor final : public QMainWindow {
         refresh();
     }
 
+    void puppetWarp() {
+        if (activeInspector()==puppet) {leaveInspector();return;}
+        if (!openInspector(puppet)) return;
+        closeTime();
+        timeline->resetSelection();
+        if (!puppet->open()) {
+            leaveInspector();
+            tip->setText("Choose painted pixels on an editable artwork layer. For rigged artwork, enable Edit rest artwork.");
+            return;
+        }
+        refresh();
+    }
+
     void liquify() {
         if (activeInspector()==liquid) {leaveInspector();return;}
-        openInspector(liquid);
+        if (!openInspector(liquid)) return;
         timeline->resetSelection();
         liquid->open();
         refresh();
@@ -2707,21 +3226,22 @@ class Editor final : public QMainWindow {
 
     void brushStudio(int tab=0,bool createNew=false,const QString &packPath={}) {
         prepare();
-        if (!tab && canvas->brush.wetActive()) tab=3;
+        if (!tab && (canvas->brush.wetActive() || canvas->tool==Tool::Smudge)) tab=3;
         if (!tab && canvas->brush.dual.enabled) tab=4;
         if (!tab && canvas->brush.dynamics!=StampDynamics{}) tab=5;
         double size=canvas->penSize, power=canvas->strength;
         QString error;
         if (!editBrush(this,canvas->brush,size,power,canvas->color,canvas->secondary,error,
-                       canvas->linearBlend,canvas->pressureExponent,tab,createNew,packPath)) {
+                       canvas->linearBlend,canvas->pressureExponent,tab,createNew,packPath,canvas->tool==Tool::Smudge)) {
             if (!error.isEmpty()) alert(error);
             return;
         }
+        canvas->nextStroke.reset();
         canvas->penSize=qRound(size);
         strength->setValue(qRound(power));
         saveInksSoon();
-        chooseTool(canvas->tool==Tool::Figure ? Tool::Figure : Tool::Pen);
-        if (canvas->brush.active() && s.row().graphic())
+        chooseTool(canvas->tool==Tool::Figure || canvas->tool==Tool::Smudge ? canvas->tool : Tool::Pen);
+        if (canvas->brush.active() && s.graphicRow().graphic())
             tip->setText("Use a pixel drawing for textured strokes. Vector paths use solid ink.");
     }
 
@@ -2737,6 +3257,7 @@ class Editor final : public QMainWindow {
                 break;
             }
         }
+        canvas->nextStroke.reset();
         canvas->brush=defaultBrush(preset);
         static constexpr int sizes[]={58,72,56,46,48,46,82};
         canvas->penSize=preset>=7 && preset<=13 ? sizes[preset-7] : 35;
@@ -2746,7 +3267,7 @@ class Editor final : public QMainWindow {
         inks->setColors(canvas->color,canvas->secondary);
         const QSignalBlocker block(strength);
         strength->setValue(100);
-        strengthLabel->setText("100%");
+        strengthValue->setValue(100);
         canvas->strength=100;
         chooseTool(Tool::Pen);
         timeline->revealPlayhead(true);
@@ -2772,17 +3293,17 @@ class Editor final : public QMainWindow {
     }
 
     void setBackground(bool clear) {
-        prepare();
+        if (!prepareChange()) return;
         if (clear) {
             auto next=s.project.doc;
             next.background=QColor();
             if (s.project.doc.background.isValid()) s.commit(std::move(next),s.target);
-        } else openInspector(background);
+        } else if (!openInspector(background)) return;
         refresh();
     }
 
     void importPsd(QString path={}) {
-        prepare();
+        if (!prepareChange()) return;
         if (path.isEmpty())
             path=QFileDialog::getOpenFileName(this,"Import PSD",{},"Photoshop document (*.psd)");
         if (path.isEmpty()) return;
@@ -2793,19 +3314,62 @@ class Editor final : public QMainWindow {
         const int frame=s.target.frame;
         auto options=reviewPsd(this,*file,stem,frame,&s.project.doc);
         if (!options) return;
-        auto next=psdDocument(*file,options->merged,stem,error,options->place?&s.project.doc:nullptr,
-                              options->place?frame:0,options->fit);
+        auto next=options->restore ? restorePsdSource(*file,error) : psdDocument(*file,options->merged,stem,error,options->place?&s.project.doc:nullptr,
+                              options->place?frame:0,options->fit,options->selectedRows,options->editable);
         if (!next) return alert(error);
-        if (!options->place) {
+        if (options->restore || !options->place) {
             if (confirm()) install({std::move(*next),{},0},{},true,false);
             return;
         }
+        // A file import is a project edit independent of an open tool's Undo stack.
+        if (activeInspector() || effectsOpen()) leaveInspector();
         if (!s.commit(std::move(*next),{0,frame,0})) return alert("Could not add PSD layers.");
         timeline->resetSelection();
         layers->clearSelection();
         canvas->clearSelection();
         refresh();
         timeline->revealSelectedRow();
+    }
+
+    void exportPsdAnimation() {
+        prepare();
+        QDialog dialog(this);
+        dialog.setWindowTitle("Export Photoshop animation");
+        QFormLayout form(&dialog);
+        QComboBox format;
+        format.addItems({"Frame animation · rendered cels","Video timeline · rendered cels","Layered PSD sequence · ZIP",
+                         "Frame animation + editable Pluto project","Video timeline + editable Pluto project"});
+        QSpinBox first,last;
+        for (auto *box:{&first,&last}) box->setRange(1,s.project.doc.length);
+        last.setValue(s.project.doc.length);
+        form.addRow("Format",&format);
+        form.addRow("First frame",&first);
+        form.addRow("Last frame",&last);
+        QLabel hint("Timelines use one raster layer per frame, up to 256.\nZIP preserves separate layers per frame.");
+        const auto renderedHint=hint.text();
+        hint.setWordWrap(true);
+        hint.setMinimumWidth(326);
+        connect(&format,&QComboBox::currentIndexChanged,&dialog,[&](int i){
+            hint.setText(i<3 ? renderedHint : "Includes your entire editable Pluto project, including all scenes, hidden layers, audio, references and frames outside the selected range. Use Import PSD → Pluto source to restore it.");
+        });
+        form.addRow(&hint);
+        QDialogButtonBox buttons(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
+        connect(&buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        connect(&buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        form.addRow(&buttons);
+        if (!dialog.exec()) return;
+        const auto mode=PsdOutput(format.currentIndex());
+        const int a=first.value()-1,b=last.value()-1;
+        if (b<a) return alert("Last frame must follow first frame.");
+        const QString suffix=mode==PsdOutput::LayeredZip?"zip":"psd";
+        const auto path=QFileDialog::getSaveFileName(this,dialog.windowTitle(),fileStem()+"-animation."+suffix,"Animation (*."+suffix+")");
+        if (path.isEmpty()) return;
+        if (!path.endsWith("."+suffix,Qt::CaseInsensitive)) return alert("Choose a ."+suffix+" filename.");
+        runExport(this,dialog.windowTitle(),b-a+1,[snapshot=s.project.doc,a,b,mode,path](const auto &progress) {
+            QString error;
+            const bool ok=writePsdAnimation(snapshot,a,b,mode,path,error,progress);
+            return SequenceResult{ok?SequenceStatus::Completed:error.isEmpty()?SequenceStatus::Cancelled:SequenceStatus::Failed,error};
+        });
     }
 
     void exportPsd() {
@@ -2833,15 +3397,29 @@ class Editor final : public QMainWindow {
     }
 
     void importImage(QString path = {}) {
-        prepare();
+        if (!prepareChange()) return;
         if (path.isEmpty())
-            path = QFileDialog::getOpenFileName(this, "Import background", {}, "Images (*.png *.jpg *.jpeg)");
+            path = QFileDialog::getOpenFileName(this, "Import background", {}, "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.gif *.webp *.heif *.heic)");
         if (path.isEmpty()) return;
+        const auto ext=QFileInfo(path).suffix().toLower();
+        if (ext=="gif" || ext=="webp") {
+            Session draft{Project{s.project.doc,{},0},s.target,{},{},{},{}};
+            auto result=assetops::importFiles(draft,{path},{},this);
+            if (!result) return alert(result.error);
+            const auto *asset=draft.project.doc.symbol(result.id);
+            if (asset && !asset->image) {
+                result=assetops::place(draft,result.id);
+                if (!result) return alert(result.error);
+                if (!s.commit(std::move(draft.project.doc),draft.target)) return alert("Could not place animation.");
+                refresh();
+                return;
+            }
+        }
         const QImage placed = placeImage(this, path, s.project.doc.size);
         if (placed.isNull()) return;
         QString error;
         if (!s.addRow(QFileInfo(path).completeBaseName(), placed, &error))
-            alert(error.isEmpty() ? "Could not add a background. A scene supports up to 32 timeline layers." : error);
+            alert(error.isEmpty() ? "Could not add a background. A scene supports up to 128 timeline layers." : error);
         refresh();
     }
 
@@ -2859,6 +3437,7 @@ class Editor final : public QMainWindow {
         rail->setVisible(!focusedView && profiles.current.tools);
         caption->setVisible(!focusedView);
         timeStack->setVisible(!focusedView);
+        if (focusedView) properties->hide();
         rulerBar->setVisible(showRulers && !focusedView && !canvas->motionMode());
         dock->setVisible(!focusedView && restoreDock);
         tracks->setVisible(!focusedView && restoreTracks);
@@ -2867,12 +3446,14 @@ class Editor final : public QMainWindow {
     }
 
     void cancel() {
+        if (canvas->navigationHand) {setHand(false);return;}
         if (atHome()) {
             if (home->canResume()) leaveHome();
             return;
         }
         if (canvas->figureActive()) {canvas->cancelFigure();return;}
         if (canvas->pendingFillThreshold()) {canvas->finish();refresh();return;}
+        if (canvas->cancelFillRetry()) {refresh();return;}
         if (settingsPanel && settingsPanel->isVisible()) {
             if (!settingsPanel->cancel()) closeWorkspace();
             return;
@@ -2941,6 +3522,12 @@ class Editor final : public QMainWindow {
 
     enum class Refresh { Edit, Pixels, Seek };
     void refresh(Refresh reason=Refresh::Edit) {
+        if (penRevision!=s.version || penTarget.row!=s.target.row || penTarget.art!=s.target.art ||
+            penTarget.frame!=s.target.frame) {
+            penTarget=s.target;
+            penRevision=s.version;
+            cancelPenEdit();
+        }
         // View-only moves use syncNavigation. A full edit refresh may also
         // represent a transient change inside the same history revision.
         const bool pixelsOnly=reason==Refresh::Pixels;
@@ -2951,12 +3538,12 @@ class Editor final : public QMainWindow {
         const auto &doc = s.project.doc;
         const auto frame = s.target.frame;
         const auto *pose = s.drawing();
-        undo->setEnabled(!s.before.isEmpty());
-        redo->setEnabled(!s.after.isEmpty());
-        actions["Undo"]->setEnabled(undo->isEnabled());
-        actions["Redo"]->setEnabled(redo->isEnabled());
+        syncHistory();
         title->setText(title->fontMetrics().elidedText(name(), Qt::ElideRight, 160));
-        title->setToolTip(s.path.isEmpty() ? name() : s.path);
+        title->setToolTip(s.path.isEmpty() || ProjectFolders::inStorage(s.path) ? name() : s.path);
+#ifdef PLUTO_CODEX_BRIDGE
+        syncConnection();
+#endif
         if (!unsaved()) clearBackup();
         status->setToolTip({});
         status->setText(unsaved() ? (backupVersion == s.version ? "Backed up" :
@@ -2973,9 +3560,22 @@ class Editor final : public QMainWindow {
             ((!activeInspector() || activeInspector()->allowsDrawing()) && !canvas->editingRulers() && !canvas->motionMode());
         pen->setChecked(paintMode && canvas->tool==Tool::Pen);
         figureTool->setChecked(paintMode && canvas->tool==Tool::Figure);
+        smudge->setChecked(paintMode && canvas->tool==Tool::Smudge);
         eraser->setChecked(paintMode && canvas->tool==Tool::Eraser);
+        eraseBar->sync(eraser->isChecked() && !preview->isChecked());
+        smudgeMode->setVisible(smudge->isChecked());
+        if (smudge->isChecked()) {
+            const auto &row=s.graphicRow();
+            smudgeMode->setText(!row.vectorArt ?
+                QString("Carry  %1%  ·  Pixels").arg(canvas->brush.smudge.wetness) :
+                row.morph.isEmpty() ? QString("Push points  ·  Vector") :
+                QString("Push points  ·  ◆ Key F%1").arg(s.sourceFrame()+1));
+            smudgeMode->setToolTip(!row.vectorArt ? "Adjust Carry in Brush Studio → Wet Mix → Smudge" :
+                row.morph.isEmpty() ? "Move editable points under the brush" :
+                "Moving points will set morph keys at this source frame");
+        }
         picker->setChecked(!canvas->motionMode() && canvas->tool == Tool::Picker);
-        hand->setChecked(!canvas->motionMode() && canvas->tool == Tool::Hand);
+        hand->setChecked(canvas->navigationHand || (!canvas->motionMode() && canvas->tool == Tool::Hand));
         {
             const QSignalBlocker block(sizeSlider),blockValue(sizeValue);
             const bool erase=canvas->tool==Tool::Eraser;
@@ -2991,13 +3591,17 @@ class Editor final : public QMainWindow {
         }
         syncTools();
         brushButton->sync(canvas->brush,canvas->penSize,canvas->strength);
+        brushOutput->setVisible(pen->isChecked());
+        if (pen->isChecked()) brushOutput->sync();
+        if (pressureTest->isVisible()) pressureTest->update();
         syncColors();
         updateCounter(frame);
         actions["Add one second"]->setEnabled(doc.length < MaxFrames);
-        updateTransportLabels(transport->width());
         timeline->setSpacingFocus(activeInspector()==sheet ? sheet->activePath() : spacing->activePath(),activeInspector()==spacing);
         const int minTracks=doc.spacing.paths.isEmpty()?100:156;
         if (tracks->minimumHeight()!=minTracks) tracks->setMinimumHeight(minTracks);
+        canvas->onions.first=loop.first;
+        canvas->onions.last=loop.last;
         timeline->setPlaybackRange(loop.first,loop.last);
         loopButton->setIcon(workspaceIcon(Glyph::Loop,loop.first || loop.last!=doc.length-1 ? accent : QColor(ui::muted)));
         const bool through=canvas->cameraPreview || canvas->playing;
@@ -3025,7 +3629,7 @@ class Editor final : public QMainWindow {
             else if (s.row().camera) message = withKey("Drag to pan    ·    Pull a corner to zoom    ·    Preview","Camera preview");
             else if (s.row().transformOnly && !stackVisible(doc.layers,s.target.row))
                 message = "Transform guides hidden    ·    Use the eye in the timeline to show them";
-            else if (s.row().motion.hasPath(frame)) message = "Drag the cyan handles to bend the path    ·    Shift to snap";
+            else if (s.propertyMotion().hasPath(frame)) message = "Drag the cyan handles to bend the path    ·    Shift to snap";
             else if (s.row().transformOnly) {
                 const int count=int(std::count_if(doc.layers.cbegin(),doc.layers.cend(),
                     [&](const Layer &l){return l.parentId==s.row().id;}));
@@ -3034,14 +3638,15 @@ class Editor final : public QMainWindow {
             }
             else message = withKey("Drag to move    ·    Corners scale    ·    Stem rotates    ·    Exit","Motion mode");
         }
-        else if (canvas->tool==Tool::Figure && (s.row().vectorArt || s.blocked().isEmpty()))
-            message=canvas->figureKind==FigureKind::Arc ? "Drag a line, then click to set its bend" :
+        else if (canvas->tool==Tool::Figure && (s.graphicRow().vectorArt || s.blocked().isEmpty()))
+            message=canvas->figureKind==FigureKind::Arc ? "Drag a line, set the bend, then Apply" :
                 figureName(canvas->figureKind)+"    ·    Drag to draw    ·    Esc to cancel";
-        else if (s.row().vectorArt && canvas->tool==Tool::Pen)
-            message = QString("%1 paths    ·    %2%3").arg(s.row().vectorArt->shapes.size())
-                .arg(canvas->pressureShape ? "Pen pressure" : "Uniform stroke",canvas->guide.assist ? "    ·    Assist" : "");
-        else if (s.row().vectorArt && canvas->tool==Tool::Fill) message="Tap inside a path to change its fill";
-        else if (s.row().vectorArt && canvas->tool==Tool::Eraser) message=canvas->wholePathEraser ? "Erase whole paths    ·    Esc to cancel" : "Cut paths    ·    Esc to cancel";
+        else if (s.graphicRow().vectorArt && canvas->tool==Tool::Pen)
+            message = QString("%1 vector paths%2").arg(s.graphicRow().vectorArt->shapes.size())
+                .arg(canvas->guide.assist ? "    ·    Assist" : "");
+        else if (s.graphicRow().vectorArt && canvas->tool==Tool::Fill) message="Tap inside a path to change its fill";
+        else if (canvas->tool==Tool::Smudge) message=s.graphicRow().vectorArt ? "Smudge    ·    Push path points" : "Smudge    ·    Drag existing pigment";
+        else if (s.graphicRow().vectorArt && canvas->tool==Tool::Eraser) message=canvas->trimEraser ? "Trim to intersections" : canvas->wholePathEraser ? "Erase whole paths    ·    Esc to cancel" : "Cut paths    ·    Esc to cancel";
         else if (canvas->tool == Tool::Hand) message = "Drag to pan    ·    Scroll to zoom";
         else if (canvas->tool == Tool::Picker) message = withKey("Drag to sample    ·    Shift for secondary    ·    Brush","Brush");
         else if (canvas->tool==Tool::Select && canvas->selectionOptions.shape==Shape::Polygon)
@@ -3053,6 +3658,9 @@ class Editor final : public QMainWindow {
                 actions["Transform pixels…"]->shortcut().toString(QKeySequence::NativeText)
                 + " transform   ·   Shift add   ·   Alt subtract" :
                 withKey("Selection active    ·    Paint inside it","Brush");
+        else if (canvas->tool==Tool::Select && s.graphicRow().vectorArt)
+            message=canvas->selectVectorPoints ? "Lasso points    ·    Drag inside to move points" :
+                "Lasso vectors    ·    Drag inside to move    ·    Delete to cut";
         else if (canvas->tool == Tool::Select) message = "Drag a region    ·    Shift adds    ·    Option / Alt subtracts";
         else if (!s.blocked().isEmpty()) message = s.blocked();
         else if (frame >= doc.length) message = "Beyond scene end    ·    Change the end frame in Scene";
@@ -3063,15 +3671,15 @@ class Editor final : public QMainWindow {
             if (target != s.artwork()->name) target += "   /   " + s.artwork()->name;
             message = QString("%1    ·    Frames %2–%3").arg(target).arg(pose->begin + 1).arg(pose->end);
         }
-        if (canvas->symmetry.enabled && !canvas->motionMode() && activeInspector()!=liquid &&
-            (canvas->tool==Tool::Pen || canvas->tool==Tool::Eraser || canvas->tool==Tool::Figure))
+        if (canvas->symmetry.enabled && !canvas->symmetryPaused && !canvas->motionMode() && activeInspector()!=liquid &&
+            (canvas->tool==Tool::Pen || canvas->tool==Tool::Eraser || canvas->tool==Tool::Smudge || canvas->tool==Tool::Figure))
             message.prepend(QString("Symmetry ×%1    ·    ").arg(symmetryTransforms(canvas->symmetry,doc.size).size()));
         if (canvas->bypassEffects) {
             message="FX bypassed    ·    Exports keep enabled effects";
             fxButton->setToolTip(message+"\n"+fxButton->toolTip());
         }
-        else if (!s.row().effects.isEmpty() && !canvas->restArtwork && !canvas->motionMode())
-            message=withKey(s.row().effects.first().name+"    ·    Edit effects","Layer effects…");
+        else if (!s.propertyEffects().isEmpty() && !canvas->restArtwork && !canvas->motionMode())
+            message=withKey(s.propertyEffects().first().name+"    ·    Edit effects","Layer effects…");
         else if (canvas->restArtwork) message="Rest artwork    ·    Rig → Edit rest artwork to return";
         else if (s.row().skeleton && !canvas->motionMode())
             message=withKey(QString("%1 bones    ·    %2 IK targets    ·    Pose").arg(s.row().skeleton->bones.size()).arg(s.row().skeleton->chains.size()),"Animate bones…");
@@ -3088,7 +3696,11 @@ class Editor final : public QMainWindow {
         updateMonitor();
         canvas->updateCursor();
         if (!pixelsOnly) canvas->update();
+        timeline->setArtworkFocus(s.childTarget() && (effectsOpen() || pages->currentWidget()==motion || !s.propertyMotion().tracks[Opacity].keys.isEmpty()) ? s.target.art : -1);
         timeline->sync(s.target.row, frame);
+        updateTransportLabels(transport->width());
+        if (!properties->isHidden()) properties->sync();
+        spacing->showBar(activeInspector()==spacing && !canvas->playing && !canvas->cameraPreview);
         if (activeInspector()!=onions || canvas->playing) onions->syncView();
         references->sync(preview->isChecked());
         actions["Show or hide references"]->setEnabled(!s.project.doc.references.boards.isEmpty() &&
@@ -3100,7 +3712,13 @@ class Editor final : public QMainWindow {
             focusEffect(live->index(),live->property());
         } else if (canvas->motionMode()) motion->sync();
         if (!canvas->tracing) layers->sync();
+        if (guideActions) guideActions->sync(paintMode && !canvas->cameraPreview && !canvas->playing &&
+            (canvas->tool==Tool::Pen || canvas->tool==Tool::Eraser || canvas->tool==Tool::Smudge),eraseBar->tracking());
+        if (selectionActions) selectionActions->sync(actions["Selection shortcuts"]->isChecked() && !activeInspector());
+        if (!canvas->playing) syncDrawerTarget();
+        poses->sceneMode=!inSource() && markersRequested;
         if (posesOpen()) poses->sync(editingMarkers());
+        poses->syncFavorites(!focusedView && !canvas->playing && !canvas->cameraPreview && !s.childTarget());
     }
 
     void alert(const QString &message) { QMessageBox::warning(this, "Pluto", message); }
@@ -3134,6 +3752,11 @@ class Editor final : public QMainWindow {
         status->setText("Backing up…");
         status->setToolTip({});
         auto *task=new BackupTask(this,library,inSource() ? updatedHost() : s.project.doc,s.version);
+        if (preferences && !savedVersionTask) {
+            task->projectId=inSource()?parents.front().session.project.id:s.project.id;
+            task->interval=std::clamp(preferences->value("history/minutes",20).toInt(),0,1440);
+            task->retention=std::clamp(preferences->value("history/count",5).toInt(),1,30);
+        }
         pendingBackup=task;
         connect(task,&QThread::finished,this,[this,task] {
             // Save, project replacement or Undo may already have consumed it.
@@ -3142,7 +3765,178 @@ class Editor final : public QMainWindow {
         task->start(QThread::LowPriority);
     }
 
+    // A quick Save can precede the first recovery timer. Take a due
+    // version there too without doing a second image encode on the UI thread.
+    void scheduleSavedVersion() {
+        if (!preferences || s.project.id.isEmpty() || savedVersionTask) return;
+        const int minutes=std::clamp(preferences->value("history/minutes",20).toInt(),0,1440);
+        if (!minutes) return;
+        const int keep=std::clamp(preferences->value("history/count",5).toInt(),1,30);
+        const auto id=s.project.id;
+        auto *task=QThread::create([doc=s.project.doc,id,minutes,keep]{
+            QString error;
+            if (!ProjectLibrary::keepVersion(doc,id,minutes,keep,error))
+                qWarning()<<"Could not save a local project version"<<error;
+        });
+        task->setParent(this);
+        savedVersionTask=task;
+        connect(task,&QThread::finished,this,[this,task] {
+            if (savedVersionTask==task) savedVersionTask=nullptr;
+            task->deleteLater();
+        },Qt::QueuedConnection);
+        task->start(QThread::LowPriority);
+    }
+
+    void versions() {
+        if (inSource() || s.project.id.isEmpty()) {
+            alert("Return to a saved project to view its versions.");return;
+        }
+        prepare();
+        finishPendingBackup();
+        if (savedVersionTask) savedVersionTask->wait();
+        QDialog dialog(this);
+        dialog.setWindowTitle("Project versions");
+        dialog.resize(454,410);
+        auto *box=new QVBoxLayout(&dialog);
+        auto *info=new QLabel(QString("%1  ·  %2 × %3  ·  %4 fps\n%5 scenes  ·  %6 symbols  ·  %7 audio assets")
+            .arg(name()).arg(s.project.doc.size.width()).arg(s.project.doc.size.height()).arg(s.project.doc.fps)
+            .arg(s.project.doc.sceneCount()).arg(s.project.doc.symbols.size()).arg(s.project.doc.audioAssets.size()));
+        info->setTextFormat(Qt::PlainText);
+        box->addWidget(info);
+        auto *list=new QListWidget;
+        box->addWidget(list);
+        auto *options=new QFormLayout;
+        auto *minutes=new QSpinBox;
+        minutes->setRange(0,1440);minutes->setSuffix(" min");minutes->setSpecialValueText("Off");
+        auto *keep=new QSpinBox;
+        keep->setRange(1,30);
+        minutes->setValue(preferences?preferences->value("history/minutes",20).toInt():20);
+        keep->setValue(preferences?preferences->value("history/count",5).toInt():5);
+        options->addRow("Automatic versions",minutes);
+        options->addRow("Keep latest versions",keep);
+        box->addLayout(options);
+        auto *note=new QLabel("Versions keep all scenes, editable layers and original audio locally. Older versions rotate. "
+                              "Open copy starts an unsaved project and leaves the master and snapshot intact.");
+        note->setWordWrap(true);box->addWidget(note);
+        auto *buttons=new QDialogButtonBox;
+        auto *capture=buttons->addButton("Save version",QDialogButtonBox::ActionRole);
+        auto *restore=buttons->addButton("Open copy",QDialogButtonBox::ActionRole);
+        auto *done=buttons->addButton("Done",QDialogButtonBox::AcceptRole);
+        box->addWidget(buttons);
+        auto reload=[&] {
+            list->clear();
+            for (const auto &path:library.versions(s.project.id)) {
+                auto *item=new QListWidgetItem(ProjectLibrary::versionLabel(path),list);
+                item->setData(Qt::UserRole,path);
+                item->setToolTip(item->text()+"\n"+path);
+            }
+            restore->setEnabled(list->count()>0);
+            if (list->count()) list->setCurrentRow(0);
+        };
+        reload();
+        connect(capture,&QPushButton::clicked,&dialog,[&]{
+            QString error;
+            if (!library.keepVersion(s.project.doc,s.project.id,0,keep->value(),error)) alert(error);
+            reload();
+        });
+        std::optional<Project> loaded;
+        connect(restore,&QPushButton::clicked,&dialog,[&]{
+            if (!list->currentItem()) return;
+            QString error;
+            loaded=load(list->currentItem()->data(Qt::UserRole).toString(),error);
+            if (!loaded) alert(error); else dialog.accept();
+        });
+        connect(done,&QPushButton::clicked,&dialog,&QDialog::accept);
+        if (!dialog.exec()) return;
+        if (preferences) {
+            preferences->setValue("history/minutes",minutes->value());
+            preferences->setValue("history/count",keep->value());
+        }
+        if (loaded && confirm()) {
+            loaded->id.clear();loaded->revision=0;loaded->manifestHash.clear();
+            install(std::move(*loaded),{},true,false);
+        }
+    }
+
+    void exportCompatibility() {
+        if (!prepareChange()) return;
+        auto path=QFileDialog::getSaveFileName(this,"Compatibility copy · active scene only · flattened frames and mono audio",
+            QDir(projectFolders.root()).filePath(fileStem()+"-compatibility.celproj"),"Project (*.celproj)");
+        if (path.isEmpty()) return;
+        if (!path.endsWith(".celproj",Qt::CaseInsensitive)) path+=".celproj";
+        if (QFileInfo::exists(path)) return alert("Choose a new project name for this copy.");
+        runExport(this,"compatibility copy",s.project.doc.length,[doc=s.project.doc,path](const auto &progress){
+            return compatibilityCopy(doc,path,progress);
+        });
+    }
+
+    bool ensureLibrary() {
+        if (!projectFolders.configured()) {
+            const auto location=QFileDialog::getExistingDirectory(this,"Choose a folder for your Pluto library",projectFolders.root());
+            if (location.isEmpty()) return false;
+            QString error;
+            if (!(home?home->changeRoot(location,error):projectFolders.setRoot(location,error))) {
+                alert(error);
+                return false;
+            }
+        }
+        if (projectFolders.accessible(projectFolders.top())) return true;
+        alert("Reconnect the library drive or choose a different location in Home settings.");
+        return false;
+    }
+
+    void rememberSaved(const QString &path,const Project &project) {
+        QString warning;
+        library.remember(path,project,&warning);
+        if (!warning.isEmpty()) alert("The project is on disk, but Home could not update its listing. "+warning);
+    }
+
+    void importProjectCopy() {
+        if (!ensureLibrary()) return;
+        const auto source=QFileDialog::getExistingDirectory(this,"Import a copy of a .celproj package",projectFolders.root());
+        if (!source.isEmpty()) importPackage(source);
+    }
+
+    void importPackage(const QString &source) {
+        QString error;
+        auto copy=cel::load(source,error);
+        if (!copy) {alert(error);return;}
+        if (copy->recovered) {alert("This package needs recovery. Use Open project to inspect the recovered revision first.");return;}
+        auto folder=home->destination();
+        auto label=projectFolders.suggestedName(folder,copy->doc.name);
+        if (!libraryDestination(this,projectFolders,folder,label,"Import project copy") || !confirm()) return;
+        copy->doc.name=label;
+        const auto path=projectFolders.createProject(folder,*copy,error);
+        if (path.isEmpty()) {alert(error);return;}
+        rememberSaved(path,*copy);
+        install(std::move(*copy),path,false,false);
+    }
+
+    void exportEditableCopy() {
+        if (!resolveTransform()) return;
+        while (inSource()) if (!leaveSource(true)) return;
+        prepare();
+        auto path=QFileDialog::getSaveFileName(this,"Export editable project",fileStem()+".celproj","Project (*.celproj)");
+        if (path.isEmpty()) return;
+        if (!path.endsWith(".celproj",Qt::CaseInsensitive)) path+=".celproj";
+        if (QFileInfo::exists(path) || QFileInfo(path).isSymLink()) return alert("Choose an unused name for the exported project.");
+        const auto parent=QFileInfo(path).dir().canonicalPath();
+        if (parent.isEmpty() || parent.contains("/Pluto Library/Projects",Qt::CaseInsensitive) ||
+            parent.contains(QRegularExpression("\\.celproj(/|$)",QRegularExpression::CaseInsensitiveOption))) {
+            alert("Choose a destination outside the library and any existing project.");
+            return;
+        }
+        QString error;
+        Project copy{s.project.doc,{},0};
+        QTemporaryDir staging(QDir(parent).filePath(".pluto-export-XXXXXX"));
+        if (!staging.isValid()) return alert(staging.errorString());
+        if (!cel::save(staging.path(),copy,error)) return alert(error);
+        if (!QDir().rename(staging.path(),path)) return alert("Could not publish the exported project. Choose another name.");
+        staging.setAutoRemove(false);
+    }
+
     bool saveAs(bool copy) {
+        if (!resolveTransform()) return false;
         while (inSource()) if (!leaveSource(true)) return false;
         prepare();
         QString path = s.path;
@@ -3151,18 +3945,27 @@ class Editor final : public QMainWindow {
         const bool needsCopy=project.legacy || (!path.isEmpty() && !savedReferences &&
             (hasBoards || (!savedExpanded && project.doc.expanded()) || (!savedTools && project.doc.storesTools()) ||
              (!savedSpacing && project.doc.storesSpacing())));
-        if (path.isEmpty() || copy || needsCopy) {
-            const auto parent=QFileInfo(path).absolutePath();
-            const auto folder=!path.isEmpty() && projectFolders.accessible(parent) ? parent : projectFolders.root();
+        const bool managed=ProjectFolders::inStorage(path);
+        const auto folder=managed?projectFolders.folderForProject(path):QString{};
+        const bool differentLibrary=managed && !projectFolders.managedPath(path);
+        if (path.isEmpty() || copy || needsCopy || differentLibrary) {
+            if (!ensureLibrary()) return false;
+            auto destination=folder.isEmpty()?projectFolders.top():folder;
             const QString version=hasBoards ? "P7.8" : "P7.5";
-            const auto suffix = needsCopy ? "-"+version+".celproj" : ".celproj";
-            path = QFileDialog::getSaveFileName(this, needsCopy ? "Save a "+version+" copy" : "New project folder",
-                        QDir(folder).filePath(fileStem() + suffix), "Project (*.celproj)");
-            if (path.isEmpty()) return false;
-            if (!path.endsWith(".celproj", Qt::CaseInsensitive)) path += ".celproj";
-            project.id.clear();
-            project.revision = 0;
-            project.recovered = false;
+            const auto purpose=needsCopy?"Save a "+version+" copy":copy?QString("Save as"):
+                differentLibrary?QString("Save a copy in this library"):QString("Save project");
+            auto title=projectFolders.suggestedName(destination,project.doc.name+(needsCopy?"-"+version:QString{}));
+            if (!libraryDestination(this,projectFolders,destination,title,purpose)) return false;
+            project.doc.name=title;
+            QString error;
+            path=projectFolders.createProject(destination,project,error);
+            if (path.isEmpty()) {alert(error);return false;}
+            finishSave(std::move(project),path);
+            return true;
+        }
+        if (managed && folder.isEmpty()) {
+            alert("Reconnect the library drive or use Save as to save a separate copy.");
+            return false;
         }
         status->setText("Saving…");
         status->repaint();
@@ -3187,12 +3990,14 @@ class Editor final : public QMainWindow {
         savedTools=s.project.doc.storesTools();
         savedSpacing=s.project.doc.storesSpacing();
         savedReferences=!s.project.doc.references.boards.isEmpty();
-        library.remember(path, s.project);
         clearBackup();
+        rememberSaved(path,s.project);
+        scheduleSavedVersion();
         refresh();
     }
 
     bool confirm() {
+        if (!resolveTransform()) return false;
         while (inSource()) if (!leaveSource(true)) return false;
         prepare();
         if (!s.dirty()) return true;
@@ -3202,8 +4007,12 @@ class Editor final : public QMainWindow {
     }
 
     void install(Project next, const QString &path, bool dirty, bool demo) {
+        if (canvas->navigationHand) setHand(false);
+        if (navigator) navigator->forgetView();
         leaveHome();
+        canvas->nextStroke.reset();
 #ifdef PLUTO_CODEX_BRIDGE
+        lastEdit.clear();
         codex.invalidate();
 #endif
         if (effectsOpen()) setMotion(false);
@@ -3261,7 +4070,7 @@ class Editor final : public QMainWindow {
 
     void showHome(bool active=true) {
         if (atHome()) return;
-        prepare();
+        if (!prepareChange()) return;
         if (settingsPanel && settingsPanel->isVisible()) closeWorkspace();
 #ifdef PLUTO_CODEX_BRIDGE
         codex.invalidate();
@@ -3272,8 +4081,40 @@ class Editor final : public QMainWindow {
             home->create=[this]{createProject(false);};
             home->demo=[this]{createProject(true);};
             home->browse=[this]{openProject(true);};
+            home->importProject=[this]{importProjectCopy();};
             home->open=[this](const QString &path){requestOpen(path);};
             home->resume=[this]{leaveHome();};
+            home->closeAndRename=[this](ProjectEntry item,QString title,QString &error) -> QString {
+                if (inSource() || s.path.isEmpty() || QFileInfo(item.path)!=QFileInfo(s.path) ||
+                    item.manifestHash!=s.project.manifestHash) {
+                    error="The open project changed. Reopen its saved revision before renaming.";
+                    return {};
+                }
+                if (item.folderId.isEmpty() && ProjectFolders::renamedPath(item.path,title,error).isEmpty()) return {};
+                if (!confirm()) return {};
+                // Saving an older format may have taken us to a new copy.
+                // Never rename the old package on behalf of that copy.
+                if (QFileInfo(item.path)!=QFileInfo(s.path)) {
+                    home->present(name(),s.path);
+                    error="The project was saved as a new copy. Select that copy to rename it.";
+                    return {};
+                }
+                finishPendingBackup();
+                item.manifestHash=s.project.manifestHash;
+                if (!s.dirty()) {
+                    item.fps=s.project.doc.fps;
+                    item.frames=s.project.doc.length;
+                    item.size=s.project.doc.outputSize();
+                }
+                // Keep the entire session intact until the on-disk rename
+                // succeeds, including when the save prompt is cancelled.
+                const auto path=library.renameProject(item,title,{},error);
+                if (!path.isEmpty()) {
+                    install({Document::create(false),{},0},{},false,false);
+                    showHome(false);
+                }
+                return path;
+            };
         }
         // Suppress editor shortcuts while searching or browsing. Keep File,
         // Help and their relevant commands available in the native menu bar.
@@ -3294,7 +4135,7 @@ class Editor final : public QMainWindow {
         dock->hide();
         drawer->hide();
         placeHome();
-        home->present(active ? name()+(s.dirty()?" • Unsaved":"") : QString{});
+        home->present(active ? name()+(s.dirty()?" • Unsaved":"") : QString{},s.path);
         syncPoseShortcuts();
     }
 
@@ -3304,29 +4145,29 @@ class Editor final : public QMainWindow {
             if (confirm()) install({Document::create(true),{},0},{},false,true);
             return;
         }
-        const auto folder=atHome()?home->destination():projectFolders.root();
-        if (!projectFolders.accessible(folder) || !QFileInfo(folder).isWritable()) {
-            showHome();
-            alert("The project folder is unavailable or read-only. Reconnect the drive or choose Change folder on Home.");
-            return;
-        }
+        if (!ensureLibrary()) return;
+        const auto folder=atHome()?home->destination():projectFolders.top();
+        if (!projectFolders.accessible(folder)) {alert("Choose an available folder in Projects.");return;}
+        QString selectedFolder=folder;
+        bool startWithKeys=false;
         auto doc=newDocument(this,folder,[&](const QString &name) {
-            return projectFolders.projectNameError(folder,name);
-        });
+            return projectFolders.projectNameError(selectedFolder,name);
+        },&startWithKeys,&selectedFolder,projectFolders.top(),&projectFolders);
         if (!doc || !confirm()) return;
         Project project{std::move(*doc),{},0};
         QString error;
-        const auto path=projectFolders.createProject(folder,project,error);
+        const auto path=projectFolders.createProject(selectedFolder,project,error);
         if (path.isEmpty()) {alert(error);return;}
-        library.remember(path,project);
+        rememberSaved(path,project);
         install(std::move(project),path,false,false);
+        motion->setAutoKey(startWithKeys);
+        if (startWithKeys) setMotion(true);
     }
 
     void openProject(bool browse) {
         if (!browse && !atHome()) {showHome();return;}
         prepare();
-        const auto folder=atHome()?home->destination():projectFolders.root();
-        requestOpen(QFileDialog::getExistingDirectory(this,"Choose a .celproj folder",folder));
+        requestOpen(QFileDialog::getExistingDirectory(this,"Choose a .celproj folder",projectFolders.root()));
     }
 
     void requestOpen(const QString &path) {
@@ -3348,7 +4189,7 @@ class Editor final : public QMainWindow {
         const bool recover = project->recovered || library.isBackup(path);
         if (recover) {
             alert(message.isEmpty() ? "Opened a recovery copy. Save it to a new project folder." : message);
-        } else library.remember(path, *project);
+        } else if (!ProjectFolders::inStorage(path) || projectFolders.managedPath(path)) rememberSaved(path,*project);
         install(std::move(*project), recover ? QString{} : path, recover, false);
     }
 
@@ -3384,6 +4225,17 @@ class Editor final : public QMainWindow {
     }
 
     bool eventFilter(QObject *object,QEvent *event) override {
+        // Backspace on the canvas removes a pin. A selected timeline diamond
+        // keeps the Delete keys shortcut until the next canvas press.
+        if (object==canvas && event->type()==QEvent::ShortcutOverride &&
+            puppet->animating() && !timeline->hasSelectedKeys()) {
+            const auto *key=static_cast<QKeyEvent *>(event);
+            if (key->modifiers()==Qt::NoModifier &&
+                (key->key()==Qt::Key_Backspace || key->key()==Qt::Key_Delete)) {
+                event->accept();
+                return true;
+            }
+        }
         if (event->type()==QEvent::MouseButtonRelease &&
             (object->objectName()=="projectLogo" || object->objectName()=="projectWordmark") &&
             static_cast<QMouseEvent *>(event)->button()==Qt::LeftButton) {
@@ -3396,6 +4248,7 @@ class Editor final : public QMainWindow {
             const bool visible=event->type()==QEvent::Show;
             collapse->setIcon(workspaceIcon(visible ? Glyph::Timeline : Glyph::ExpandTimeline));
         }
+        if (object==canvas && event->type()==QEvent::Resize) placeHand();
         if (event->type()==QEvent::Resize && (object==top || object==transport)) {
             const auto width=static_cast<QResizeEvent *>(event)->size().width();
             const bool compact=width<925;
@@ -3427,6 +4280,17 @@ class Editor final : public QMainWindow {
     QString withKey(const QString &text,const QString &id) const {
         const auto key=binding(id);
         return key.isEmpty() ? text : text+"  ·  "+key;
+    }
+
+    void addShortcutEditor(QMenu &menu,const QString &id) {
+        if (shortcuts.indexOf(id)<0) return;
+        if (!menu.isEmpty()) menu.addSeparator();
+        auto *edit=menu.addAction(withKey("Edit shortcut…",id),this,[this,id] {
+            openWorkspace(true);
+            settingsPanel->focusShortcut(id);
+        });
+        edit->setObjectName("editToolShortcut");
+        edit->setData(id);
     }
 
     void shortcutHints() {
@@ -3509,7 +4373,48 @@ class Editor final : public QMainWindow {
         }
     }
 
+    void placeHand() {
+        if (!handBar || !canvas->navigationHand) return;
+        const QRect area=transform->actionViewport ? transform->actionViewport() : canvas->rect();
+        const int w=std::max(0,std::min(area.width()-6,296));
+        handBar->setGeometry(area.center().x()-w/2,area.top()+8,w,46);
+        handBar->raise();
+    }
+    void setHand(bool on) {
+        if (on && !canvas->acceptsNavigation()) {hand->setChecked(false);return;}
+        if (on && !handBar) {
+            handBar=new QFrame(canvas);
+            handBar->setObjectName("handBar");
+            handBar->setStyleSheet(ui::style("#handBar{background:@panel;border:1px solid @line;border-radius:7px;}#handBar QPushButton{padding:0;}"));
+            auto *strip=new QHBoxLayout(handBar);
+            if (profiles.current.inspectorLeft) strip->setDirection(QBoxLayout::RightToLeft);
+            strip->setContentsMargins(4,3,4,3);strip->setSpacing(2);
+            const auto item=[&](QString id,Glyph icon,QString help,std::function<void()> run) {
+                auto *b=button(strip,{},help,run);
+                b->setObjectName("hand"+id);
+                b->setIcon(workspaceIcon(icon));
+                b->setFixedHeight(38);b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+                strip->setStretchFactor(b,1);
+            };
+            item("Out",Glyph::Minus,"Zoom out",[this]{actions["Zoom out"]->trigger();});
+            item("In",Glyph::Plus,"Zoom in",[this]{actions["Zoom in"]->trigger();});
+            item("Fit",Glyph::Fit,"Fit canvas",[this]{canvas->fitStage();});
+            item("Left",Glyph::Undo,"Rotate left 15°",[this]{canvas->rotate(-15);});
+            item("Right",Glyph::Redo,"Rotate right 15°",[this]{canvas->rotate(15);});
+            item("Reset",Glyph::Level,"Reset view",[this]{canvas->resetView();});
+            item("Done",Glyph::Check,"Return to previous tool",[this]{setHand(false);});
+        }
+        canvas->navigationHand=on;
+        hand->setChecked(on);
+        if (handBar) {handBar->setVisible(on);placeHand();}
+        canvas->setFocus();
+        canvas->updateCursor();
+    }
+
     void syncNavigation(bool artworkChanged=false) {
+        placeHand();
+        if (fillPanel) fillPanel->placeRetry();
+        if (selectionActions) selectionActions->place();
         if (!navigator) return;
         const double value=canvas->viewScale()*100;
         scale->setText(QString::number(value,'f',value<10 ? 1 : 0)+"%");
@@ -3537,6 +4442,45 @@ class Editor final : public QMainWindow {
         if (atHome()) return;
         if (focusedView) toggleFocus();
         const auto &l=profiles.current;
+        if (canvas->lightSurround!=l.light) {
+            canvas->lightSurround=l.light;
+            ui::setLight(l.light);
+            setEditorPalette(*qApp);
+            brushStudioButton->setIcon(brushWrenchIcon());
+            brushButton->sync(canvas->brush,canvas->penSize,canvas->strength);
+            shapeToggle->setIcon(SelectionPanel::icon(Shape::Ellipse));
+            wandTool->setIcon(SelectionPanel::icon(Shape::Wand));
+            selectTool->setIcon(SelectionPanel::icon(lastLasso));
+            rulerTool->setIcon(RulerBar::icon(RulerKind::Straight));
+            figureTool->setIcon(FigurePanel::toolIcon());
+            for (auto *widget:QApplication::allWidgets()) {
+                const auto css=widget->styleSheet();
+                const auto updated=ui::refreshStyle(css);
+                if (updated!=css) widget->setStyleSheet(updated);
+                widget->update();
+            }
+        }
+        canvas->contextOpacity=l.contextOpacity;
+        canvas->cameraDarkness=l.cameraDarkness;
+        canvas->alwaysShade=l.alwaysShade;
+        canvas->onions.wrap=l.wrapOnions;
+        canvas->onions.linked=l.linkOnions;
+        if (l.linkOnions) canvas->next.opacity=canvas->previous.opacity;
+        actions["Drawing thumbnails"]->setChecked(l.thumbnails);
+        timeline->setThumbnails(l.thumbnails);
+        {
+            // Apply both option buttons before writing anything back. Each
+            // individual toggle reports the full pair, including its sibling.
+            QScopedValueRollback guard(applyingKeyPreferences,true);
+            motion->setAutoKey(l.autoKey);
+            motion->setAnchorFirst(l.anchorFirst);
+            motion->setManualFirst(l.manualFirst);
+            timeline->manualFirst=l.manualFirst;
+            timeline->effectAnchorFirst=l.anchorFirst;
+            timeline->setKeyFilters(l.allKeyLayers,l.keyedOnly,l.summaryAlways,l.selectedEffectOnly);
+            if (activeInspector()==puppet && puppet->animating()) puppet->sync();
+        }
+        if (activeInspector()==onions) onions->sync();
         top->setVisible(l.header);
         const auto area=l.inspectorLeft?Qt::LeftDockWidgetArea:Qt::RightDockWidgetArea;
         if (dockWidgetArea(dock)!=area) addDockWidget(area,dock);
@@ -3602,7 +4546,9 @@ class Editor final : public QMainWindow {
         navigator->closeRequested=[this]{toggleNavigator();};
         navigator->placementChanged=[this]{navigator->store(profiles.current);rememberPanels();};
         canvas->viewChanged=[this]{syncNavigation();};
+        motion->frameImage=[this](QSize size){return canvas->framingPreview(size);};
         canvas->previewChanged=[this]{
+            if (pages->currentWidget()==motion && s.row().camera) motion->updateImage();
             if (canvas->tool==Tool::Fill) syncFillThreshold();
             navigator->sync(true);
         };
@@ -3743,8 +4689,8 @@ class Editor final : public QMainWindow {
                 (settingsPanel && settingsPanel->isVisible()) || timeEditing())
                 return "Finish the active dialog or timing edit in Pluto.";
             if (QApplication::mouseButtons()!=Qt::NoButton || !canvas->acceptsExternalEdit() ||
-                (effectsOpen() && (live->dragging() || live->picking())) ||
-                (activeInspector()==transform && transform->active()))
+                (effectsOpen() && (live->dragging() || live->picking() || canvas->fx.inspect.cycleFrame>=0)) ||
+                (activeInspector()==transform && transform->active()) || puppet->active())
                 return "Finish the current gesture, preview or playback in Pluto before editing.";
             return {};
         };
@@ -3754,13 +4700,17 @@ class Editor final : public QMainWindow {
             install(std::move(project),path,dirty,false);
         };
         codex.saved=[this](Project project,QString path){finishSave(std::move(project),path);};
-        codex.history=[this](bool back){history(back);};
+        codex.history=[this](bool back){
+            history(back);
+            syncConnection(back?"Undo":"Redo");
+        };
         codex.showFrame=[this](int frame){seek(frame);timeline->revealPlayhead();};
         codex.changed=[this] {
             timeline->resetSelection();
             layers->clearSelection();
             refresh();
             timeline->revealPlayhead();
+            syncConnection("Edited canvas");
             tip->setText("Codex updated the canvas. Use Undo to revert the edit.");
         };
         auto *action=command(file,"Connect to Codex",{},[this] {
@@ -3774,6 +4724,7 @@ class Editor final : public QMainWindow {
                     return;
                 }
             } else codex.stop();
+            syncConnection();
             setWindowTitle(codex.running() ? "Pluto · Codex connected" : "Pluto");
             tip->setText(codex.running() ? "Codex can now read and edit this canvas. Disconnect from File."
                                          : "Codex disconnected.");
@@ -3791,8 +4742,20 @@ class Editor final : public QMainWindow {
         command(file, "Open folder…", QKeySequence("Ctrl+Shift+O"), [this] { openProject(true); });
         command(file, "Open demo", {}, [this] { createProject(true); });
         file->addSeparator();
+        command(file,"Project information…",{},[this]{
+            prepare();
+            projectInformation(this,s.project,s.path,s.target.frame,canvas->previewBytes(),
+                               [this]{canvas->releasePreviews();});
+        });
+        command(file,"Project versions…",{},[this]{versions();})
+            ->setToolTip("Save or open a local snapshot of the complete editable project");
         command(file, "Save project", QKeySequence::Save, [this] { saveAs(false); });
-        command(file, "Save as…", QKeySequence::SaveAs, [this] { saveAs(true); });
+        command(file, "Save as…", QKeySequence::SaveAs, [this] { saveAs(true); })
+            ->setToolTip("Continue in a new library project with all scenes, editable layers and original audio");
+        command(file,"Export editable project…",{},[this]{exportEditableCopy();})
+            ->setToolTip("Save a portable .celproj copy and keep editing this project");
+        command(file,"Export compatibility copy…",{},[this]{exportCompatibility();})
+            ->setToolTip("Active scene only · rendered exposures with mono sound for earlier Pluto releases");
 #ifdef PLUTO_CODEX_BRIDGE
         setupCodex(file);
 #endif
@@ -3801,24 +4764,21 @@ class Editor final : public QMainWindow {
         command(file, "Import video…", {}, [this] { addMedia(false); });
         command(file, "Import background…", QKeySequence("Ctrl+I"), [this] { importImage(); });
         file->addSeparator();
+        command(file,"Export animated PSD…",{},[this]{exportPsdAnimation();});
         command(file,"Export layered PSD…",{},[this]{exportPsd();});
         command(file, "Export current PNG…", QKeySequence("Ctrl+Shift+E"), [this] { png(); });
         auto output=[this,file](const QString &label,ExportKind kind,QKeySequence shortcut={}) {
             command(file,label,shortcut,[this,kind] {
                 prepare();
                 refresh();
-                exportAnimation(this,s.project.doc,fileStem(),kind,s.target.frame);
+                exportAnimation(this,s.project.doc,fileStem(),kind,s.target.frame,loop.first,loop.last);
             });
         };
         output("Export animated GIF…",ExportKind::Gif);
-        output("Export transparent MOV…",ExportKind::AlphaMovie);
+        output("Export transparent video…",ExportKind::AlphaMovie);
         output("Export image sequence…",ExportKind::Images,QKeySequence("Ctrl+Alt+E"));
-        command(file, "Import PNG sequence…", {}, [this] { importFrames(); });
-        command(file, "Export MP4…", QKeySequence("Ctrl+Alt+M"), [this] {
-            prepare();
-            refresh();
-            exportMovie(this, s.project.doc, fileStem());
-        });
+        command(file, "Import image sequence…", {}, [this] { importFrames(); });
+        output("Export MP4…",ExportKind::ReviewMovie,QKeySequence("Ctrl+Alt+M"));
         auto *scenes = menuBar()->addMenu("&Scene");
         auto sceneAction = [&](QString name, SceneEdit action) {
             command(scenes, name, {}, [this, action] { editScene(action); });
@@ -3833,7 +4793,9 @@ class Editor final : public QMainWindow {
         command(scenes, "Scene duration…", QKeySequence("Ctrl+Shift+L"), [this] { editScene(SceneEdit::Duration); });
         command(scenes, "Project frame rate…", {}, [this] { editRate(); });
         command(scenes,"Extend canvas…",QKeySequence("Ctrl+Shift+C"),[this]{extendCanvas();});
+        command(scenes,"Crop canvas…",{},[this]{extendCanvas(true);});
         auto *camera = menuBar()->addMenu("&Camera");
+        camera->addAction(actions["Crop canvas…"]);
         camera->addAction(actions["Extend canvas…"]);
         command(camera,"Add or select camera",QKeySequence("Shift+C"),[this]{selectCamera();});
         command(camera,"Camera preview",Qt::Key_J,[this]{previewCamera();})->setCheckable(true);
@@ -3850,6 +4812,7 @@ class Editor final : public QMainWindow {
         symbol->addSeparator();
         command(symbol,"Pose picker",Qt::Key_P,[this]{markersRequested=false;showPoses(!posesOpen() || !dock->isVisible());})->setCheckable(true);
         command(symbol,"Add frame marker…",QKeySequence("Shift+P"),[this]{
+            if (!resolveTransform()) return;
             markersRequested=true;
             showPoses(true);
             poses->addMarker();
@@ -3864,6 +4827,7 @@ class Editor final : public QMainWindow {
         symbol->addSeparator();
         command(symbol,"Apply and return",QKeySequence("Ctrl+Return"),[this]{leaveSource(true);});
         command(symbol,"Discard source edits",{},[this]{
+            if (!resolveTransform()) return;
             if (!s.dirty() || QMessageBox::question(this,"Discard symbol edits?",
                 "Discard edits made since entering this symbol?",QMessageBox::Discard | QMessageBox::Cancel,
                 QMessageBox::Cancel)==QMessageBox::Discard) leaveSource(false);
@@ -3894,6 +4858,7 @@ class Editor final : public QMainWindow {
         editMenu->addSeparator();
         auto pixels = [this,editMenu](QString name, QKeySequence key, auto operation, QString reason) {
             command(editMenu, name, key, [this,operation,reason] {
+                if (!resolveTransform()) return;
                 setMotion(false);
                 prepare();
                 timeline->resetSelection();
@@ -3913,11 +4878,14 @@ class Editor final : public QMainWindow {
                "Check the layer limit and available space on the canvas.");
         pixels("Paste and merge", QKeySequence("Ctrl+Shift+V"), [this]{ return canvas->pastePixels(true); },
                "Choose an editable artwork layer.");
+        command(editMenu,"Duplicate & Move",{},[this]{previewPixels(true);});
+        command(editMenu,"Preview paste…",{},[this]{previewPixels(false);});
         command(editMenu,"Transform pixels…",QKeySequence("Ctrl+T"),[this]{transformPixelsOnCanvas();});
+        command(editMenu,"Puppet Warp…",QKeySequence("Ctrl+Shift+P"),[this]{puppetWarp();});
         command(editMenu,"Liquify…",QKeySequence("Ctrl+Shift+X"),[this]{liquify();});
         editMenu->addSeparator();
         command(editMenu,"Find layer",QKeySequence::Find,[this]{
-            prepare();
+            if (!prepareChange()) return;
             if (focusedView) toggleFocus();
             if (canvas->motionMode()) setMotion(false);
             pages->setCurrentIndex(0);
@@ -3926,13 +4894,14 @@ class Editor final : public QMainWindow {
             layers->focusSearch();
         });
         command(editMenu,"Rename layer",Qt::Key_F2,[this]{
+            if (!resolveTransform()) return;
             if (dock->isVisible()) layers->renameCurrent();
             else if (tracks->isVisible()) timeline->renameLayer(s.target.row);
         });
         command(editMenu, "Add timeline layer", QKeySequence("Ctrl+Shift+N"), [this] {
-            prepare();
+            if (!prepareChange()) return;
             if (!s.addRow("Layer " + QString::number(s.project.doc.layers.size() + 1)))
-                tip->setText("Check the parent group lock and the 32-layer limit.");
+                tip->setText("Check the parent group lock and the 128-layer limit.");
             else {
                 timeline->resetSelection();
                 layers->clearSelection();
@@ -3958,15 +4927,21 @@ class Editor final : public QMainWindow {
         });
         assist->setCheckable(true);
         assist->setChecked(canvas->shapeAssist);
+        command(draw, "Smudge", {}, [this] { chooseTool(Tool::Smudge); });
         command(draw, "Eraser", Qt::Key_E, [this] { chooseTool(Tool::Eraser); });
         command(draw, "Color picker", Qt::Key_I, [this] { chooseTool(Tool::Picker); });
         command(draw, "Fill", Qt::Key_G, [this] { chooseTool(Tool::Fill); });
+        draw->addAction(actions["Puppet Warp…"]);
         draw->addAction(actions["Liquify…"]);
         command(draw, "Fill settings…", QKeySequence("Shift+G"), [this] {
-            prepare();
-            if (canvas->configureFill()) chooseTool(Tool::Fill);
-            refresh();
+            if (!resolveTransform()) return;
+            if (focusedView) toggleFocus();
+            fillExpanded=true;
+            chooseTool(Tool::Fill);
         });
+        auto *shortcuts=command(draw,"Selection shortcuts",{},[this]{refresh();});
+        shortcuts->setCheckable(true);
+        shortcuts->setChecked(true);
         command(draw,"Select",Qt::Key_V,[this]{chooseSelection(lastLasso);});
         auto *shapes=draw->addMenu("Selection tools");
         for (auto shape:{Shape::Freehand,Shape::Rectangle,Shape::Ellipse,Shape::Polygon,Shape::Wand}) {
@@ -3975,15 +4950,18 @@ class Editor final : public QMainWindow {
                 ->setIcon(SelectionPanel::icon(shape));
         }
         command(draw, "Selection settings…", QKeySequence("Shift+V"), [this] {
-            prepare();
-            if (canvas->configureSelection()) chooseSelection(canvas->selectionOptions.shape);
-            refresh();
+            if (focusedView) toggleFocus();
+            if (canvas->tool!=Tool::Select || activeInspector() || canvas->motionMode())
+                chooseSelection(canvas->selectionOptions.shape);
+            else {dock->show();canvas->setFocus();refresh();}
         });
         command(draw, "Invert selection", QKeySequence("Ctrl+Shift+I"), [this] {
-            prepare(); canvas->invertSelection(); refresh();
+            if (!prepareChange()) return;
+            canvas->invertSelection(); refresh();
         });
         command(draw, "Deselect", QKeySequence("Ctrl+D"), [this] {
-            prepare(); canvas->clearSelection(); refresh();
+            if (!prepareChange()) return;
+            canvas->clearSelection(); refresh();
         });
         command(draw,"Brush studio…",QKeySequence("Ctrl+B"),[this]{brushStudio();});
         command(draw,"New brush…",{},[this]{brushStudio(0,true);});
@@ -3991,17 +4969,23 @@ class Editor final : public QMainWindow {
         command(draw,"Wet mix…",{},[this]{brushStudio(3);});
         command(draw,"Dual brush…",{},[this]{brushStudio(4);});
         command(draw,"Color studio…",QKeySequence("Ctrl+Alt+C"),[this]{openColors();});
+        command(draw,"Floating color picker",{},[this]{toggleFloatingColor();})->setCheckable(true);
         command(draw,"Swap colors",Qt::Key_X,[this]{
             std::swap(canvas->color,canvas->secondary);
             chooseColor(canvas->color);
         });
         command(draw, "Pressure curve…", {}, [this] {
             prepare();
-            bool accepted = false;
-            double value = QInputDialog::getDouble(this, "Pen pressure",
-                "Exponent (lower values make light strokes thicker)", canvas->pressureExponent,
-                .25, 4, 2, &accepted, Qt::WindowFlags(), .05);
-            if (accepted) canvas->pressureExponent = value;
+            QInputDialog pressure(this);
+            pressure.setWindowTitle("Pen pressure · All brushes");
+            pressure.setLabelText("Exponent · Lower values make light strokes thicker");
+            pressure.setInputMode(QInputDialog::DoubleInput);
+            pressure.setDoubleRange(.25,4);
+            pressure.setDoubleDecimals(2);
+            pressure.setDoubleStep(.05);
+            pressure.setDoubleValue(canvas->pressureExponent);
+            if (auto *field=pressure.findChild<QDoubleSpinBox *>()) penValue(field);
+            if (pressure.exec()==QDialog::Accepted) canvas->pressureExponent=pressure.doubleValue();
             refresh();
         });
         auto *linear = command(draw, "Blend in linear light", {}, [this] {
@@ -4029,9 +5013,38 @@ class Editor final : public QMainWindow {
             canvas->pressureShape=actions["Pressure shapes"]->isChecked();
             refresh();
         })->setCheckable(true);
+        command(graphics,"Trim to intersections",{},[this]{
+            if (!prepareChange()) return;
+            canvas->trimEraser=actions["Trim to intersections"]->isChecked();
+            if (canvas->trimEraser) {
+                canvas->wholePathEraser=false;
+                chooseTool(Tool::Eraser);
+            }
+            refresh();
+        })->setCheckable(true);
+        command(graphics,"Fill enclosed regions",{},[this]{
+            canvas->vectorRegions=actions["Fill enclosed regions"]->isChecked();
+            if (fillPanel) fillPanel->sync();
+        })->setCheckable(true);
+        actions["Fill enclosed regions"]->setChecked(true);
+        command(graphics,"Merge adjacent fills",{},[this]{
+            canvas->mergeRegions=actions["Merge adjacent fills"]->isChecked();
+        })->setCheckable(true);
+        command(graphics,"Recolor connected lines",{},[this]{
+            canvas->recolorConnected=actions["Recolor connected lines"]->isChecked();
+        })->setCheckable(true);
+        command(graphics,"Lasso vector points",{},[this]{
+            if (!resolveTransform()) return;
+            canvas->selectVectorPoints=actions["Lasso vector points"]->isChecked();
+            chooseTool(Tool::Select);
+        })->setCheckable(true);
         command(graphics,"Erase whole paths",QKeySequence("Ctrl+Shift+B"),[this]{
             prepare();
             canvas->wholePathEraser=actions["Erase whole paths"]->isChecked();
+            if (canvas->wholePathEraser) {
+                canvas->trimEraser=false;
+                actions["Trim to intersections"]->setChecked(false);
+            }
             refresh();
         })->setCheckable(true);
         graphics->addSeparator();
@@ -4039,8 +5052,9 @@ class Editor final : public QMainWindow {
             toggleRulers(actions["Ruler toolbar"]->isChecked());
         })->setCheckable(true);
         auto *rulerMenu=graphics->addMenu("Add ruler");
-        for (auto kind:{RulerKind::Straight,RulerKind::Curve,RulerKind::Ellipse,RulerKind::Parallel,RulerKind::Measure}) {
+        for (auto kind:{RulerKind::Straight,RulerKind::Curve,RulerKind::Ellipse,RulerKind::Parallel,RulerKind::Measure,RulerKind::Rectangle}) {
             auto *item=command(rulerMenu,RulerBar::name(kind)+" ruler",{},[this,kind]{
+                if (!resolveTransform()) return;
                 toggleRulers(true);
                 rulerBar->create(kind);
             });
@@ -4049,7 +5063,7 @@ class Editor final : public QMainWindow {
         command(graphics,"Fisheye perspective…",{},[this]{guides(true);});
         command(graphics,"Symmetry…",QKeySequence("Ctrl+Alt+Y"),[this]{symmetrySettings();});
         command(graphics,"Enable symmetry",QKeySequence("Shift+R"),[this]{
-            prepare();
+            if (!prepareChange()) return;
             DrawingTools settings=s.project.doc;
             settings.symmetry.enabled=actions["Enable symmetry"]->isChecked();
             canvas->commitTools(std::move(settings));
@@ -4057,13 +5071,14 @@ class Editor final : public QMainWindow {
         })->setCheckable(true);
         command(graphics,"Drawing guides…",QKeySequence("Ctrl+Alt+G"),[this]{guides();});
         command(graphics,"Show guides",QKeySequence("Ctrl+;"),[this]{
-            prepare();
+            if (!prepareChange()) return;
             DrawingTools settings=s.project.doc;
             settings.guide.visible=actions["Show guides"]->isChecked();
             canvas->commitTools(std::move(settings));
             refresh();
         })->setCheckable(true);
         command(graphics,"Drawing assist",{},[this]{
+            if (!prepareChange()) return;
             DrawingTools settings=s.project.doc;
             settings.guide.assist=actions["Drawing assist"]->isChecked();
             canvas->commitTools(std::move(settings));
@@ -4077,6 +5092,28 @@ class Editor final : public QMainWindow {
             canvas->bypassEffects=bypass;
             refresh();
         })->setCheckable(true);
+        auto *quality=fxMenu->addMenu("Effects preview quality");
+        auto *qualityGroup=new QActionGroup(quality);
+        const int savedQuality=QSettings(QSettings::IniFormat,QSettings::UserScope,"Pluto","workspace")
+            .value("preview/effectsDivisor",1).toInt();
+        canvas->effectDivisor=savedQuality==2 || savedQuality==4 ? savedQuality : 1;
+        for (int factor:{1,2,4}) {
+            auto *choice=quality->addAction(factor==1?"Full":factor==2?"Half":"Quarter");
+            qualityGroup->addAction(choice);
+            choice->setObjectName(QString("previewQuality%1").arg(factor));
+            choice->setCheckable(true);
+            choice->setChecked(canvas->effectDivisor==factor);
+            choice->setToolTip("Reduce filter preview resolution without changing exports or sampled colors.");
+            connect(choice,&QAction::triggered,this,[this,factor]{
+                canvas->effectDivisor=factor;
+                live->setPreviewQuality(factor);
+                if (preferences) preferences->setValue("preview/effectsDivisor",factor);
+                canvas->update();
+                refresh();
+            });
+        }
+        command(fxMenu,"Rasterize effects",{},[this]{layers->rasterizeEffects();})
+            ->setToolTip("Render pixel effects on this artwork or static effects across a timeline layer. Keep motion editable.");
         command(fxMenu,"Bake frame to pixels",{},[this]{effects(true);})
             ->setToolTip("Hold this frame as a pixel layer and hide its editable source.");
         auto *rigging=menuBar()->addMenu("&Rig");
@@ -4091,16 +5128,25 @@ class Editor final : public QMainWindow {
         })->setCheckable(true);
         command(rigging,"Edit rest artwork",{},[this]{
             const bool value=actions["Edit rest artwork"]->isChecked();
-            prepare();canvas->restArtwork=value;refresh();
+            if (!prepareChange()) return;
+            canvas->restArtwork=value;refresh();
         })->setCheckable(true);
         auto *animation = menuBar()->addMenu("&Motion");
         command(animation, "Motion mode", Qt::Key_K, [this] { setMotion(effectsOpen() || !canvas->motionMode()); })->setCheckable(true);
+        command(animation,"Property keyframes",{},[this]{
+            if (focusedView) toggleFocus();
+            if (properties->isHidden()) {
+                if (tracks->isHidden()) actions["Toggle timeline"]->trigger();
+                properties->show();
+                properties->sync();
+            } else properties->hide();
+        });
         command(animation, "New transform layer…", QKeySequence("Shift+T"), [this] { editParents(true); });
         command(animation, "Set parent…", QKeySequence("Ctrl+Shift+H"), [this] { editParents(false); });
         command(animation, "Select parent", {}, [this] {
             const int parent=transformParent(s.project.doc,s.target.row);
             if (parent<0) return;
-            prepare();
+            if (!prepareChange()) return;
             timeline->resetSelection();
             if (stackHidden(s.project.doc.layers,parent)) {
                 auto next=s.project.doc;
@@ -4116,12 +5162,12 @@ class Editor final : public QMainWindow {
         command(animation, "Property loop…", QKeySequence("Shift+L"), [this] { editTiming(true); });
         animation->addSeparator();
         command(animation, "Toggle property key", QKeySequence("Ctrl+K"), [this] { if (effectsOpen()) live->toggleKey(); else if (inspectorKeys()) activeInspector()->toggleKey(); else motion->toggleKey(); });
-        command(animation, "Key pose", QKeySequence("Shift+K"), [this] { if (effectsOpen()) live->keyAll(); else motion->keyPose(); });
+        command(animation, "Key pose", QKeySequence("Shift+K"), [this] { if (effectsOpen()) live->keyAll(); else if (puppet->animating()) puppet->keyPose(); else motion->keyPose(); });
         command(animation, "Previous key", QKeySequence("Alt+Left"), [this] { if (effectsOpen()) live->jump(-1); else if (inspectorKeys()) activeInspector()->jumpKey(-1); else motion->jump(-1); });
         command(animation, "Next key", QKeySequence("Alt+Right"), [this] { if (effectsOpen()) live->jump(1); else if (inspectorKeys()) activeInspector()->jumpKey(1); else motion->jump(1); });
         animation->addSeparator();
         command(animation, "Copy keys", QKeySequence::Copy, [this] { timeline->copySelectedKeys(); });
-        command(animation, "Paste keys", QKeySequence::Paste, [this] { timeline->pasteKeys(); });
+        command(animation, "Paste keys", QKeySequence::Paste, [this] { timeline->pasteKeys(true); });
         command(animation, "Delete keys", Qt::Key_Backspace, [this] { timeline->deleteSelectedKeys(); })
             ->setShortcuts({Qt::Key_Backspace,Qt::Key_Delete});
         motionMenu = timeline->keyMenu();
@@ -4147,12 +5193,15 @@ class Editor final : public QMainWindow {
         command(timing, "Duplicate drawing", Qt::Key_D, [this] { edit(ExposureEdit::Duplicate); });
         command(timing, "Extend drawing", QKeySequence("Shift+D"), [this] { edit(ExposureEdit::Extend); });
         command(timing, "Split hold", Qt::Key_S, [this] {
-            if (!s.row().instance.source.isEmpty()) splitSymbol();
+            if (timeline->soundSelected()) timeline->splitSound();
+            else if (timelineClip(s.project.doc,s.target.row)) timeline->splitClip();
+            else if (!s.row().instance.source.isEmpty()) splitSymbol();
             else edit(ExposureEdit::Split);
         });
         command(timing, "Clear artwork", QKeySequence("Shift+Backspace"), [this] { edit(ExposureEdit::Clear); });
         command(timing, "Delete drawing", Qt::Key_Backspace, [this] {
-            if (activeInspector()==spacing) spacing->removeMark();
+            if (timeline->soundSelected()) timeline->removeSound();
+            else if (activeInspector()==spacing) spacing->removeMark();
             else edit(ExposureEdit::Delete);
         });
         timing->addSeparator();
@@ -4173,6 +5222,15 @@ class Editor final : public QMainWindow {
         command(timing, "Last frame", Qt::Key_End, [this] { seek(s.project.doc.length - 1); timeline->revealPlayhead(); });
         command(timing, "Play or pause", Qt::Key_Space, [this] { togglePlayback(); })
             ->setShortcuts({Qt::Key_Space, Qt::Key_Return, Qt::Key_Enter});
+        auto *thumbnails=command(timing,"Drawing thumbnails",{},[this] {
+            profiles.current.thumbnails=actions["Drawing thumbnails"]->isChecked();
+            timeline->setThumbnails(profiles.current.thumbnails);
+            saveWorkspace();
+        });
+        thumbnails->setCheckable(true);
+        thumbnails->setChecked(true);
+        timing->addAction(actions["Add frame marker…"]);
+        command(timing,"Frame markers",{},[this]{markersRequested=true;showPoses(true);});
         command(timing, "Loop range…", Qt::Key_L, [this] { beginTime(TimeMode::Loop); });
         command(timing, "Onion skins", Qt::Key_O, [this] {
             prepare();
@@ -4205,7 +5263,7 @@ class Editor final : public QMainWindow {
             else openReferences();
         });
         command(view,"Show or hide references",QKeySequence("Shift+Z"),[this]{
-            prepare();
+            if (!prepareChange()) return;
             references->toggleVisibility();
         });
         view->addSeparator();
@@ -4215,7 +5273,7 @@ class Editor final : public QMainWindow {
         command(view,"Actual size",{},[this]{canvas->setViewScale(1.);});
         command(view,"Reset rotation",{},[this]{canvas->rotate(-canvas->viewState().angle);});
         view->addSeparator();
-        command(view, "Pan", Qt::Key_H, [this] { chooseTool(Tool::Hand); });
+        command(view, "Pan", Qt::Key_H, [this] { setHand(!canvas->navigationHand); });
         command(view, "Fit canvas", Qt::Key_0, [this] { prepare(); canvas->resetView(); refresh(); });
         command(view, "Center artwork", Qt::Key_C, [this] { canvas->focusArtwork(); });
         command(view, "Zoom in", QKeySequence::ZoomIn, [this] { canvas->zoomBy(1.25, canvas->rect().center()); });
@@ -4266,7 +5324,9 @@ class Editor final : public QMainWindow {
         dock->setWidget(host);
         dock->installEventFilter(this);
         canvas->installEventFilter(this);
-        drawer->closeRequested=[this]{leaveInspector();};
+        drawer->closeRequested=[this]{
+            if (resolveTransform()) leaveInspector();
+        };
         drawer->pinChanged=[this]{
             prepare();
             canvas->drawingWithDrawer=false;
@@ -4277,6 +5337,9 @@ class Editor final : public QMainWindow {
         auto *side = new QVBoxLayout(panel);
         side->setContentsMargins(12,10,12,8);
         side->setSpacing(7);
+        selectionActions=new SelectionActions(*canvas,s,actions);
+        selectionActions->canMask=[this]{return layers->canMaskSelection();};
+        selectionActions->maskSelection=[this]{layers->maskSelection();canvas->setFocus();refresh();};
         selectionPanel=new SelectionPanel(*canvas);
         selectionPanel->choose=[this](Shape shape){chooseSelection(shape);};
         selectionPanel->invert=[this]{actions["Invert selection"]->trigger();};
@@ -4284,6 +5347,9 @@ class Editor final : public QMainWindow {
         side->addWidget(selectionPanel);
         pickerPanel=new PickerPanel(*canvas);
         side->addWidget(pickerPanel);
+        pickerDone=button(side,"Done","Return to the previous tool",[this]{chooseTool(beforePicker);});
+        pickerDone->setObjectName("pickerDone");
+        pickerDone->setMinimumHeight(36);
         auto section=[side](QWidget *&widget){
             widget=new QWidget;
             auto *box=new QVBoxLayout(widget);
@@ -4298,14 +5364,17 @@ class Editor final : public QMainWindow {
         brushRow->setSpacing(6);
         brushButton=new BrushPicker;
         brushRow->addWidget(brushButton,1);
+        brushOutput=new BrushOutput(*canvas,s);
+        brushRow->addWidget(brushOutput);
         brushButton->selected=[this](const Preset &preset) {
-            prepare();
+            if (!prepareChange()) return;
+            canvas->nextStroke.reset();
             canvas->brush=preset.brush;
             canvas->penSize=qRound(preset.width);
             strength->setValue(qRound(preset.strength));
             saveInksSoon();
             chooseTool(canvas->tool==Tool::Figure ? Tool::Figure : Tool::Pen);
-            if (canvas->brush.active() && s.row().graphic())
+            if (canvas->brush.active() && s.graphicRow().graphic())
                 tip->setText("Use a pixel drawing for textured strokes. Vector paths use solid ink.");
         };
         brushStudioButton=control(brushRow,{},"Brush studio…");
@@ -4313,72 +5382,48 @@ class Editor final : public QMainWindow {
         iconButton(brushStudioButton,Glyph::Sliders,"Edit brushes in Brush Studio",32);
         brushStudioButton->setIcon(brushWrenchIcon());
         auto *brushBox=section(brushFields);
-        brushBox->setSpacing(7);
+        brushBox->setSpacing(4);
+        smudgeMode=new QLabel;
+        smudgeMode->setObjectName("smudgeMode");
+        smudgeMode->setStyleSheet(ui::style("color:@accent;"));
+        brushBox->addWidget(smudgeMode);
         figurePanel=new FigurePanel(*canvas);
         figurePanel->selected=[this]{chooseTool(Tool::Figure);};
         brushBox->addWidget(figurePanel);
-        // Give each slider its own row so Fill can replace brush-only controls.
-        auto sliderRow = [brushBox](QString name, int low, int high, int value, QWidget *result) {
-            auto *field = new QWidget;
-            auto *row = new QHBoxLayout(field);
-            row->setContentsMargins(0,0,0,0);
-            auto *title = new QLabel(name);
-            title->setFixedWidth(std::max(54,title->fontMetrics().horizontalAdvance("Threshold")));
-            title->setStyleSheet(ui::style("color:@muted;"));
-            row->setSpacing(8);
-            row->addWidget(title);
-            auto *bar = new QSlider(Qt::Horizontal);
-            bar->setRange(low, high);
-            bar->setValue(value);
-            bar->setFocusPolicy(Qt::NoFocus);
-            bar->setAccessibleName(name);
-            row->addWidget(bar, 1);
-            result->setFixedWidth(54);
-            row->addWidget(result);
-            brushBox->addWidget(field);
-            return bar;
+        // Keep slider models for commands and project examples. A single pen row
+        // owns the gesture, with the ordinary spin editor available by keyboard.
+        auto field=[brushBox](QString label,QString id,int low,int high,int initial,
+                              QSpinBox *&box,QString suffix={},bool log=false) {
+            auto *slider=new QSlider(Qt::Horizontal);
+            slider->setRange(low,high);
+            slider->setValue(initial);
+            slider->setAccessibleName(label);
+            box=new QSpinBox;
+            box->setObjectName(id);
+            box->setAccessibleName(label);
+            box->setKeyboardTracking(false);
+            box->setRange(low,high);
+            box->setValue(initial);
+            box->setSuffix(suffix);
+            box->setMinimumWidth(52);
+            brushBox->addWidget(penRow(label,box,slider,log));
+            QObject::connect(box,&QSpinBox::valueChanged,slider,&QSlider::setValue);
+            QObject::connect(slider,&QSlider::valueChanged,box,&QSpinBox::setValue);
+            return slider;
         };
-        fillThresholdValue=new QSpinBox;
-        fillThresholdValue->setObjectName("fillThresholdValue");
-        fillThresholdValue->setAccessibleName("Fill threshold value");
-        fillThresholdValue->setRange(0,255);
-        fillThresholdValue->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        fillThresholdValue->setAlignment(Qt::AlignCenter);
-        fillThresholdValue->setFixedHeight(26);
-        fillThreshold=sliderRow("Threshold",0,255,canvas->fillOptions.threshold,fillThresholdValue);
+        fillThreshold=field("Threshold","fillThresholdValue",0,255,canvas->fillOptions.threshold,fillThresholdValue);
         fillThreshold->setObjectName("fillThreshold");
-        fillThreshold->setAccessibleName("Fill threshold");
-        fillThreshold->setToolTip("0 matches the exact shade. Increase to include more neighboring shades, up to 255.");
-        fillThresholdValue->setToolTip(fillThreshold->toolTip());
-        connect(fillThresholdValue,&QSpinBox::valueChanged,fillThreshold,&QSlider::setValue);
-        connect(fillThreshold,&QSlider::valueChanged,this,[this](int value) {
-            canvas->fillOptions.threshold=value;
-            if (fillThresholdValue->value()!=value) fillThresholdValue->setValue(value);
-        });
-        auto slider = [sliderRow](QString name, int low, int high, int value, QLabel *&result) {
-            result = new QLabel;
-            result->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            return sliderRow(name,low,high,value,result);
-        };
-        sizeValue=new QSpinBox;
-        sizeValue->setObjectName("canvasBrushSize");
+        fillThresholdValue->setAccessibleName("Fill threshold value");
+        fillThresholdValue->setToolTip("0 matches the exact shade. Drag or tap to choose 0–255.");
+        connect(fillThreshold,&QSlider::valueChanged,this,[this](int value){canvas->fillOptions.threshold=value;});
+        sizeSlider=field("Size","canvasBrushSize",canvas->brush.minSize,canvas->brush.maxSize,
+                         canvas->brushSize(),sizeValue," px",true);
         sizeValue->setAccessibleName("Brush size in pixels");
-        sizeValue->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        sizeValue->setKeyboardTracking(false);
-        sizeValue->setAlignment(Qt::AlignCenter);
-        sizeValue->setSuffix(" px");
-        sizeValue->setRange(canvas->brush.minSize,canvas->brush.maxSize);
-        sizeValue->setValue(canvas->brushSize());
-        sizeSlider=sliderRow("Size",canvas->brush.minSize,canvas->brush.maxSize,canvas->brushSize(),sizeValue);
-        const auto largestSize=QString::number(MaxBrushSize)+" px";
-        sizeValue->setFixedWidth(std::max(72,sizeValue->fontMetrics().horizontalAdvance(largestSize)+18));
-        sizeValue->setFixedHeight(26);
-        connect(sizeValue,&QSpinBox::valueChanged,sizeSlider,&QSlider::setValue);
-        strength = slider("Strength", 1, 100, canvas->strength, strengthLabel);
-        strengthLabel->setText("100%");
-        QLabel *smoothLabel;
-        smooth = slider("Smooth", 0, 90, canvas->smoothing, smoothLabel);
-        smoothLabel->setText("Off");
+        strength=field("Strength","brushStrengthValue",1,100,canvas->strength,strengthValue,"%");
+        smooth=field("Smooth","smoothValue",0,90,canvas->smoothing,smoothValue,"%");
+        auto resetStroke=[this]{brushButton->sync(canvas->brush,canvas->brushSize(),canvas->strength);};
+        penPreview(sizeValue,[this](double v){brushButton->sync(canvas->brush,qRound(v),canvas->strength);},resetStroke);
+        penPreview(strengthValue,[this](double v){brushButton->sync(canvas->brush,canvas->brushSize(),qRound(v));},resetStroke);
         connect(sizeSlider, &QSlider::valueChanged, this, [this](int size) {
             if (canvas->tool == Tool::Eraser) canvas->eraserSize = size;
             else {
@@ -4393,12 +5438,8 @@ class Editor final : public QMainWindow {
             canvas->strength = value;
             brushButton->sync(canvas->brush,canvas->penSize,value);
             saveInksSoon();
-            strengthLabel->setText(QString::number(value) + "%");
         });
-        connect(smooth, &QSlider::valueChanged, this, [this, smoothLabel](int value) {
-            canvas->smoothing = value;
-            smoothLabel->setText(value ? QString::number(value) + "%" : "Off");
-        });
+        connect(smooth,&QSlider::valueChanged,this,[this](int value){canvas->smoothing=value;});
         auto *assistRow=new QHBoxLayout;
         assistRow->setSpacing(6);
         brushBox->addLayout(assistRow);
@@ -4406,7 +5447,7 @@ class Editor final : public QMainWindow {
         shapeToggle->setObjectName("shapeAssist");
         shapeToggle->setCheckable(true);
         shapeToggle->setIcon(SelectionPanel::icon(Shape::Ellipse));
-        shapeToggle->setToolTip("Hold at the end of a stroke to recognize a shape. Shift+H toggles Shape Assist.");
+        shapeToggle->setToolTip(withKey("Hold at the end of a stroke to recognize a shape","Shape Assist"));
         shapeDelay=new QComboBox;
         shapeDelay->setObjectName("shapeDelay");
         shapeDelay->setAccessibleName("Shape Assist hold delay");
@@ -4427,22 +5468,48 @@ class Editor final : public QMainWindow {
         });
         auto *inkBox=section(inkFields);
         auto *palette = new QHBoxLayout;
-        palette->setSpacing(5);
+        palette->setSpacing(3);
         inkBox->addLayout(palette);
         swatch = control(palette,"","Color studio…");
-        swatch->setFixedSize(50,28);
-        swatch->setStyleSheet("QPushButton{padding:0;}");
+        swatch->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(swatch,&QPushButton::customContextMenuRequested,this,[this]{
+            actions["Floating color picker"]->trigger();
+        });
+        swatch->setFixedSize(35,26);
+        swatch->setStyleSheet("QPushButton{padding:0;min-height:0;}");
+        auto *pin=control(palette,"","Floating color picker");
+        pin->setObjectName("pinColorPicker");
+        iconButton(pin,Glyph::Pin,"Pin the color picker on the canvas",26);
+        pin->setCheckable(true);
+        connect(actions["Floating color picker"],&QAction::toggled,pin,&QPushButton::setChecked);
         iconButton(control(palette, "", "Swap colors"),Glyph::Swap,{},26);
         palette->addStretch();
+        brushMore=button(palette,"Stroke","Smoothing and Shape Assist");
+        brushMore->setCheckable(true);
+        brushMore->setObjectName("brushMore");
+        brushMore->setFixedHeight(26);
+        connect(brushMore,&QPushButton::toggled,this,[this]{syncTools();});
+        inkBox->setSpacing(2);
+        auto *chips=new QHBoxLayout;
+        chips->setSpacing(0);
+        inkBox->addLayout(chips);
         for (int i = 0; i < colors.size(); ++i) {
-            auto *b = button(palette, "", colors[i], [this, i] { chooseColor(QColor(colors[i])); });
-            b->setFixedSize(18,18);
+            auto *b = button(chips, "", colors[i], [this, i] { chooseColor(QColor(colors[i])); });
+            b->setObjectName("quickSwatch"+QString::number(i));
+            b->setCheckable(true);
+            color_controls::paletteButton(b,QColor(colors.at(i)));
             swatches.append(b);
         }
         toolSettings = button(side, "", "Options for the active tool", [this] {
-            if (fillThreshold->isVisible()) actions["Fill settings…"]->trigger();
-            else actions["Deselect"]->trigger();
+            if (canvas->tool==Tool::Fill && (fillThreshold->parentWidget()->isVisible() || s.graphicRow().vectorArt)) {
+                fillExpanded=!fillExpanded;
+                refresh();
+            } else actions["Deselect"]->trigger();
         });
+        toolSettings->setObjectName("activeToolOptions");
+        fillPanel=new FillPanel(*canvas,s,{actions["Fill enclosed regions"],actions["Merge adjacent fills"],
+                                          actions["Recolor connected lines"]});
+        side->addWidget(fillPanel);
         auto *divider=new QWidget;
         divider->setFixedHeight(1);
         divider->setStyleSheet(ui::style("background:@line;"));
@@ -4476,7 +5543,7 @@ class Editor final : public QMainWindow {
         iconButton(create,Glyph::Graphic);
         auto *import = button(insertRow, "", "Import images, PSD, SVG, movies or sound");
         auto *imports = new QMenu(import);
-        for (const auto &key : {"Import background…", "Import PSD…", "Import SVG…", "Import PNG sequence…", "Import video…", "Import sound…"})
+        for (const auto &key : {"Import background…", "Import PSD…", "Import SVG…", "Import image sequence…", "Import video…", "Import sound…"})
             imports->addAction(actions[key]);
         import->setMenu(imports);
         iconButton(import,Glyph::Import);
@@ -4490,6 +5557,12 @@ class Editor final : public QMainWindow {
         details->setCheckable(true);
         connect(details,&QPushButton::toggled,monitor,&QWidget::setVisible);
         monitor->hide();
+        pressureTest=new PressureTest(*canvas);
+        monitorLayout->addWidget(pressureTest);
+        auto *response=new QHBoxLayout;
+        monitorLayout->addLayout(response);
+        button(response,"All brushes","Edit the global pressure exponent",[this]{actions["Pressure curve…"]->trigger();});
+        button(response,"This brush","Edit pressure dynamics for this brush",[this]{brushStudio(5);});
         input = label(monitorLayout, "", "font-weight:600;color:#8CBDF2;");
         values = label(monitorLayout, "", "font-family:Menlo,Consolas,monospace;font-size:11px;color:#B3B8C0;");
         values->setMinimumHeight(74);
@@ -4538,7 +5611,7 @@ class Editor final : public QMainWindow {
         mark.setDevicePixelRatio(2.);
         logo->setPixmap(mark);
         logo->setFixedSize(36,36);
-        auto *wordmark=label(file,"Pluto","font-weight:700;font-size:18px;color:#EBEDF0;");
+        auto *wordmark=label(file,"Pluto",ui::style("font-weight:700;font-size:18px;color:@text;"));
         wordmark->setObjectName("projectWordmark");
         for (auto *target:{logo,wordmark}) {
             target->setCursor(Qt::PointingHandCursor);
@@ -4567,7 +5640,7 @@ class Editor final : public QMainWindow {
         auto *scenes = button(file, "…", "Scene actions");
         auto *manage = new QMenu(scenes);
         for (const auto &key : {"New scene…", "Duplicate scene…", "Rename scene…", "Move earlier",
-                                "Move later", "Delete scene", "Scene duration…", "Project frame rate…", "Extend canvas…"})
+                                "Move later", "Delete scene", "Scene duration…", "Project frame rate…", "Extend canvas…", "Crop canvas…"})
             manage->addAction(actions[key]);
         scenes->setMenu(manage);
         iconButton(scenes,Glyph::More);
@@ -4576,6 +5649,22 @@ class Editor final : public QMainWindow {
         title->setTextFormat(Qt::PlainText);
         title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         title->setMinimumWidth(46);
+#ifdef PLUTO_CODEX_BRIDGE
+        connectionBadge=new QPushButton;
+        connectionBadge->setObjectName("codexConnection");
+        connectionBadge->setFocusPolicy(Qt::TabFocus);
+        connectionBadge->setStyleSheet(ui::style("QPushButton{background:@selected;color:@onSelected;border-radius:5px;padding:4px 13px 4px 6px;}"));
+        auto *details=new QMenu(connectionBadge);
+        connectionTarget=details->addAction(QString{});connectionTarget->setEnabled(false);
+        lastAction=details->addAction(QString{});lastAction->setEnabled(false);
+        details->addSeparator();
+        disconnectCodex=details->addAction("Disconnect",this,[this]{
+            if(codex.running()) actions["Connect to Codex"]->trigger();
+        });
+        connectionBadge->setMenu(details);
+        connectionBadge->hide();
+        file->addWidget(connectionBadge);
+#endif
         file->addSpacing(4);
         status = label(file, "", dim);
         file->addStretch(1);
@@ -4607,14 +5696,16 @@ class Editor final : public QMainWindow {
         });
         tool(file,Glyph::Sidebar,"Inspector");
         file->addSpacing(4);
-        auto *output = button(file, "", "Export GIF, MOV, MP4, PSD or images");
+        auto *output = button(file, "", "Export GIF, MOV, WebM, MP4, PSD or images");
         output->setObjectName("accent");
         auto *exportMenu = new QMenu(output);
         exportMenu->addAction(actions["Export MP4…"]);
         exportMenu->addAction(actions["Export animated GIF…"]);
-        exportMenu->addAction(actions["Export transparent MOV…"]);
+        exportMenu->addAction(actions["Export transparent video…"]);
         exportMenu->addSeparator();
         exportMenu->addAction(actions["Export layered PSD…"]);
+        exportMenu->addAction(actions["Export animated PSD…"]);
+        exportMenu->addAction(actions["Export compatibility copy…"]);
         exportMenu->addAction(actions["Export current PNG…"]);
         exportMenu->addAction(actions["Export image sequence…"]);
         output->setMenu(exportMenu);
@@ -4652,6 +5743,7 @@ class Editor final : public QMainWindow {
         splitter->addWidget(workspace);
         rulerBar=new RulerBar(s,*canvas);
         rulerBar->prepare=[this]{chooseTool(Tool::Pen);};
+        rulerBar->resolveTransform=[this]{return resolveTransform();};
         rulerBar->openGuides=[this]{guides();};
         rulerBar->openSymmetry=[this]{symmetrySettings();};
         rulerBar->closeBar=[this]{toggleRulers(false);};
@@ -4678,23 +5770,48 @@ class Editor final : public QMainWindow {
         tools->setSpacing(5);
         pen = control(tools, "", "Brush");
         eraser = control(tools, "", "Eraser");
+        eraser->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(eraser,&QPushButton::customContextMenuRequested,this,[this](QPoint p){
+            QMenu menu;
+            menu.addAction(actions["Trim to intersections"]);
+            menu.addAction(actions["Erase whole paths"]);
+            addShortcutEditor(menu,"Eraser");
+            menu.exec(eraser->mapToGlobal(p));
+        });
+        smudge = control(tools, "", "Smudge");
+        smudge->setIcon(workspaceIcon(Glyph::Smudge,ink));
+        smudge->setAccessibleName("Smudge");
         fill = control(tools, "", "Fill");
+        fill->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(fill,&QPushButton::customContextMenuRequested,this,[this](QPoint p){
+            QMenu menu;
+            if (!s.graphicRow().vectorArt) menu.addAction(actions["Fill settings…"]);
+            else for (auto key:{"Fill enclosed regions","Merge adjacent fills","Recolor connected lines"})
+                menu.addAction(actions[key]);
+            addShortcutEditor(menu,"Fill");
+            menu.exec(fill->mapToGlobal(p));
+        });
         figureTool=control(tools,"","Shapes");
         figureTool->setObjectName("figureTool");
         figureTool->setAccessibleName("Shapes");
         figureTool->setIcon(FigurePanel::toolIcon());
         figureTool->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(figureTool,&QPushButton::customContextMenuRequested,this,[this](QPoint point){
-            figurePanel->showMenu(figureTool->mapToGlobal(point));
+            QMenu menu;
+            figurePanel->addChoices(menu);
+            addShortcutEditor(menu,"Shapes");
+            menu.exec(figureTool->mapToGlobal(point));
         });
         selectTool = control(tools, "", "Select");
         selectTool->setAccessibleName("Lasso and shape selections");
-        selectTool->setToolTip("Freehand lasso   V   ·   Right-click for selection tools");
+        selectTool->setToolTip(withKey("Freehand lasso","Select")+"   ·   Right-click for selection tools");
         selectTool->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(selectTool,&QPushButton::customContextMenuRequested,this,[this](QPoint point){
             QMenu menu;
             for (auto shape:{Shape::Freehand,Shape::Rectangle,Shape::Ellipse,Shape::Polygon,Shape::Wand})
                 menu.addAction(actions[SelectionPanel::name(shape)]);
+            if (s.graphicRow().vectorArt) menu.addAction(actions["Lasso vector points"]);
+            addShortcutEditor(menu,"Select");
             menu.exec(selectTool->mapToGlobal(point));
         });
         wandTool=control(tools,"","Magic wand");
@@ -4719,17 +5836,17 @@ class Editor final : public QMainWindow {
         hand->setIcon(workspaceIcon(Glyph::Hand,ink));
         fill->setIcon(workspaceIcon(Glyph::Fill,ink));
         selectTool->setIcon(SelectionPanel::icon(lastLasso));
-        for (auto *b : {pen, eraser, fill, figureTool, selectTool, wandTool, picker, hand}) {
+        for (auto *b : {pen, eraser, smudge, fill, figureTool, selectTool, wandTool, picker, hand}) {
             b->setCheckable(true);
             b->setFixedSize(36, 36);
             b->setIconSize({22, 22});
         }
         textTool=button(tools,{},"Text  ·  Edit or add a title",[this]{
-            graphic(s.row().title?GraphicEdit::Edit:GraphicEdit::Title);
+            graphic(s.graphicRow().title?GraphicEdit::Edit:GraphicEdit::Title);
         });
         textTool->setIcon(workspaceIcon(Glyph::Text,ink));
         pathTool=button(tools,{},"Paths  ·  Edit or draw paths",[this]{
-            graphic(s.row().vectorArt?GraphicEdit::Edit:GraphicEdit::Vector);
+            graphic(s.graphicRow().vectorArt?GraphicEdit::Edit:GraphicEdit::Vector);
         });
         pathTool->setIcon(workspaceIcon(Glyph::Path,ink));
         meshTool=control(tools,"","Mesh deformation…");
@@ -4750,6 +5867,7 @@ class Editor final : public QMainWindow {
             QMenu menu;
             for (auto key:{"Ruler toolbar","Drawing guides…","Fisheye perspective…","Show guides",
                            "Drawing assist","Symmetry…","Enable symmetry"}) menu.addAction(actions[key]);
+            addShortcutEditor(menu,"Ruler toolbar");
             menu.exec(rulerTool->mapToGlobal(point));
         });
         auto *nav=control(tools,"","Navigator");
@@ -4766,7 +5884,16 @@ class Editor final : public QMainWindow {
         pathTool->setProperty("commandId","Paths");
         for (auto *b:rail->findChildren<QPushButton *>()) {
             b->setFocusPolicy(Qt::TabFocus);
-            toolButtons.insert(b->property("commandId").toString(),b);
+            const auto commandId=b->property("commandId").toString();
+            toolButtons.insert(commandId,b);
+            if (b->contextMenuPolicy()==Qt::CustomContextMenu || !actions.contains(commandId)) continue;
+            b->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(b,&QPushButton::customContextMenuRequested,this,[this,b,commandId](QPoint point) {
+                QMenu menu;
+                menu.addAction(actions.value(commandId));
+                addShortcutEditor(menu,commandId);
+                menu.exec(b->mapToGlobal(point));
+            });
         }
         stripOrder=workspaceTools();
         body->addWidget(canvas, 1);
@@ -4778,6 +5905,12 @@ class Editor final : public QMainWindow {
         groupButton=tool(sub,Glyph::Loop,"Group playback…");
         symbolButton = button(sub,"","Create and reuse animation clips");
         auto *symbolMenu = new QMenu(symbolButton);
+        auto *placements=symbolMenu->addSection("Linked placements");
+        connect(symbolMenu,&QMenu::aboutToShow,this,[this,placements]{
+            const auto id=s.childTarget()?s.artwork()->instance.source:s.row().instance.source;
+            placements->setVisible(!id.isEmpty());
+            if (!id.isEmpty()) placements->setText(QString("%1 linked placements").arg(symbolops::uses(s.project.doc,id)));
+        });
         for (const auto &key : {"Project assets…","Symbol library…","New symbol…","Convert to symbol…","Edit source",
                                 "Instance settings…","Make independent…"}) symbolMenu->addAction(actions[key]);
         symbolMenu->addSeparator();
@@ -4796,13 +5929,25 @@ class Editor final : public QMainWindow {
         morphButton->setCheckable(true);
         revealButton->setCheckable(true);
         editSourceButton = tool(sub,Glyph::Edit,"Edit source");
+        editSourceButton->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(editSourceButton,&QWidget::customContextMenuRequested,this,[this](QPoint at){
+            const auto id=s.childTarget() ? s.artwork()->instance.source : s.row().instance.source;
+            QMenu menu;
+            menu.addSection(QString("%1 linked placements").arg(symbolops::uses(s.project.doc,id)));
+            menu.addAction("Edit shared source",actions["Edit source"],&QAction::trigger);
+            menu.addAction(actions["Make independent…"]);
+            menu.exec(editSourceButton->mapToGlobal(at));
+        });
         originalFrame=button(sub,"","Go to the original frame of this group cycle",[this]{
             const int f=layerFrame(s.project.doc,s.target.row,s.target.frame);
             if (f>=0) {seek(f); timeline->revealPlayhead();}
         });
         iconButton(originalFrame,Glyph::Back);
         tip = new CanvasNotice(canvas);
+        eraseBar=new VectorEraseBar(*canvas,s);
+        guideActions=new GuideActions(*canvas,s);
         timeStack->setFixedHeight(40);
+        main->addWidget(poses->favoriteBar());
         main->addWidget(timeStack);
         transport = strip(nullptr, 40);
         timeStack->addWidget(transport);
@@ -4818,6 +5963,17 @@ class Editor final : public QMainWindow {
         edits->addStretch(1);
         motionButton = tool(edits,Glyph::Motion,"Motion mode");
         motionButton->setCheckable(true);
+        tool(edits,Glyph::KeyList,"Property keyframes")->setObjectName("propertyKeysButton");
+        properties->unit=[this]{return timeline->frameWidth();};
+        properties->labelWidth=[this]{return timeline->trackLabelWidth();};
+        properties->scroll=[this]{return tracks->horizontalScrollBar()->value();};
+        properties->prepare=[this]{return prepareChange();};
+        properties->changed=[this]{refresh();timeline->revealPlayhead();};
+        properties->seek=[this](int f){seek(f);timeline->revealPlayhead();};
+        properties->notice=[this](QString error){tip->setText(error);};
+        connect(tracks->horizontalScrollBar(),&QScrollBar::valueChanged,properties,&PropertyKeys::alignTimeline);
+        connect(tracks->horizontalScrollBar(),&QScrollBar::rangeChanged,properties,&PropertyKeys::alignTimeline);
+        main->addWidget(properties);
         auto controls = [edits](QWidget *&part) {
             part = new QWidget;
             part->setStyleSheet("QWidget#controls{background:transparent;}");
@@ -4831,11 +5987,44 @@ class Editor final : public QMainWindow {
         };
         auto *exposures = controls(drawingControls);
         tool(exposures,Glyph::Drawing,"Add drawing")->setObjectName("exposureShortcut");
-        tool(exposures,Glyph::Split,"Split hold")->setObjectName("exposureShortcut");
+        splitExposure=tool(exposures,Glyph::Split,"Split hold");
+        splitExposure->setObjectName("exposureShortcut");
+        for (int n=1;n<=3;++n) {
+            auto *b=button(exposures,QString("%1f").arg(n),QString("Hold for %1 frame(s)").arg(n),
+                           [this,n]{timeline->setHold(n);});
+            b->setFixedSize(27,26);
+            b->setStyleSheet("padding:0;");
+            holdPresets[n-1]=b;
+        }
+        compactHold=button(exposures,"Hold","Choose hold duration");
+        compactHold->setObjectName("timelineCompactHold");
+        compactHold->setFixedSize(46,32);
+        compactHold->setStyleSheet("QPushButton{padding:0;}QPushButton::menu-indicator{width:0;}");
+        compactHold->hide();
+        holdExact=button(exposures,"#f","Set exact hold duration",[this]{timeline->setHold();});
+        holdExact->setFixedSize(29,26);
+        holdExact->setStyleSheet("padding:0;");
+        reverseDrawings=button(exposures,"Reverse","Reverse selected drawings",[this]{timeline->retimeSelection(true);});
+        stretchDrawings=button(exposures,"Retime","Set selected duration",[this]{timeline->retimeSelection(false);});
+        clipStart=button(exposures,"Start","Move clip to frame",[this]{timeline->setClipField(false);});
+        clipDuration=button(exposures,"Duration","Set clip duration",[this]{timeline->setClipField(true);});
+        videoTime=button(exposures,"Time","Edit video time cues",[this]{showPoses(true);});
+        // These mutually exclusive controls must not all contribute to the
+        // initial dock geometry. The first resize reveals the active set.
+        for (auto *b:holdPresets) b->hide();
+        for (auto *b:{holdExact,reverseDrawings,stretchDrawings,clipStart,clipDuration,videoTime}) b->hide();
         tool(exposures,Glyph::Duplicate,"Duplicate drawing")->setObjectName("exposureShortcut");
         auto *more = button(exposures, "", "Drawing edits and magnetic timing");
         auto *timingMenu = new QMenu(more);
         for (const auto *name:{"Add drawing","Split hold","Duplicate drawing"}) timingMenu->addAction(actions[name]);
+        auto *holds=timingMenu->addMenu("Hold duration");
+        for (int n=1;n<=3;++n) holds->addAction(QString("%1f").arg(n),this,[this,n]{timeline->setHold(n);});
+        holds->addAction("Exact…",this,[this]{timeline->setHold();});
+        compactHold->setMenu(holds);
+        timingMenu->addAction("Clear selection",this,[this]{timeline->resetSelection(true);refresh();});
+        connect(timingMenu,&QMenu::aboutToShow,this,[this,holds]{
+            holds->menuAction()->setVisible(timeline->selectedDrawings().size()==1 && !timeline->soundSelected());
+        });
         timingMenu->addSeparator();
         timingMenu->addMenu(timeline->editMenu());
         timingMenu->addSeparator();
@@ -4854,7 +6043,8 @@ class Editor final : public QMainWindow {
         divider(edits);
         onion = tool(edits,Glyph::Onion,"Onion skins");
         onion->setCheckable(true);
-        onion->setToolTip("Onion skins  ·  O\nRight-click for Shift & Trace and Inbetween Assist  ·  Shift+O");
+        onion->setToolTip(withKey("Onion skins","Onion skins")+"\n"+
+            withKey("Right-click for Shift & Trace and Inbetween Assist","Onion settings…"));
         onion->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(onion,&QWidget::customContextMenuRequested,this,[this]{openOnions();});
         loopButton = control(edits, "", "Loop range…");
@@ -4876,6 +6066,21 @@ class Editor final : public QMainWindow {
         durationButton = control(timing, "", "Scene duration…");
         durationButton->setObjectName("timelineDuration");
         timing->addStretch(1);
+        timeSelect=button(timing,"Select","Tap to toggle items, sweep to select a range");
+        timeSelect->setCheckable(true);
+        timeSelect->setObjectName("timelineSelect");
+        timeSelect->setFixedSize(62,32);
+        timeSelect->setStyleSheet("padding:0;");
+        connect(timeSelect,&QPushButton::toggled,this,[this](bool on) {
+            timeline->setPenSelect(on);
+            if (on) tip->setText("Tap or sweep to select · Done keeps the selection");
+        });
+        timeline->penSelectChanged=[this](int count){
+            const QSignalBlocker block(timeSelect);
+            const bool on=timeline->penSelect();
+            timeSelect->setChecked(on);
+            timeSelect->setText(!on?"Select":count>99?"Done 99+":count?QString("Done %1").arg(count):"Done");
+        };
         scale = control(timing,"","Extend canvas…");
         scale->setIcon(workspaceIcon(Glyph::Frame));
         for (auto *b:{counter,loopButton,rate,durationButton,scale}) {
@@ -4924,6 +6129,7 @@ public:
     void startHome() {showHome(false);}
 
     ~Editor() override {
+        if (savedVersionTask) savedVersionTask->wait();
         finishPendingBackup();
         // QMainWindow hides the dock during base destruction, after the
         // editor state and parts of its layout have already been released.
@@ -4951,12 +6157,6 @@ public:
         QPushButton#accent:hover{background:#B2D3F6;}
         QPushButton#accent:disabled{color:@dim;background:@bar;}
         QMainWindow::separator{background:@well;width:1px;height:1px;}
-        QSlider::groove:horizontal{height:4px;background:@line;border-radius:2px;}
-        QSlider::sub-page:horizontal{background:#849DB6;border-radius:2px;}
-        QSlider::handle:horizontal{background:#D5D9DF;width:12px;margin:-4px 0;border-radius:6px;}
-        QSlider::handle:horizontal:hover,QSlider::handle:horizontal:focus{background:@accent;}
-        QSlider::handle:horizontal:disabled{background:#666A72;}
-        QSlider::sub-page:horizontal:disabled{background:@line;}
         QToolTip{color:@text;background:@bar;padding:4px;border:1px solid @line;}
         QSplitter::handle{background:@well;}
         QSplitter::handle:hover{background:@edge;}
@@ -4968,7 +6168,7 @@ public:
         QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox{color:@text;background:@bg;padding:4px;border:1px solid @line;border-radius:4px;}
         QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus,QComboBox:focus{border-color:@accent;}
         QLineEdit:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled,QComboBox:disabled{color:@dim;background:@bar;}
-        )"));
+        )")+propertySliderStyle());
 
         menus();
         controls();
@@ -5001,45 +6201,132 @@ public:
         canvas->picked=[sampled](QColor value){sampled(value,false);};
         canvas->pickedSecondary=[sampled](QColor value){sampled(value,true);};
         layers->hierarchy = [this](bool create) { editParents(create); };
+        layers->separateArtwork=[this](int id) {
+            const auto version=s.version;
+            if (!prepareChange() || version!=s.version || !s.drawing() || s.drawing()->id!=id) return;
+            auto plan=retime(s.project.doc,{id},{TimingEdit::Separate});
+            if (!plan.next) {tip->setText(plan.error);return;}
+            QString why;
+            if (!fitsStorage(*plan.next,why)) {tip->setText(why);return;}
+            const int row=s.target.row+1+s.target.art;
+            const int dest=stackHidden(plan.next->layers,row)?plan.row:row;
+            if (!s.commit(std::move(*plan.next),{dest,s.target.frame,0})) return;
+            s.artworkScope=false;
+            timeline->resetSelection();
+            layers->clearSelection();
+            refresh();
+            timeline->revealSelectedRow();
+        };
         motion->editParent = [this] { editParents(false); };
         layers->selectionMask = [this] { return canvas->selectionMask(); };
+        layers->resolveTransform = [this] { return resolveTransform(); };
         layers->prepare = [this] { prepare(); timeline->resetSelection(); };
+        layers->scopeChanged=[this]{
+            canvas->cancelMotion();
+            canvas->cancelEffectDrag();
+            if (effectsOpen()) live->cancel();
+            timeline->resetSelection();
+            refresh();
+        };
         layers->changed = [this] { refresh(); };
         layers->notice = [this](QString text) { tip->setText(text); };
         layers->editSymbol = [this] { symbols(SymbolAction::Edit); };
+        layers->newArtworkText=[this]{graphic(GraphicEdit::Title);};
+        layers->newArtworkPaths=[this]{graphic(GraphicEdit::Vector);};
+        layers->editArtwork=[this]{graphic(GraphicEdit::Edit);};
+        layers->placeArtworkSymbol=[this](QString id){
+            if (!prepareChange()) return;
+            if (s.toolHistory) leaveInspector();
+            const auto *source=s.project.doc.symbol(id);
+            if (!source || source->video) return;
+            Layer placement{0,source->scene.sceneName,true,false,{}};
+            placement.instance.source=id;
+            if (!s.addArtworkContent(placement)) {
+                tip->setText("Choose an unlocked drawing with room for another artwork layer.");
+                return;
+            }
+            canvas->clearSelection();
+            layers->clearSelection();
+            timeline->resetSelection();
+            refresh();
+        };
+        layers->animateArtwork = [this] {
+            if (activeInspector()!=puppet) {puppetWarp();return;}
+            refresh();
+            if (puppet->animating()) canvas->setFocus();
+            else tip->setText("Apply or cancel the pixel pose before animating pins.");
+        };
         layers->transformGroup = [this] {
-            if (activeInspector()==transform) leaveInspector();
+            if (activeInspector()==transform || activeInspector()==puppet) leaveInspector();
             transformPixelsOnCanvas();
         };
         connectTimeInputs();
         layers->preview=[this](const Document *draft){
             // A transform owns its preview between drags, including while
             // the pointer is hovering over the pinned blend menu.
-            if (activeInspector()!=transform) canvas->previewInspector(draft);
+            if (activeInspector()!=transform && activeInspector()!=puppet) canvas->previewInspector(draft);
         };
         layers->renameTimeline=[this](int row){timeline->renameLayer(row);};
         timeline->layerMenu=[this](int row,QPoint at){layers->showTimelineMenu(row,at);};
         timeline->findLayer=[this]{actions["Find layer"]->trigger();};
         timeline->addLayer=[this]{actions["Add timeline layer"]->trigger();};
+        timeline->resolveTransform = layers->resolveTransform;
         timeline->prepare = [this] { prepare(); };
         timeline->notice = [this](const QString &reason) { tip->setText(reason); };
+        timeline->editKeyCurve=[this]{editTiming(false);};
+        timeline->editKeyLoop=[this](int end,int prior,QVector<int> channels){
+            if (!prepareChange()) return;
+            pages->setCurrentWidget(motion);
+            dock->show();
+            refresh();
+            motion->loopSelected(end,prior,channels);
+        };
+        motion->constraints=[this](int axis,bool snap){canvas->motionAxis=axis;canvas->motionSnap=snap;};
         motion->prepare = [this] { prepare(); timeline->resetSelection(); };
         motion->changed = [this] { refresh(); };
         motion->chooseRow = [this](int row) { timeline->resetSelection(); select(row,s.target.frame); };
+        canvas->motionChildSelected=[this](int row){
+            timeline->resetSelection();
+            select(row,s.target.frame);
+            timeline->revealPlayhead();
+        };
         motion->seek = [this](int frame) { seek(frame); };
         motion->options = [this](bool automatic, bool anchor) {
             canvas->autoKey = automatic;
             canvas->anchorFirst = anchor;
-            if (effectsOpen()) live->setAnchorFirst(anchor);
+            timeline->effectAnchorFirst=anchor;
+            live->setAnchorFirst(anchor);
+            live->setAutoKey(automatic);
+            if (applyingKeyPreferences) return;
+            auto &prefs=profiles.current;
+            if (prefs.autoKey==automatic && prefs.anchorFirst==anchor) return;
+            prefs.autoKey=automatic;
+            prefs.anchorFirst=anchor;
+            saveWorkspace();
+            if (settingsPanel && settingsPanel->isVisible()) settingsPanel->sync();
+        };
+        timeline->keyFiltersChanged=[this](bool all,bool keyed) {
+            profiles.current.allKeyLayers=all;
+            profiles.current.keyedOnly=keyed;
+            saveWorkspace();
+            if (settingsPanel && settingsPanel->isVisible()) settingsPanel->sync();
         };
         motion->notice = timeline->notice;
         connectEffects();
         timeline->editGroupPlayback = [this]{ groupPlayback(false); };
         timeline->showPoses = [this]{ markersRequested=false; showPoses(true); };
+        timeline->showMarkers=[this]{markersRequested=true;showPoses(true);};
+        poses->previewRange=[this](int begin,int last,bool repeat) {
+            if (begin==last) {
+                if (begin<loop.first || begin>loop.last) loop={0,s.project.doc.length-1,loop.returnToStart,loop.mode};
+                return;
+            }
+            loop={begin,last,loop.returnToStart,repeat ? PreviewMode::Loop : PreviewMode::Once};
+        };
         poses->prepare = [this]{ prepare(); timeline->resetSelection(); };
         poses->changed = [this]{
             if (!s.before.isEmpty() && s.before.constLast().doc.length!=s.project.doc.length)
-                loop = {0,s.project.doc.length-1,loop.returnToStart};
+                loop = {0,s.project.doc.length-1,loop.returnToStart,loop.mode};
             canvas->setFocus();
             refresh();
         };
@@ -5057,7 +6344,16 @@ public:
         timeline->toggleVisibility = [this](int row) { rowToggle(row, false); };
         timeline->toggleLock = [this](int row) { rowToggle(row, true); };
         timeline->commit = [this](Document next, int row, int frame) {
-            prepare();
+            // A late rename or similar deferred action may still be based on
+            // an earlier document. Never overwrite a newly applied transform.
+            const auto version=s.version;
+            if (!prepareChange()) return;
+            if (version!=s.version) {
+                timeline->resetSelection();
+                refresh();
+                tip->setText("Transform applied. Repeat the timeline edit on the updated drawing.");
+                return;
+            }
             QString error;
             if (!fitsStorage(next, error)) {
                 timeline->resetSelection();
@@ -5065,12 +6361,17 @@ public:
                 return;
             }
             layers->clearSelection();
+            const int priorLength=s.project.doc.length;
             const bool ok = s.commit(std::move(next), {row, frame, s.target.art});
+            if (ok && loop.last==priorLength-1 && s.project.doc.length>priorLength)
+                loop.last=s.project.doc.length-1;
             refresh();
             if (!ok) tip->setText("The edit would leave an invalid layer or drawing.");
         };
         timeline->editGraphic=[this]{if (actions["Edit graphic…"]->isEnabled()) graphic(GraphicEdit::Edit);};
         timeline->editAudio = [this] { audioEdit(false); };
+        timeline->editClip = [this](int index) { audioEdit(false,index); };
+        timeline->soundFocusChanged = [this] { syncTools(); };
         scrub.setSingleShot(true);
         connect(&scrub, &QTimer::timeout, this, [this] { playRange(s.target.frame, s.target.frame + 1); });
         timer.setTimerType(Qt::PreciseTimer);
@@ -5188,6 +6489,7 @@ public:
     }
     bool checkShapeAssist(const QString &view,const QString &path) {
         shapeExample(0);
+        brushMore->setChecked(true);
         QApplication::processEvents();
         if (!shapeToggle->isChecked() || !shapeDelay->isEnabled()) return false;
         shapeToggle->click();
@@ -5551,15 +6853,11 @@ public:
                 history(true);history(true);
                 return !s.dirty() && initial==static_cast<const DrawingTools &>(doc);
             }
-            QObject owner;
-            bool captured=false;
-            QTimer::singleShot(350,&owner,[&]{
-                auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
-                if (!dialog) return;
-                captured=dialog->grab().save(previewPath);
-                dialog->reject();
-            });
             rulerBar->findChild<QPushButton *>("rulerDimensions")->click();
+            auto *panel=canvas->findChild<QFrame *>("rulerSettings");
+            if (!panel || panel->isWindow()) return false;
+            const bool captured=grab().save(previewPath);
+            panel->findChild<QPushButton *>("rulerCancel")->click();
             return captured && !s.dirty();
         }
         if (view=="stage" || view=="camera-view" || view=="canvas-size") {
@@ -5613,12 +6911,12 @@ public:
                     dialog->reject();
                 });
             });
-            actions[view=="gif"?"Export animated GIF…":view=="mov-alpha"?"Export transparent MOV…":
+            actions[view=="gif"?"Export animated GIF…":view=="mov-alpha"?"Export transparent video…":
                     "Export image sequence…"]->trigger();
             return captured && !s.dirty();
         }
         if (view=="psd-import" || view=="psd-export" || view=="psd-merged") {
-            const bool importing=view!="psd-export",place=view=="psd-merged";
+            const bool importing=view!="psd-export",merged=view=="psd-merged";
             const auto psd=QFileInfo(path).dir().filePath(QFileInfo(path).completeBaseName()+".psd");
             if (importing && !QFileInfo::exists(psd)) return false;
             bool captured=false;
@@ -5633,9 +6931,20 @@ public:
                 auto *where=dialog->findChild<QComboBox *>("psdDestination");
                 auto *apply=dialog->findChild<QPushButton *>("accent");
                 if (tree && tree->topLevelItemCount()>0 && mode && where && apply) {
-                    if (place) {mode->click();where->setCurrentIndex(1);}
-                    captured=apply->isEnabled() && dialog->grab().save(previewPath);
-                    if (captured && importing) {apply->click();return;}
+                    if (merged) mode->click();
+                    // The Moon tide fixture already has 16 timeline rows.
+                    // Leave its alternate hidden artwork out of the import.
+                    if (importing && !merged) {
+                        for (QTreeWidgetItemIterator it(tree);*it;++it)
+                            if ((*it)->text(1)=="Hidden") (*it)->setCheckState(0,Qt::Unchecked);
+                    }
+                    QTimer::singleShot(100,dialog,[&,dialog,where,apply] {
+                        captured=(!importing || where->currentIndex()==1) &&
+                            apply->isEnabled() && dialog->grab().save(previewPath);
+                        if (captured && importing) apply->click();
+                        else dialog->reject();
+                    });
+                    return;
                 }
                 dialog->reject();
             });
@@ -5643,9 +6952,10 @@ public:
             else actions["Export layered PSD…"]->trigger();
             if (!captured || !doc.valid()) return false;
             if (!importing) return s.version==version;
-            if (!place) return s.dirty() && s.path.isEmpty() && doc.layers.size()==original;
-            return doc.layers.size()==original+1 && s.history(true) && s.version==version &&
-                doc.layers.size()==original && s.history(false) && doc.layers.size()==original+1;
+            const auto added=doc.layers.size()-original;
+            return s.path==path && s.dirty() && (merged ? added==1 : added>0) &&
+                s.history(true) && s.version==version && doc.layers.size()==original &&
+                s.history(false) && doc.layers.size()==original+added;
         }
         if (view=="shape-ellipse" || view=="shape-polygon" || view=="shape-circle" || view=="shape-line" ||
             view=="shape-freehand" || view=="shape-result") return checkShapeAssist(view,previewPath);
@@ -5701,20 +7011,21 @@ public:
         const int section=QStringList{"scatter","size","opacity","flow","shape"}.indexOf(view);
         const bool dynamicView=section>=0;
         if (dynamicView || newBrushView || wetView || dualView || view=="study" || view=="pastel" || view=="brush" || view=="grain" || view=="dynamics" ||
-            view=="colors" || view=="classic" || view=="compact") {
+            view=="colors" || view=="palette" || view=="classic" || view=="compact") {
             const int dynamicPreset=section==4 ? 12 : (section==2 || section==3) ? 13 : 11;
             brushExample((doc.length-1)/2,dynamicView ? dynamicPreset : view=="blender" ? 8 : view=="ribbon" ? 10 : dualView ? 9 :
                          (wetView || view=="study") ? 7 : 2);
             QApplication::processEvents();
             if (view=="pastel" || view=="study") return !s.dirty() && grab().save(previewPath);
-            if (view=="colors" || view=="classic" || view=="compact") {
+            if (view=="colors" || view=="palette" || view=="classic" || view=="compact") {
                 openColors();
                 const auto palette=QFileInfo(path).dir().filePath(QFileInfo(path).completeBaseName()+".celpalette");
                 if (view=="colors" && QFileInfo::exists(palette)) {
                     if (!inks->importPalette(palette,error)) return false;
                 } else if (auto *list=inks->findChild<QComboBox *>("colorPalette")) list->setCurrentIndex(1);
                 if (view!="colors") {
-                    auto *button=inks->findChild<QAbstractButton *>(view=="classic" ? "colorClassic" : "colorCompact");
+                    auto *button=inks->findChild<QAbstractButton *>(view=="palette" ? "colorPaletteTab" :
+                                                                    view=="classic" ? "colorClassic" : "colorCompact");
                     if (!button) return false;
                     button->click();
                 }
@@ -6123,11 +7434,14 @@ public:
             return pictures.isEmpty() || grab().save(QDir(pictures).filePath(name+".png"));
         };
         QString error;
-        const auto root=QFileInfo(profile).canonicalFilePath()+"/Documents/Pluto Projects";
+        const auto storage=QFileInfo(profile).canonicalFilePath()+"/Documents/Pluto Projects";
+        if (!capture("choose-library")) return false;
         if (!verify(atHome() && !home->canResume() && !canvas->isEnabled() &&
             !actions["Undo"]->isVisible() && actions["New project…"]->isVisible() &&
-            library.recent().isEmpty() && QDir().mkpath(root) && home->changeRoot(root,error) &&
-            ProjectFolders().root()==root,"startup and project folder")) return false;
+            library.recent().isEmpty() && button("homeChange")->isVisible() &&
+            QDir().mkpath(storage) && home->changeRoot(storage,error) &&
+            ProjectFolders().root()==storage,"startup and project folder")) return false;
+        const auto root=projectFolders.top();
         click("homeRecent");
         if (!capture("empty")) return false;
         auto *rows=home->findChild<QListWidget *>("homeEntries");
@@ -6168,8 +7482,9 @@ public:
             });
             click("homeNewFolder");
         }
-        const auto folder=root+"/Sequence 01/Rough animation";
-        if (!verify(home->destination()==folder && QDir(folder).exists() && !rows->count(),"nested folders")) return false;
+        const auto folder=home->destination(),sequence=projectFolders.parentFolder(folder);
+        if (!verify(projectFolders.displayFolder(folder)=="Projects / Sequence 01 / Rough animation" &&
+                    !QDir(storage).exists("Sequence 01") && !rows->count(),"virtual nested folders")) return false;
         if (!capture("nested")) return false;
         resize(1320,850);
         settle();
@@ -6180,7 +7495,8 @@ public:
             }
         });
         click("homeNew");
-        const auto path=folder+"/Walk cycle.celproj";
+        const auto path=s.path;
+        if (!verify(projectFolders.folderForProject(path)==folder,"managed destination")) return false;
         if (!verify(!atHome() && s.path==path && !s.dirty() && cel::load(path,error).has_value() &&
                     canvas->isEnabled() && dock->isVisible() && actions["Undo"]->isVisible(),"initial save")) return false;
         auto next=s.project.doc;
@@ -6211,6 +7527,32 @@ public:
         search->setText("wAlK");
         if (!verify(s.version==version && s.dirty() && !timer.isActive() && rows->count()==1 &&
             rows->viewMode()==QListView::ListMode,"search and shortcuts")) return false;
+        bool cancelledRename=false;
+        const auto renameShot=[&](bool cancelSave) {
+            QObject lifetime;
+            rows->setCurrentRow(0);
+            QTimer::singleShot(0,&lifetime,[&]{
+                if (auto *d=qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                    d->setTextValue("Walk revised");
+                    d->accept();
+                    if (cancelSave) QTimer::singleShot(0,&lifetime,[&]{
+                        if (auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                            cancelledRename=box->standardButtons().testFlag(QMessageBox::Save);
+                            box->reject();
+                        }
+                    });
+                }
+            });
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_F2,Qt::NoModifier);
+            QApplication::sendEvent(rows,&key);
+            settle();
+        };
+        const auto undoCount=s.before.size();
+        renameShot(true);
+        if (!verify(cancelledRename && atHome() && home->canResume() && s.path==path &&
+                s.project.doc.name=="Walk cycle" && s.project.doc.background==QColor("#B1D0ED") &&
+                s.version==version && s.before.size()==undoCount && QFileInfo::exists(path) &&
+                library.recent().first().path==path && search->text()=="wAlK","cancel active rename")) return false;
         auto chooseFirst=[&] {
             rows->setCurrentRow(0);
             QKeyEvent key(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
@@ -6241,7 +7583,7 @@ public:
         crumbs.first()->click();
         settle();
         if (!verify(home->destination()==root && capture("projects"),"breadcrumb")) return false;
-        for (auto expected:{root+"/Sequence 01",folder}) {
+        for (auto expected:{sequence,folder}) {
             if (!rows->count()) return false;
             tap(rows->viewport(),rows->visualItemRect(rows->item(0)).center());
             if (!verify(atHome() && home->destination()==expected,"enter existing folder")) return false;
@@ -6251,6 +7593,36 @@ public:
         if (!verify(!atHome() && s.path==path && !s.dirty() && s.project.doc.name=="Walk cycle","open saved shot")) return false;
         ProjectLibrary interrupted;
         if (!interrupted.backup(s.project.doc,error)) return false;
+        actions["Home"]->trigger();
+        search->setText("Walk cycle");
+        renameShot(false);
+        const auto renamed=path;
+        const auto savedShot=cel::load(renamed,error);
+        if (!verify(savedShot && savedShot->doc.name=="Walk revised" && projectFolders.folderForProject(path)==folder &&
+                    atHome() && !home->canResume() && library.recent().first().path==renamed,
+                    "close and rename saved project")) return false;
+        // Copying from an existing package and saving under a new name must
+        // not overwrite the import source or continue in its original folder.
+        const auto acceptDestination=[&](QString token,QString label) {
+            QTimer::singleShot(0,this,[token,label]{
+                auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog || dialog->objectName()!="libraryDestination") return;
+                auto *picker=dialog->findChild<QComboBox *>("projectDestination");
+                picker->setCurrentIndex(picker->findData(token));
+                dialog->findChild<QLineEdit *>("projectName")->setText(label);
+                dialog->accept();
+            });
+        };
+        acceptDestination(sequence,"Study");
+        importPackage(path);
+        const auto imported=s.path,importHash=s.project.manifestHash;
+        if (!verify(!atHome() && projectFolders.folderForProject(imported)==sequence &&
+                    s.project.id!=savedShot->id && s.project.doc.name=="Study" &&
+                    matchesSavedManifest(path,savedShot->manifestHash),"import separate editable copy")) return false;
+        acceptDestination(root,"Study two");
+        if (!verify(saveAs(true) && projectFolders.folderForProject(s.path)==root && s.path!=imported &&
+                    s.project.doc.name=="Study two" && matchesSavedManifest(imported,importHash) &&
+                    saveAs(false) && s.project.revision==2,"virtual Save as and ordinary save")) return false;
         actions["Home"]->trigger();
         click("homeRecovery");
         if (!verify(rows->count()==1,"recovery listing")) return false;
@@ -6444,6 +7816,25 @@ public:
         return true;
     }
 
+#ifdef PLUTO_CODEX_BRIDGE
+    bool testConnection() {
+        // Only executed by the isolated socket test with a disposable HOME.
+        if (!qEnvironmentVariableIsSet("PLUTO_TEST_CONNECTION") || codex.running() ||
+            connectionBadge->isVisible()) return false;
+        auto doc=Document::create(false,{320,180},24,"Link test",24);
+        if (!doc.addScene("Side view") || !doc.switchScene(0)) return false;
+        install({doc,{},0},{},false,false);
+        actions["Connect to Codex"]->trigger();
+        if (!codex.running() || !connectionBadge->isVisible() || !lastEdit.isEmpty()) return false;
+        switchScene(1);
+        codex.changed();
+        if (!connectionTarget->text().contains("Side view") || !lastAction->text().contains("Side view"))
+            return false;
+        disconnectCodex->trigger();
+        return !codex.running() && !connectionBadge->isVisible() &&
+            !actions["Connect to Codex"]->isChecked();
+    }
+#endif
     bool testNavigator(const QString &file) {
         if (preferences) return false;
         auto doc=Document::create(false,{640,360},24,"Navigation",24);
@@ -6484,6 +7875,15 @@ public:
         };
         if (!verify(tool && map && zoom && angle && percent && degrees && !navigator->isWindow() &&
             !navigator->isVisible() && actions["Navigator"]->shortcut()==Qt::Key_N,"navigator defaults")) return false;
+        const auto originalTool=canvas->tool;
+        hand->click();
+        if (!verify(canvas->navigationHand && handBar && handBar->isVisible(),"temporary hand")) return false;
+        pointer(canvas,{80,90},QEvent::MouseButtonPress);
+        pointer(canvas,{120,90},QEvent::MouseMove);
+        pointer(canvas,{130,90},QEvent::MouseButtonRelease);
+        if (!verify(!canvas->autoFit() && clean() && click(handBar,"handRight") && canvas->viewState().angle==15 &&
+            click(handBar,"handReset") && click(handBar,"handDone") && !canvas->navigationHand &&
+            canvas->tool==originalTool && clean(),"hand return preserves artwork and tool")) return false;
         tool->click();
         QApplication::processEvents();
         if (!verify(tool->isChecked() && actions["Navigator"]->isChecked() && map->isVisible() &&
@@ -6508,7 +7908,16 @@ public:
         if (!verify(canvas->viewState().angle==37 && !timer.isActive(),"escape in rotation field")) return false;
 
         const auto center=QRectF(map->rect()).center();
+        canvas->centerOnStage({112,126});
         const auto before=canvas->sceneTransform();
+        if (!button("navFit") || !verify(before!=canvas->sceneTransform(),"navigator peek") ||
+            !button("navBack") || !verify(before==canvas->sceneTransform(),"restore mirrored view")) return false;
+        auto *fitButton=navigator->findChild<QPushButton *>("navFit");
+        pointer(fitButton,fitButton->rect().center(),QEvent::MouseButtonPress);
+        if (before==canvas->sceneTransform()) return false;
+        QThread::msleep(280);
+        pointer(fitButton,fitButton->rect().center(),QEvent::MouseButtonRelease);
+        if (!verify(before==canvas->sceneTransform(),"hold to fit")) return false;
         pointer(map,center,QEvent::MouseButtonPress);
         pointer(map,center+QPointF(15,12),QEvent::MouseMove);
         if (!verify(canvas->sceneTransform()!=before,"drag over map pans view")) return false;
@@ -6613,11 +8022,14 @@ public:
         if (!verify(settingsPanel->isVisible() && !settingsPanel->isWindow() && presets && name && tools &&
             actions["Workspace…"]->shortcut()==QKeySequence("Ctrl+,") && pristine(),"inline settings")) return false;
         preset("Left-handed");
-        if (!verify(dockWidgetArea(dock)==Qt::LeftDockWidgetArea && rail->x()>canvas->x(),
+        if (!verify(dockWidgetArea(dock)==Qt::LeftDockWidgetArea && rail->x()>canvas->x() &&
+                    sizeValue->alignment().testFlag(Qt::AlignLeft) &&
+                    static_cast<QHBoxLayout *>(selectionActions->layout())->direction()==QBoxLayout::RightToLeft,
                     "left-handed preset")) return false;
         preset("Drawing");
         if (!verify(!tracks->isVisible() && pen->isVisible() && !meshTool->isVisible() &&
-            picker->y()<fill->y() && dockWidgetArea(dock)==Qt::RightDockWidgetArea,"drawing preset")) return false;
+            picker->y()<fill->y() && dockWidgetArea(dock)==Qt::RightDockWidgetArea &&
+            sizeValue->alignment().testFlag(Qt::AlignRight),"drawing preset")) return false;
         openReferences();
         if (!verify(!tracks->isVisible(),"drawing layout keeps references above hidden timeline")) return false;
         leaveInspector();
@@ -6631,7 +8043,7 @@ public:
             !clickButton("workspaceEditTools")) return false;
         tools->setCurrentRow(1);
         if (!clickButton("workspaceEarlier")) return false;
-        tools->item(2)->setCheckState(Qt::Unchecked);
+        tools->item(profiles.current.order.indexOf("Fill"))->setCheckState(Qt::Unchecked);
         QApplication::processEvents();
         if (!verify(!fill->isVisible() && actions["Fill"]->isEnabled() && eraser->y()<pen->y() &&
             profiles.current.order.first()=="Eraser","tool visibility and order")) return false;
@@ -6712,6 +8124,21 @@ public:
             if (!verify(copies.at(i)->shortcuts()==shortcuts.entries().at(i).keys,"shortcut round trip")) return false;
         qDeleteAll(copies);
         if (!verify(pristine(),"workspace separate from document")) return false;
+        QMenu overflow;
+        addShortcutEditor(overflow,"Select");
+        if (overflow.actions().isEmpty()) return false;
+        overflow.actions().first()->trigger();
+        if (!verify(results->currentItem() && results->currentItem()->text()=="Select",
+                    "tool shortcut opens exact command")) return false;
+        if (!clickButton("shortcutRecord")) return false;
+        press(record,Qt::Key_Z);
+        QMenu remapped;
+        addShortcutEditor(remapped,"Select");
+        if (!verify(actions["Select"]->shortcut()==Qt::Key_Z &&
+                    selectTool->toolTip().contains(binding("Select")) &&
+                    remapped.actions().first()->text().contains(binding("Select")),
+                    "selection menu and button reflect active binding")) return false;
+        closeWorkspace();
         chooseTool(Tool::Pen);
         openSheet();
         sheet->selectCell(0,4,false);
@@ -6978,7 +8405,18 @@ public:
         if (!verify(canvas->onion && canvas->onions.before.pinned==1 && activeInspector()==sheet &&
             s.target.frame==4 && !s.dirty(),"pin without switching inspectors")) return false;
         actions["Onion skins"]->trigger();
-        if (!button("sheetAll") || !button("sheetMatch") ||
+        const auto acceptMatch=[]{
+            QTimer::singleShot(0,[]{
+                auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                if (!menu || menu->objectName()!="sheetTimingPreview") return;
+                menu->setActiveAction(menu->actions().at(menu->actions().size()-2));
+                QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                QApplication::sendEvent(menu,&enter);
+            });
+        };
+        if (!button("sheetAll")) return false;
+        acceptMatch();
+        if (!button("sheetMatch") ||
             !verify(poses()[1].begin==2 && poses()[2].begin==7 && poses()[2].end==9 &&
             s.before.size()==1 && d.spacing==doc.spacing && d.image(2)!=doc.image(2),"match timing marks")) return false;
         QTemporaryDir temp;
@@ -7067,10 +8505,11 @@ public:
         cancel();
         mouse(QEvent::MouseButtonRelease,{120,140});
         if (!verify(shifted==v.before.registration,"cancel Shift and Trace")) return false;
+        if (!button("onionPrecision") || !onions->findChild<QDoubleSpinBox *>("onionAngle")->isVisible()) return false;
         onions->findChild<QDoubleSpinBox *>("onionAngle")->setValue(45);
         onions->findChild<QDoubleSpinBox *>("onionScale")->setValue(150);
         if (!verify(qAbs(v.before.registration.determinant()-2.25)<.001 &&
-            v.before.registration.isRotating(),"exact rotation and scale") || !button("onionHome") ||
+            v.before.registration.isRotating(),"exact rotation and scale") || !click(canvas,"onionQuickReset") ||
             !verify(v.before.registration.isIdentity(),"reset shift")) return false;
         if (!button("onionAssist")) return false;
         drag(a,a);drag(b,b);
@@ -7080,13 +8519,15 @@ public:
         drag(mid,{320,120});
         if (!verify(at({320,120}),"arc bend") || !button("onionClear") || !button("onionTwo")) return false;
         const auto a2=a+QPointF(40,0),b2=b+QPointF(0,60);
-        drag(a,a);drag(a2,a2);drag(b,b);drag(b2,b2);
+        drag(a,a);drag(a2,a2);drag(b,b);
+        if (!click(canvas,"onionQuickBack")) return false;
+        drag(b,b);drag(b2,b2);
         if (!verify(at(mid) && near(v.before.registration.map(a2),v.after.registration.map(b2)),
                     "two point alignment") || !button("onionClear")) return false;
         drag(a,a);drag(a,a);
         if (!verify(onions->findChild<QPushButton *>("onionAlign")->isChecked(),"stationary feature") ||
             !button("onionClear") || !choose("onionPath",1) || !verify(at({320,80}),"spacing target") ||
-            !button("onionDraw") || !verify(at({320,80}) && onions->allowsDrawing(),"trace alignment")) return false;
+            !click(canvas,"onionQuickDraw") || !verify(at({320,80}) && onions->allowsDrawing(),"trace alignment")) return false;
         for (int slot=0;slot<3;++slot) {
             QKeyEvent down(QEvent::KeyPress,Qt::Key_1+slot,Qt::NoModifier);
             QKeyEvent up(QEvent::KeyRelease,Qt::Key_1+slot,Qt::NoModifier);
@@ -7148,12 +8589,22 @@ public:
         const auto field=[this](const char *id){return spacing->findChild<QSpinBox *>(id);};
         if (!click(dock,"inspectorSpacing") || !verify(activeInspector()==spacing &&
             g.paths.isEmpty() && !s.dirty(),"open timing inspector")) return false;
-        if (!button("spacingLine")) return false;
+        if (!click(canvas,"spacingLine")) return false;
         field("spacingStep")->setValue(2);
         draw({60,160},{580,160});
         if (!verify(g.paths.size()==1 && g.paths.first().points.size()==12 && g.paths[0].last==23 &&
             g.paths[0].points.last().frame==22 && s.before.size()==1,"1 s on twos")) return false;
         const auto original=g;
+        bool prompted=false;
+        QObject stepGuard;
+        QTimer::singleShot(0,&stepGuard,[&]{
+            if(auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                prompted=menu->objectName()=="stepPreview";
+                menu->close();
+            }
+        });
+        field("spacingStep")->setValue(3);
+        if (!verify(prompted && original==g && field("spacingStep")->value()==2,"Keep spacing marks on cancel")) return false;
         const auto pos=[&](int i){return SpacingCurve(g.paths[0].line).position(g.paths[0].points[i]);};
         draw(pos(4),{266,160});
         if (!verify(s.target.frame==8 && qAbs(pos(4).x()-266)<1 && s.before.size()==2 &&
@@ -7233,8 +8684,47 @@ public:
         history(true);
         if (!verify(d.layers.size()==oldSize && g==ready,"undo generated exposures")) return false;
         openSpacing(0,4);
+        QApplication::processEvents();
+        auto *bar=canvas->findChild<QWidget *>("spacingBar");
+        if (!verify(bar && bar->isVisible() && canvas->rect().contains(bar->geometry()) &&
+            !drawer->geometry().intersects(QRect(canvas->mapTo(this,QPoint()),canvas->size())),
+            "spacing controls clear of the drawer")) return false;
         if (!verify(activeInspector()==spacing && s.target.frame==8 && !QApplication::activeModalWidget() &&
             canvas->isVisible() && timeline->isVisible() && grab().save(file),"spacing layout")) return false;
+        draw({128,120},{226,187});
+        if (!click(canvas,"spacingAssign") || !verify(g.paths[0].points[2].frame==8 &&
+            g.paths[0].points[3].frame==8 && g.paths[0].points[4].frame==8 &&
+            g.paths[0].points.size()==12,"box select and share a frame")) return false;
+        const auto group=g;
+        ease->setCurrentIndex(int(SpacingEase::SlowIn));
+        if (!verify(g.paths[0].points[5].distance<.25 && g.paths[0].points[2].frame==8,
+                    "ease spacing and preserve assignments")) return false;
+        ease->setCurrentIndex(int(SpacingEase::Custom));
+        auto *graph=spacing->findChild<QWidget *>("spacingCurve");
+        if (!verify(graph && graph->isVisible(),"spacing graph visible")) return false;
+        const auto curve=g;
+        const auto dragCurve=[&](QEvent::Type type,QPointF at){
+            QMouseEvent event(type,at,at,at,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                              type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(graph,&event);
+        };
+        const auto &c=g.paths[0].curve;
+        const QPointF handle{9+(graph->width()-18)*c.x1,graph->height()-9-(graph->height()-18)*c.y1};
+        const auto screen=canvas->grab().toImage();
+        dragCurve(QEvent::MouseButtonPress,handle);
+        dragCurve(QEvent::MouseMove,handle+QPointF(38,-38));
+        if (!verify(g==curve && canvas->grab().toImage()!=screen,"live spacing curve preview")) return false;
+        dragCurve(QEvent::MouseButtonRelease,handle+QPointF(38,-38));
+        if (!verify(g.paths[0].curve!=curve.paths[0].curve && g.paths[0].points!=curve.paths[0].points,
+                    "custom spacing curve")) return false;
+        history(true);
+        if (!verify(g==curve,"single undo for curve gesture")) return false;
+        history(true);
+        history(true);
+        if (!verify(g==group && button("spacingCreate") && d.layers.first().drawings.size()==10,
+                    "one exposure per shared frame")) return false;
+        history(true);
+        if (!verify(g==group && d.layers.size()==oldSize,"undo grouped drawings")) return false;
         chooseTool(Tool::Pen);
         canvas->cameraPreview=true;
         const auto patch=[this] {
@@ -7473,6 +8963,10 @@ public:
         if (!verify(!hasKey(),"remove transform key on lane")) return false;
         setMotion(false);
         QApplication::processEvents();
+        timeSelect->click();
+        if (!verify(timeline->penSelect(),"timeline pen selection mode")) return false;
+        timeSelect->click();
+        if (!verify(!timeline->penSelect(),"leave timeline pen selection mode")) return false;
         if (!verify(qAbs(play->geometry().center().x()-transport->width()/2)<12 &&
                     onion->geometry().left()-drawingControls->geometry().right()<36,
                     "centered playback and adjacent drawing tools")) return false;
@@ -7509,8 +9003,8 @@ public:
         auto synced=[&](int n) {
             return fillThreshold->value()==n && fillThresholdValue->value()==n && canvas->fillOptions.threshold==n;
         };
-        if (!verify(fillThreshold->isVisible() && fillThresholdValue->isVisible() &&
-                    strength->isVisible() && !smooth->isVisible() && !sizeSlider->isVisible() &&
+        if (!verify(fillThreshold->parentWidget()->isVisible() && fillThresholdValue->isVisible() &&
+                    strengthValue->isVisible() && !smoothValue->isVisible() && !sizeValue->isVisible() &&
                     fillThreshold->minimum()==0 && fillThreshold->maximum()==255 &&
                     synced(FillOptions{}.threshold),"inline fill controls")) return false;
         fillThresholdValue->setValue(255);
@@ -7534,25 +9028,56 @@ public:
         dragArtwork(seed,next);
         if (!verify(synced(dragged) && s.project.doc.image(0).pixelColor(215,120)==ink,
                     "apply dragged fill threshold")) return false;
-        QTimer::singleShot(0,this,[dragged]{
-            auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
-            if (!dialog) return;
-            auto *box=dialog->findChild<QSpinBox *>("fillSettingsThreshold");
-            if (!box || box->value()!=dragged) {dialog->reject();return;}
-            box->setValue(32);
-            dialog->accept();
-        });
         toolSettings->click();
-        if (!verify(synced(32),"fill settings sync")) return false;
+        auto *blend=fillPanel->findChild<QComboBox *>("fillMode");
+        auto *reference=fillPanel->findChild<QComboBox *>("fillReference");
+        auto *gap=fillPanel->findChild<QSpinBox *>("fillCloseGap");
+        auto *smart=fillPanel->findChild<QPushButton *>("fillSmart");
+        if (!verify(!QApplication::activeModalWidget() && fillPanel->isVisible() &&
+            canvas->isVisible() && blend && reference && smart && gap && synced(dragged),
+            "live fill options")) return false;
+        auto *more=fillPanel->findChild<QPushButton *>("fillMore");
+        auto *expand=fillPanel->findChild<QSpinBox *>("fillExpand");
+        auto *feather=fillPanel->findChild<QSpinBox *>("fillSoften");
+        if (!more || !expand || !feather || expand->isVisible()) return false;
+        more->click();
+        if (!verify(expand->isVisible() && feather->isVisible(),"pen fill edge controls")) return false;
+        more->click();
+        fillThresholdValue->setValue(32);
+        gap->setValue(3);reference->setCurrentIndex(1);
+        blend->setCurrentIndex(int(PaintMode::Automatic));
+        smart->click();
+        if (!verify(synced(32) && canvas->fillOptions.mode==PaintMode::Automatic &&
+            canvas->fillOptions.reference==FillOptions::Reference::Visible &&
+            canvas->fillOptions.closeGap==3 && canvas->fillOptions.smartRecolor,"fill settings sync")) return false;
+        blend->setCurrentIndex(int(PaintMode::Behind));
+        if (!verify(!smart->isEnabled(),"smart recolor disabled behind")) return false;
+        blend->setCurrentIndex(int(PaintMode::Automatic));
+        actions["Selection settings…"]->trigger();
+        auto *soften=selectionPanel->findChild<QSpinBox *>("selectionFeatherValue");
+        if (!verify(!QApplication::activeModalWidget() && selectionPanel->isVisible() &&
+            !fillPanel->isVisible() && soften,"live selection options")) return false;
+        soften->setValue(6);
+        if (!verify(canvas->selectionOptions.feather==6,"selection settings sync")) return false;
+        actions["Fill settings…"]->trigger();
+        if (!verify(fillPanel->isVisible() && gap->value()==3 && smart->isChecked() &&
+            reference->currentIndex()==1 && !QApplication::activeModalWidget(),"restore live fill options")) return false;
         select(1,0);
-        if (!verify(!fillThreshold->isVisible() && strength->isVisible(),"vector fill controls")) return false;
+        if (!verify(!fillThreshold->parentWidget()->isVisible() && strengthValue->isVisible(),"vector fill controls")) return false;
         select(0,0);
         chooseTool(Tool::Pen);
-        if (!verify(!fillThreshold->isVisible() && smooth->isVisible() && sizeSlider->isVisible(),
+        if (!verify(!fillThreshold->parentWidget()->isVisible() && !smoothValue->isVisible() && brushMore->isVisible() && sizeValue->isVisible(),
                     "restore brush controls")) return false;
+        brushMore->click();
+        if (!verify(smoothValue->isVisible() && shapeToggle->isVisible(),"expand stroke options")) return false;
+        brushMore->click();
+        chooseTool(Tool::Picker);
+        if (!verify(pickerDone->isVisible(),"color return")) return false;
+        pickerDone->click();
+        if (!verify(canvas->tool==Tool::Pen && !pickerDone->isVisible(),"resume brush")) return false;
         chooseTool(Tool::Fill);
         QApplication::processEvents();
-        return verify(fillThreshold->isVisible() && synced(32) && grab().save(path),"return to fill");
+        return verify(fillThreshold->parentWidget()->isVisible() && synced(32) && grab().save(path),"return to fill");
     }
 
     bool testDrawers(const QString &path) {
@@ -7595,6 +9120,8 @@ public:
         };
         if (!show("inspectorTransform",transform) || !show("boneTool",bones) ||
             !show("inspectorMasks",masks) || !show("liveFxButton",live) ||
+            !show("puppetTool",puppet) || !timeline->motionMode() || canvas->motionMode() ||
+            !show("liveFxButton",live) ||
             !show("inspectorMotion",motion)) return false;
         if (!verify(click(dock,"inspectorMotion") && !drawer->isVisible() && fixed(),"toggle drawer")) return false;
         const int widthBefore=canvas->width();
@@ -7618,6 +9145,469 @@ public:
         toggleFocus();
         QApplication::processEvents();
         return verify(drawer->isVisible() && fixed() && grab().save(path),"restore dock");
+    }
+
+    bool testProductionTools(const QString &path) {
+        QTemporaryDir temporary;
+        if (!temporary.isValid()) return false;
+        auto large=Document::create(false,{64,64},24,"Large stacks",5);
+        auto &parts=large.layers.first().drawings.first().artwork;
+        const auto ink=parts.first();
+        while (parts.size()<MaxLayers) parts.append(ink);
+        while (large.layers.size()<MaxLayers)
+            large.layers.append(Layer{large.nextId++,"Row",true,false,{}});
+        Project full{large,{},0};
+        QString why;
+        const auto wide=temporary.filePath("Wide.celproj");
+        if (!verify(large.valid() && save(wide,full,why),"large stacks")) {qWarning()<<why;return false;}
+        const auto loaded=load(wide,why);
+        if (!verify(loaded && loaded->doc.layers.size()==128 &&
+             loaded->doc.layers.first().drawings.first().artwork.size()==128,"large stacks reopen")) return false;
+        large.layers.append(Layer{large.nextId++,"Overflow",true,false,{}});
+        if (!verify(!large.valid(),"reject over-limit stacks")) return false;
+
+        auto doc=Document::create(false,{480,320},24,"Signal",48);
+        doc.background=QColor("#14233d");
+        Layer row{doc.nextId++,"Pulse",true,false,{}};
+        row.vectorArt=VectorArt{};
+        for (int i=0;i<5;++i) {
+            VectorShape ring;
+            ring.stroke=QColor::fromHsv(200-i*32,164,250).toRgb();
+            ring.width=13;
+            const double r=50+i*20;
+            ring.path.arcMoveTo(240-r,160-r,2*r,2*r,35+i*24);
+            ring.path.arcTo(240-r,160-r,2*r,2*r,35+i*24,291);
+            ring.trimEnd.keys={{0,{double(24+i*11)}},{36,{100}}};
+            row.vectorArt->shapes.append(ring);
+        }
+        doc.layers.prepend(row);
+        install({doc,{},0},{},false,false);
+        select(0,0);
+        profiles.current.light=true;
+        applyWorkspace();
+        actions["Property keyframes"]->trigger();
+        QApplication::processEvents();
+        auto *target=properties->findChild<QComboBox *>("propertyTarget");
+        auto *mode=properties->findChild<QComboBox *>("propertyEase");
+        if (!verify(target && mode && properties->isVisible() && ui::lightMode &&
+            QColor(ui::bg).lightness()>200 && !QApplication::activeModalWidget(),"inline light timeline")) return false;
+        const auto icon=workspaceIcon(Glyph::Pen).pixmap(24,24).toImage();
+        if (!verify(!icon.isNull() && !icon.pixelColor(0,0).alpha(),"transparent icon backgrounds")) return false;
+        target->setCurrentText("Path 1 · Trim end");
+        const auto track=[&]{return s.row().vectorArt->shapes.first().trimEnd;};
+        if (!verify(target->currentText()=="Path 1 · Trim end" && mode->isEnabled(),"choose trim track")) return false;
+        mode->activated(int(Ease::Elastic));
+        if (!click(properties,"propertyCurve")) return false;
+        auto *period=properties->findChild<QDoubleSpinBox *>("propertyCurvePeriod");
+        if (!verify(period && period->isVisible(),"advanced trim tuning")) return false;
+        period->setValue(.53);
+        if (!verify(track().keys.value(0).curve.period==.53,"elastic trim period")) return false;
+        mode->activated(int(Ease::Custom));
+        auto *x=properties->findChild<QDoubleSpinBox *>("propertyCurveX1");
+        if (!verify(x && x->isVisible(),"inline numeric controls")) return false;
+        x->setValue(.61);
+        if (!verify(track().keys.value(0).curve.x1==.61 && track().keys.value(0).ease==Ease::Custom,
+                    "custom trim easing")) return false;
+        if (!click(properties,"propertyCurve") || !click(properties,"propertyCopy")) return false;
+        seek(12);
+        if (!click(properties,"propertyPaste") || !verify(track().keys.value(12)==track().keys.value(0),
+                                                          "copy trim key")) return false;
+        auto *strip=properties->findChild<QWidget *>("propertyLane");
+        auto pointer=[&](QEvent::Type type,int frame) {
+            QPointF at((frame+.5)*timeline->frameWidth()-tracks->horizontalScrollBar()->value(),12);
+            QMouseEvent e(type,at,at,at,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                         type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(strip,&e);
+        };
+        pointer(QEvent::MouseButtonPress,12);
+        pointer(QEvent::MouseMove,17);
+        pointer(QEvent::MouseButtonRelease,17);
+        if (!verify(!track().keys.contains(12) && track().keys.contains(17) && s.target.frame==17,
+                    "drag trim key")) return false;
+        history(true);
+        if (!verify(track().keys.contains(12) && !track().keys.contains(17),"undo key move")) return false;
+        history(true);
+        if (!verify(track().keys.size()==2,"undo duplicate key")) return false;
+        auto p=s.project;
+        const auto master=temporary.filePath("Master.celproj");
+        if (!save(master,p,why)) {qWarning()<<why;return false;}
+        auto reopened=load(master,why);
+        if (!verify(reopened && reopened->doc.layers.first().vectorArt &&
+                    reopened->doc.layers.first().vectorArt->shapes.first().trimEnd==track() &&
+                    reopened->doc.image(21)==p.doc.image(21),"reopen eased styles and rendered frame")) {
+            qWarning()<<why;return false;
+        }
+        const auto folder=qEnvironmentVariable("PLUTO_TEST_COMPAT",temporary.filePath("Flat.celproj"));
+        auto result=compatibilityCopy(p.doc,folder);
+        if (!verify(result.status==SequenceStatus::Completed,"compatibility copy")) {
+            qWarning()<<result.message;return false;
+        }
+        auto flat=load(folder,why);
+        if (!verify(flat && flat->doc.layers.size()==1 && flat->doc.length==48 &&
+                    flat->doc.image(21)==p.doc.image(21) && s.row().vectorArt &&
+                    compatibilityCopy(p.doc,folder).status==SequenceStatus::Failed,"safe legacy rendering")) return false;
+        seek(23);
+        canvas->resetView();
+        QApplication::processEvents();
+        if (!verify(grab().save(path),"capture light tools")) return false;
+        profiles.current.light=false;
+        applyWorkspace();
+        return verify(!ui::lightMode && s.project.doc.image(21)==p.doc.image(21),"theme leaves paint untouched");
+    }
+
+    bool testDrawingTools(const QString &path) {
+        auto doc=Document::create(false,{480,320},24,"Daybreak",36);
+        doc.background=QColor("#13213b");
+        QImage sky(doc.size,QImage::Format_ARGB32_Premultiplied);
+        sky.fill(Qt::transparent);
+        QPainter stars(&sky);
+        stars.setRenderHint(QPainter::Antialiasing);
+        stars.setPen(Qt::NoPen);
+        for (int i=1;i<=84;++i) {
+            const auto radius=i%7==0 ? 1.55 : .7;
+            stars.setBrush(QColor(220,235,255,80+(i*29)%150));
+            stars.drawEllipse(QPointF((i*133)%470+5,(i*i*19)%311+5),radius,radius);
+        }
+        stars.end();
+        doc.layers[0].name="Stars";
+        doc.layers[0].drawings[0].artwork[0].pixels.importImage(sky);
+        Layer paint{doc.nextId++,"Sunlight",true,false,{}};
+        paint.vectorArt=VectorArt{};
+        doc.layers.prepend(paint);
+        VectorShape upper,lower;
+        upper.path.moveTo(128,160);
+        upper.path.cubicTo(128,11,352,11,352,160);
+        lower.path.moveTo(352,160);
+        lower.path.cubicTo(352,309,128,309,128,168);
+        for (auto *half:{&upper,&lower}) {
+            half->width=3;
+            half->stroke=QColor("#ffe8b7");
+            Layer edge{doc.nextId++,half==&upper?"Sunrise":"Sunset",true,true,{}};
+            edge.vectorArt=VectorArt{{*half}};
+            doc.layers.prepend(edge);
+        }
+        install({doc,{},0},{},false,false);
+        select(2,0);
+        actions["Fill settings…"]->trigger();
+        QApplication::processEvents();
+        auto *source=fillPanel->findChild<QComboBox *>("vectorBoundary");
+        auto *gap=fillPanel->findChild<QSpinBox *>("vectorCloseGap");
+        if (!verify(source && gap && source->isVisible() && gap->isVisible() && source->isEnabled(),
+                    "vector fill controls")) return false;
+        source->setCurrentIndex(1);
+        auto tap=[&]{
+            mouse(QEvent::MouseButtonPress,{240,160});
+            mouse(QEvent::MouseButtonRelease,{240,160});
+        };
+        tap();
+        if (!verify(canvas->vectorGaps.size()==1 && s.row().vectorArt->shapes.isEmpty(),
+                    "locate an opening across two reference layers")) return false;
+        gap->setValue(8);
+        tap();
+        if (!verify(s.row().vectorArt->shapes.size()==1 && canvas->vectorGaps.isEmpty() &&
+                    s.project.doc.layers[0].vectorArt==doc.layers[0].vectorArt &&
+                    s.project.doc.layers[1].vectorArt==doc.layers[1].vectorArt,
+                    "fill only the active vector")) return false;
+        openGradient(0);
+        Gradient light{true,{195,106},{309,235},QColor("#fff1ad"),QColor("#803a79")};
+        light.stops={{.42,QColor("#ffb455")},{.77,QColor("#eb5e58")}};
+        auto *library=gradients->findChild<QComboBox *>("gradientLibrary");
+        if (!verify(library && gradients->useGradient(light),"gradient edit")) return false;
+        const auto count=library->count();
+        if (!click(gradients,"gradientSave") || !verify(library->count()==count+1 &&
+            inks->paints().last().gradient==light,"shared gradient palette")) return false;
+        if (!click(gradients,"gradientReverse") || s.row().vectorArt->shapes.first().gradient==light ||
+            !click(gradients,"gradientUse")) return false;
+        canvas->resetView();
+        canvas->centerOnStage({308,160});
+        QApplication::processEvents();
+        return verify(s.row().vectorArt->shapes.first().gradient==light &&
+                      s.project.doc.valid() && grab().save(path),"restore all stops on the canvas");
+    }
+
+    bool testMixedArtwork(const QString &path) {
+        auto doc=Document::create(false,{480,320},24,"Mixed drawing",36);
+        doc.background=QColor("#192c45");
+        auto &drawing=doc.layers.first().drawings.first();
+        drawing.end=36;
+        Artwork folder;
+        folder.stack.group=true;
+        folder.name="Orbit";
+        folder.pixels.size=doc.size;
+        auto &paint=drawing.artwork.first();
+        paint.stack.depth=1;
+        paint.name="Planet";
+        QImage ink(doc.size,QImage::Format_ARGB32_Premultiplied);
+        ink.fill(Qt::transparent);
+        QPainter p(&ink);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#516b98"));
+        p.drawEllipse(QPoint(198,160),122,122);
+        p.setBrush(QColor("#638ec3"));
+        p.drawEllipse(QPoint(183,148),103,100);
+        p.end();
+        paint.pixels.importImage(ink);
+        drawing.artwork.prepend(folder);
+        Symbol sun{"sun",Document::create(false,doc.size,24,"Sun",36),doc.size,24};
+        VectorShape disc;
+        disc.path.addEllipse(QPointF(362,91),35,35);
+        disc.fill=QColor("#ffca75");
+        sun.scene.sceneName="Sun";
+        auto &sunRow=sun.scene.layers.first();
+        sunRow.drawings.clear();
+        sunRow.vectorArt=VectorArt{{disc}};
+        doc.symbols.append(sun);
+        install({doc,{},0},{},false,false);
+        select(0,0);
+        setMotion(false);
+        if (!click(layers,"layerArtwork")) return false;
+        chooseColor(QColor("#f2f5ff"));
+        actions["New text…"]->trigger();
+        QApplication::processEvents();
+        auto *input=letters->findChild<QPlainTextEdit *>("titleText");
+        if (!verify(input && input->isVisible() && s.graphicChild() && s.artwork()->title &&
+                    s.artwork()->stack.depth==1 && s.project.doc.layers.size()==1,"Title in artwork folder")) return false;
+        input->setPlainText("PLUTO");
+        if (!verify(s.artwork()->title->text=="PLUTO","Edit child text")) return false;
+        history(true);
+        if (!verify(s.artwork()->title->text=="Your title","Undo child text")) return false;
+        history(false);
+        actions["Draw paths…"]->trigger();
+        if (!verify(s.graphicChild() && s.artwork()->vectorArt && click(paths,"pathBox"),"Vector child")) return false;
+        mouse(QEvent::MouseButtonPress,{88,224});
+        mouse(QEvent::MouseMove,{302,228});
+        mouse(QEvent::MouseButtonRelease,{302,228});
+        if (!verify(s.artwork()->vectorArt->shapes.size()==1,"Draw on vector child")) return false;
+        layers->placeArtworkSymbol("sun");
+        if (!verify(s.childTarget() && s.artwork()->instance.source=="sun" && actions["Edit source"]->isEnabled() &&
+                    s.drawing()->artwork.size()==5 && s.project.doc.image(0).pixelColor(362,91)==disc.fill,
+                    "Linked artwork source")) return false;
+        actions["Edit source"]->trigger();
+        if (!verify(inSource() && s.row().vectorArt && !canvas->context.isNull(),"Open linked child source")) return false;
+        auto edited=s.project.doc;
+        disc.fill=QColor("#ffe2a4");
+        edited.layers.first().vectorArt->shapes.first().fill=disc.fill;
+        if (!verify(s.commit(std::move(edited),s.target) && leaveSource(true) && s.childTarget() &&
+                    s.artwork()->instance.source=="sun" && s.project.doc.image(0).pixelColor(362,91)==disc.fill,
+                    "Update symbol and restore artwork scope")) return false;
+        s.select({0,16,0});
+        refresh();
+        setMotion(true);
+        motion->setAutoKey(true);
+        motion->setAnchorFirst(true);
+        auto *x=motion->findChild<QDoubleSpinBox *>("motionChannel0");
+        if (!verify(x && timeline->keyArtwork() && s.artwork()->stack.group,"Group motion controls")) return false;
+        x->setValue(52);
+        const auto &shot=s.project.doc;
+        if (!verify(s.propertyMotion().keyed() && shot.image(16).pixelColor(414,91)==disc.fill &&
+                    shot.image(0).pixelColor(414,91)!=disc.fill && s.row().motion.empty(),"Group motion moves symbol")) return false;
+        actions["Layer effects…"]->trigger();
+        if (!verify(effectsOpen() && click(live,"fxTileBlur") && s.propertyEffects().size()==1 &&
+                    s.row().effects.isEmpty() && s.drawing()->artwork.at(1).effects.isEmpty(),
+                    "Group-only effect")) return false;
+        QTemporaryDir dir;
+        auto *slider=live->findChild<QSlider *>("fxSlider0");
+        if (!verify(slider,"Artwork group effect slider")) return false;
+        slider->setSliderDown(true);
+        slider->setValue(8);
+        slider->setSliderDown(false);
+        if (!verify(s.propertyEffects().first().params[0].keys.contains(16),"Artwork group effect key")) return false;
+        const auto file=dir.filePath("Mixed.celproj");
+        auto snapshot=s.project;
+        QString error;
+        if (!verify(dir.isValid() && cel::save(file,snapshot,error),"Save mixed artwork")) return false;
+        const auto loaded=cel::load(file,error);
+        if (!verify(loaded && loaded->doc.image(0)==shot.image(0) && loaded->doc.image(16)==shot.image(16),
+                    "Reopen mixed group with motion and effects")) return false;
+        const auto &children=loaded->doc.layers.first().drawings.first().artwork;
+        if (!verify(children.size()==5 && children[1].instance.source=="sun" &&
+                    children[2].vectorArt && children[2].vectorArt->shapes.size()==1 &&
+                    children[3].title && children[3].title->text=="PLUTO" &&
+                    !children[4].pixels.tiles.isEmpty(),"Reopen editable sources")) return false;
+        QApplication::processEvents();
+        canvas->setViewScale(canvas->fitScale()*.78);
+        canvas->centerOnStage({365,160});
+        QApplication::processEvents();
+        return grab().save(path);
+    }
+
+    bool testArtworkAnimation(const QString &path) {
+        auto doc=Document::create(false,{480,320},24,"Artwork animation",48);
+        doc.background=QColor("#192c45");
+        auto &row=doc.layers.first();
+        row.name="Actor";
+        auto &hold=row.drawings.first();
+        hold.begin=4;
+        hold.end=48;
+        hold.artwork.append(hold.artwork.first());
+        for (int i=0;i<2;++i) {
+            auto &a=hold.artwork[i];
+            a.name=i?"Face":"Arm";
+            QImage pixels(doc.size,QImage::Format_ARGB32_Premultiplied);
+            pixels.fill(Qt::transparent);
+            QPainter p(&pixels);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(Qt::NoPen);
+            if (i) {
+                p.setBrush(QColor("#ffbd77"));
+                p.drawEllipse(QPointF(228,132),62,62);
+                p.setBrush(QColor("#273348"));
+                for (int x:{210,248}) p.drawEllipse(QPointF(x,125),6,8);
+                p.setPen(QPen(QColor("#273348"),4,Qt::SolidLine,Qt::RoundCap));
+                p.drawArc(207,129,44,30,210*16,120*16);
+            } else {
+                p.setBrush(QColor("#6dc8d1"));
+                p.drawRoundedRect(QRectF(77,166,95,32),16,16);
+                p.setBrush(QColor("#ffbd77"));
+                p.drawEllipse(QPointF(78,182),18,18);
+            }
+            p.end();
+            a.pixels.importImage(pixels);
+        }
+        install({doc,{},0},{},false,false);
+        select(0,20);
+        if (!click(layers,"layerArtwork")) return false;
+        setMotion(true);
+        motion->setAutoKey(true);
+        motion->setAnchorFirst(true);
+        const auto fields=motion->findChildren<QDoubleSpinBox*>(QRegularExpression("^motionChannel[0-9]+$"));
+        if (!verify(s.childTarget() && timeline->keyArtwork() && fields.size()==ChannelCount,
+                    "Artwork Motion inspector")) return false;
+        fields[PositionX]->setValue(24);
+        const auto &shot=s.project.doc;
+        const auto &keys=s.propertyMotion().tracks[PositionX].keys;
+        if (!verify(keys.contains(4) && keys.contains(20) && keys.size()==2 &&
+                    s.row().motion.empty() && shot.image(4)==doc.image(4) && shot.image(20)!=doc.image(20),
+                    "Anchor at start of hold")) return false;
+        const auto moved=shot.image(20);
+        s.select({0,20,1});
+        refresh();
+        actions["Layer effects…"]->trigger();
+        if (!verify(effectsOpen() && s.target.art==1 && click(live,"fxTileBlur") &&
+                    s.propertyEffects().size()==1 && s.row().effects.isEmpty() &&
+                    s.drawing()->artwork.first().effects.isEmpty() && actions["Rasterize effects"]->isEnabled(),
+                    "Target a sibling with Effects")) return false;
+        auto *slider=live->findChild<QSlider *>("fxSlider0");
+        if (!slider) return false;
+        slider->setSliderDown(true);
+        slider->setValue(180);
+        slider->setSliderDown(false);
+        const auto output=shot.image(20);
+        actions["Floating color picker"]->trigger();
+        auto *alpha=floatingColor->findChild<QSpinBox *>("inlineAlpha");
+        const auto version=s.version;
+        if (!verify(alpha && floatingColor->isVisible() && !floatingColor->isWindow() &&
+                    click(floatingColor,"floatingSecondary"),"Floating picker alongside Effects")) return false;
+        alpha->setValue(98);
+        if (!verify(canvas->secondary.alpha()==98 && canvas->color.alpha()==255 &&
+                    click(floatingColor,"floatingClose") && !floatingColor->isVisible() &&
+                    effectsOpen() && s.version==version,"Floating color target")) return false;
+        auto *draft=findChild<QAction *>("previewQuality4");
+        auto *full=findChild<QAction *>("previewQuality1");
+        if (!verify(output!=moved && timeline->keyArtwork() && s.target.art==1 &&
+                    s.propertyEffects().first().params[0].keys.contains(20) && draft && full,
+                    "Independent child keys")) return false;
+        draft->trigger();
+        if (!verify(!canvas->grab().isNull() && canvas->effectDivisor==4 && output==shot.image(20),
+                    "Quarter preview retains full export")) return false;
+        full->trigger();
+        QApplication::processEvents();
+        if (!verify(grab().save(path) && click(layers,"layerTimeline") && !timeline->keyArtwork() &&
+                    s.propertyEffects().isEmpty() && shot.image(20)==output,"Timeline target")) return false;
+        if (!verify(click(layers,"layerArtwork") && s.target.art==1 &&
+                    s.propertyEffects().size()==1 && shot.valid(),"Restore child target")) return false;
+        return verify(click(live,"fxRasterize") && s.childTarget() && s.target.art==1 &&
+                      s.propertyEffects().isEmpty() && s.drawing()->artwork.first().motion.keyed() &&
+                      shot.valid() && shot.image(20)==output,"Rasterize only the selected artwork effects");
+    }
+
+    bool testLayerWorkflow() {
+        QTemporaryDir folder;
+        QString error;
+        if (!folder.isValid()) return false;
+        const auto base=Document::create(false,{320,200},24,"Shot",48);
+        const auto project=folder.filePath("Shot.celproj");
+        install({base,{},0},project,false,false);
+        select(0,8);
+        QImage patch(80,54,QImage::Format_ARGB32_Premultiplied);
+        patch.fill(QColor("#ffac53"));
+        auto other=patch;
+        other.fill(Qt::cyan);
+        PsdFile file;
+        file.size=base.size;
+        file.layers={{"Hat",patch,{70,30}},{"Scarf",other,{135,122}}};
+        file.composite=base.image(8);
+        {
+            QPainter painter(&file.composite);
+            for (const auto &part:file.layers) painter.drawImage(part.offset,part.image);
+        }
+        const auto psd=folder.filePath("Costume.psd");
+        if (!writePsd(psd,file,error)) {qWarning()<<error;return false;}
+        QObject interaction;
+        QTimer::singleShot(0,&interaction,[]{
+            auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog) return;
+            auto *tree=dialog->findChild<QTreeWidget *>("psdTree");
+            auto *where=dialog->findChild<QComboBox *>("psdDestination");
+            auto *add=dialog->findChild<QPushButton *>("accent");
+            if (!tree || tree->topLevelItemCount()!=2 || !where || where->currentIndex()!=1 || !add) {
+                dialog->reject();
+                return;
+            }
+            tree->topLevelItem(0)->setCheckState(0,Qt::Unchecked);
+            if (add->isEnabled()) add->click();
+            else dialog->reject();
+        });
+        importPsd(psd);
+        const auto &doc=s.project.doc;
+        if (!verify(s.path==project && s.target.frame==8 && doc.layers.size()==base.layers.size()+1 &&
+                    s.row().name=="Scarf" && s.drawing() && s.drawing()->begin==8 &&
+                    s.drawing()->end==base.length && doc.image(7)==base.image(7) &&
+                    doc.image(8).pixelColor(150,130)==Qt::cyan,"Import checked PSD layer at playhead")) return false;
+        const auto imported=doc.image(8);
+        const auto first=s.version;
+        actions["Layer effects…"]->trigger();
+        if (!verify(effectsOpen() && !actions["Undo"]->isEnabled() && !actions["Redo"]->isEnabled(),
+                    "Effects history begins empty")) return false;
+        history(true);
+        if (!verify(s.version==first && click(live,"fxTileBlur"),"Preserve PSD at Undo boundary")) return false;
+        const auto filtered=doc.image(8);
+        if (!verify(filtered!=imported && actions["Rasterize effects"]->isEnabled() &&
+                    click(live,"fxRasterize") && s.row().effects.isEmpty() && doc.image(8)==filtered,
+                    "Rasterize static blur in place")) return false;
+        history(true);
+        if (!verify(s.row().effects.size()==1,"Undo only rasterization")) return false;
+        history(false);
+        if (!click(drawer,"drawerClose") || !verify(s.before.size()==2,"One effects session")) return false;
+        actions["Transform pixels…"]->trigger();
+        auto *x=transform->findChild<QDoubleSpinBox *>("transformX");
+        if (!verify(transform->active() && x && !actions["Undo"]->isEnabled(),"Transform filtered pixels"))
+            return false;
+        x->setValue(13);
+        x->setValue(27);
+        actions["Undo"]->trigger();
+        if (!verify(x->value()==13 && transform->active() && doc.image(8)==filtered,"Undo one pose")) return false;
+        actions["Undo"]->trigger();
+        if (!verify(x->value()==0 && !actions["Undo"]->isEnabled() && actions["Redo"]->isEnabled(),
+                    "Transform history boundary")) return false;
+        actions["Redo"]->trigger();
+        if (!verify(x->value()==13 && transform->apply() && !transform->active() &&
+                    !actions["Redo"]->isEnabled() && doc.image(8)!=filtered,"Apply after local redo")) return false;
+        history(true);
+        if (!verify(doc.image(8)==filtered,"Undo applied transform")) return false;
+        actions["Transform pixels…"]->trigger();
+        if (!verify(!actions["Redo"]->isEnabled(),"Hide main redo in new preview")) return false;
+        x->setValue(12);
+        cancel();
+        if (!verify(actions["Redo"]->isEnabled() && doc.image(8)==filtered,"Cancel restores project redo")) return false;
+        history(true);
+        if (!verify(doc.image(8)==imported && s.version==first,"Undo entire effects session")) return false;
+        history(true);
+        if (!verify(s.path==project && !s.dirty() && doc.layers.size()==base.layers.size(),"Undo layer import")) return false;
+        history(false);
+        history(false);
+        return verify(doc.image(8)==filtered && s.row().effects.isEmpty(),"Redo layer workflow");
     }
 
     bool testTransformWorkspace(const QString &path) {
@@ -7647,11 +9637,55 @@ public:
         state.selection.apply(doc.size,region,SelectionOptions::Operation::Replace,3);
         canvas->restoreView(state);
         QApplication::processEvents();
-        const auto view=canvas->sceneTransform();
         const auto original=s.project.doc.image(4);
         const auto mask=canvas->selectionMask();
         const auto previewSize=QSize(480,320);
         const auto clean=canvas->navigatorPreview(previewSize);
+        refresh();
+        auto *duplicate=selectionActions->findChild<QPushButton *>("selectionDuplicate");
+        auto *maskButton=selectionActions->findChild<QPushButton *>("selectionMask");
+        if (!verify(duplicate && duplicate->isVisible() && duplicate->isEnabled() &&
+                    maskButton && maskButton->isEnabled(),"Completed lasso shortcuts")) return false;
+        // Send the same tablet contact that precedes a Qt button click. A
+        // programmatic click alone cannot detect input leaking into the lasso.
+        const auto strip=selectionActions->geometry();
+        QPointingDevice shortcutPen("Selection pen",783,QInputDevice::DeviceType::Stylus,
+            QPointingDevice::PointerType::Pen,QInputDevice::Capability::Position|QInputDevice::Capability::Pressure,1,1);
+        for (QWidget *w:QList<QWidget *>{selectionActions,duplicate}) {
+            const auto pos=w==selectionActions ? QPoint(2,2) : w->rect().center();
+            for (auto type:{QEvent::TabletPress,QEvent::TabletMove,QEvent::TabletRelease}) {
+                const bool up=type==QEvent::TabletRelease;
+                QTabletEvent event(type,&shortcutPen,pos,w->mapToGlobal(pos),up?0.:.6,0,0,0,0,0,Qt::NoModifier,
+                    type==QEvent::TabletMove?Qt::NoButton:Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+                QApplication::sendEvent(w,&event);
+                if (!verify(!event.isAccepted() && selectionActions->isVisible() && strip==selectionActions->geometry() &&
+                            !canvas->selectingPixels() && canvas->selectionMask()==mask,
+                            "Pen on lasso menu preserves bounds and selection")) return false;
+            }
+            // sendEvent bypasses the platform's tablet-to-mouse fallback.
+            for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                QMouseEvent event(type,pos,w->mapTo(window(),pos),w->mapToGlobal(pos),Qt::LeftButton,
+                    type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier,
+                    Qt::MouseEventSynthesizedByQt);
+                QApplication::sendEvent(w,&event);
+            }
+        }
+        if (!verify(transform->active() && !selectionActions->isVisible() && !s.dirty() &&
+                    s.drawing()->artwork.size()==1 && !canvas->hasPixelClipboard(),"Duplicate preview")) return false;
+        transform->keyPress(Qt::Key_Escape,{});
+        if (!verify(!transform->active() && !s.dirty() && s.drawing()->artwork.size()==1 &&
+                    canvas->selectionMask()==mask,"Cancel duplicate")) return false;
+        duplicate->click();
+        transform->keyPress(Qt::Key_Right,{});
+        if (!verify(transform->apply() && s.drawing()->artwork.size()==2 && s.before.size()==1 &&
+                    !canvas->hasPixelClipboard(),"Duplicate in one edit")) return false;
+        history(true);
+        if (!verify(!s.dirty() && s.drawing()->artwork.size()==1 && s.project.doc.image(4)==original &&
+                    canvas->selectionMask()==mask,"Restore source and selection")) return false;
+        maskButton->click();
+        if (!verify(s.drawing()->artwork.size()==2 && s.before.size()==1,"Make mask from selection")) return false;
+        history(true);
+        layers->findChild<QPushButton *>("layerTimeline")->click();
         auto *action=actions["Transform pixels…"];
         if (!verify(action->shortcut()==QKeySequence("Ctrl+T") && action->isEnabled(),"transform shortcut")) return false;
         action->trigger();
@@ -7661,7 +9695,7 @@ public:
         if (!verify(x && apply && !apply->isEnabled() && activeInspector()==transform &&
                     transform->isVisible() && transform->window()==canvas->window() && transformButton->isChecked() &&
                     !QApplication::activeModalWidget() && timeline->isVisible() &&
-                    view==canvas->sceneTransform(),"inline transform inspector")) return false;
+                    !canvas->rect().intersects(QRect(canvas->mapFromGlobal(drawer->mapToGlobal(QPoint())),drawer->size())),"inline transform inspector")) return false;
         dragArtwork({175,128},{239,156});
         if (!verify(!s.dirty() && s.project.doc.image(4)==original && x->value()==64 &&
                     apply->isEnabled() && canvas->navigatorPreview(previewSize)!=clean &&
@@ -7733,12 +9767,40 @@ public:
                     "redo combined transform")) return false;
         history(true);
         action->trigger();
+        // A second tap selects the complete ink footprint, even when a
+        // narrower pixel selection is already active. Stay preserves the draft.
+        action->trigger();
+        const auto ink=canvas->selectionMask();
+        if (!verify(transform->active() && !ink.isNull() && ink!=mask &&
+                    ink.pixelColor(150,120).alpha()==255 && ink.pixelColor(10,10).alpha()==0,
+                    "second tap selects ink")) return false;
         x->setValue(50);
+        auto answer=[](QMessageBox::StandardButton button) {
+            QTimer::singleShot(0,qApp,[button]{
+                if (auto *box=qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                    if (auto *b=box->button(button)) b->click();
+            });
+        };
+        answer(QMessageBox::Cancel);
+        seek(26);
+        if (!verify(transform->active() && x->value()==50 && s.target.frame==4 && !s.dirty(),
+                    "stay keeps the transform")) return false;
+        answer(QMessageBox::Cancel);
+        effects();
+        if (!verify(activeInspector()==transform && transform->active() && x->value()==50 &&
+                    !canvas->motionMode() && !canvas->fx.active && !s.toolHistory,
+                    "Stay aborts the whole effects transition")) return false;
+        answer(QMessageBox::Cancel);
+        graphic(GraphicEdit::Title);
+        if (!verify(activeInspector()==transform && x->value()==50 && !s.dirty() &&
+                    s.project.doc.layers.size()==1,"Stay prevents text layer insertion")) return false;
+        answer(QMessageBox::Discard);
         seek(26);
         if (!verify(!activeInspector() && !s.dirty() && canvas->navigatorPreview(previewSize)==clean,
                     "discard before another drawing")) return false;
         action->trigger();
         x->setValue(40);
+        answer(QMessageBox::Discard);
         chooseTool(Tool::Pen);
         if (!verify(!transform->active() && !s.dirty() && canvas->navigatorPreview(previewSize)==clean,
                     "switch tools without committing")) return false;
@@ -7746,11 +9808,541 @@ public:
         if (!verify(activeInspector()==parentPanel && !parentPanel->isWindow() &&
                     !QApplication::activeModalWidget(),"inline transform layer")) return false;
         if (!click(parentPanel,"hierarchyApply") || !verify(s.row().transformOnly &&
-                    canvas->motionMode() && s.before.size()==1,"create transform layer")) return false;
+                    canvas->motionMode() && s.toolHistory && s.toolHistory->before.size()==1 &&
+                    s.before.isEmpty(),"create transform layer outside Motion undo")) return false;
         actions["Set parent…"]->trigger();
         if (!verify(activeInspector()==parentPanel && !QApplication::activeModalWidget(),
                     "inline transform parent")) return false;
-        return click(parentPanel,"hierarchyCancel") && canvas->motionMode() && s.before.size()==1;
+        if (!click(parentPanel,"hierarchyCancel") || !canvas->motionMode() ||
+            !s.toolHistory || !s.before.isEmpty()) return false;
+        history(true);
+        if (!verify(s.row().transformOnly && !actions["Undo"]->isEnabled(),
+                    "empty Motion history protects project edits")) return false;
+        auto *position=motion->findChild<QDoubleSpinBox *>("motionChannel"+QString::number(PositionX));
+        if (!position) return false;
+        const auto start=s.row().motion;
+        position->setValue(18);
+        position->setValue(37);
+        const auto moved=s.row().motion;
+        history(true);
+        if (!verify(s.row().motion.value(PositionX,s.target.frame)==18,"Motion step undo")) return false;
+        history(false);
+        if (!verify(s.row().motion==moved && moved!=start,"Motion step redo")) return false;
+        leaveInspector();
+        if (!verify(!s.toolHistory && s.before.size()==2,"Motion closes as one edit")) return false;
+        history(true);
+        if (!verify(s.row().transformOnly && s.row().motion==start,"undo whole Motion session")) return false;
+        setMotion(true);
+        history(false);
+        if (!verify(s.row().motion==start && s.after.isEmpty(),"Motion cannot consume project redo")) return false;
+        leaveInspector();
+        history(false);
+        if (!verify(s.row().motion==moved,"empty Motion session preserves project redo")) return false;
+
+        // Exercise the real Layers signal. Qt highlights its destination
+        // before the editor has resolved a pending transform.
+        auto layered=doc;
+        auto empty=layered.blankDrawing(0,layered.length);
+        layered.layers[0].drawings[0].artwork.append(empty.artwork.first());
+        layered.layers.append(Layer{layered.nextId++,"Other",true,false,{empty}});
+        install({layered,{},0},{},false,false);
+        setMotion(false);
+        select(0,4);
+        auto *tree=layers->findChild<QTreeWidget *>("layerTree");
+        if (!tree || tree->topLevelItemCount()!=2) return false;
+        auto switchLayer=[&](QMessageBox::StandardButton choice) {
+            auto *item=tree->topLevelItem(1);
+            tree->setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect);
+            answer(choice);
+            tree->itemClicked(item,0);
+        };
+        action->trigger();
+        x->setValue(32);
+        switchLayer(QMessageBox::Cancel);
+        if (!verify(transform->active() && x->value()==32 && !s.dirty() &&
+                    s.target.row==0 && tree->currentItem()==tree->topLevelItem(0),
+                    "Stay restores the selected timeline layer")) return false;
+        switchLayer(QMessageBox::Apply);
+        if (!verify(!transform->active() && s.before.size()==1 && s.target.row==1 &&
+                    tree->currentItem()==tree->topLevelItem(1) && s.project.doc.image(4)!=original &&
+                    s.project.doc.image(24)==original,"Apply commits on the original layer before selecting")) return false;
+        history(true);
+        if (!verify(!s.dirty() && s.target.row==0 && s.project.doc.image(4)==original,
+                    "undo applied transform after layer navigation")) return false;
+        if (!click(layers,"layerArtwork") || tree->topLevelItemCount()!=2) return false;
+        action->trigger();
+        x->setValue(24);
+        switchLayer(QMessageBox::Cancel);
+        if (!verify(s.target.art==0 && s.artworkScope && x->value()==24 && transform->active() &&
+                    tree->currentItem()==tree->topLevelItem(0),"Stay restores artwork selection")) return false;
+        switchLayer(QMessageBox::Discard);
+        return verify(!transform->active() && !s.dirty() && s.target.art==1 &&
+                      s.project.doc.image(4)==original,"Discard moves to the chosen artwork without an edit");
+    }
+
+    bool testPuppetAnimation(const QString &path,const QString &study) {
+        auto doc=puppetStudy();
+        install({doc,{},0},{},false,false);
+        setMotion(false);
+        select(0,0);
+        canvas->autoKey=true;
+        canvas->anchorFirst=true;
+        const auto clean=doc.image(0);
+        const auto original=s.artwork()->pixels.tiles;
+        const auto open=[&] {
+            puppetTool->click();
+            QApplication::processEvents();
+            return puppet->animating() && timeline->isVisible() && timeline->motionMode() &&
+                   !canvas->motionMode() && keyControls->isVisible() && !QApplication::activeModalWidget() &&
+                   puppetTool->parentWidget()->objectName()=="inspectorTabs";
+        };
+        if (!verify(open(),"Animated Puppet entry")) return false;
+        if (!drawer->pinned() && !click(drawer,"drawerPin")) return false;
+        auto *angle=puppet->findChild<QDoubleSpinBox *>("puppetRotation");
+        auto *automatic=puppet->findChild<QPushButton *>("puppetAuto");
+        auto *poseButton=puppet->findChild<QPushButton *>("puppetKeyAll");
+        auto *modePixels=puppet->findChild<QPushButton *>("puppetPixels");
+        if (!verify(modePixels && modePixels->isVisible() && modePixels->isEnabled() &&
+                    poseButton && poseButton->isVisible() && poseButton->text()=="Key pose" && !poseButton->isEnabled(),
+                    "Puppet mode and output visible before adding a pin")) return false;
+        auto *pinPicker=puppet->findChild<QComboBox *>("puppetPin");
+        QApplication::processEvents();
+        int previousRight=-1;
+        for (auto *control : QList<QWidget *>{pinPicker,puppet->findChild<QPushButton *>("puppetSelect"),
+            puppet->findChild<QPushButton *>("puppetRestorePin"),puppet->findChild<QPushButton *>("puppetDelete")}) {
+            if (!verify(control && control->isVisible() && control->mapTo(puppet,QPoint{}).x()>previousRight,
+                        "Separate pin selection, restore and delete targets")) return false;
+            previousRight=control->mapTo(puppet,QPoint{}).x()+control->width()-1;
+        }
+        auto *x=puppet->findChild<QDoubleSpinBox *>("puppetX");
+        auto *ease=puppet->findChild<QComboBox *>("puppetEase");
+        auto *x1=puppet->findChild<QDoubleSpinBox *>("puppetCurveX1");
+        auto *y1=puppet->findChild<QDoubleSpinBox *>("puppetCurveY1");
+        auto *x2=puppet->findChild<QDoubleSpinBox *>("puppetCurveX2");
+        auto *y2=puppet->findChild<QDoubleSpinBox *>("puppetCurveY2");
+        if (!verify(angle && pinPicker && automatic && automatic->isChecked() && x && ease && x1 && y1 && x2 && y2 &&
+                    !puppet->findChild<QWidget *>("puppetKeyStrip"),
+                    "Animated Puppet controls")) return false;
+        const auto motion=[&]{return s.artwork()->puppet.value_or(PuppetAnimation{});};
+        const QPointF wrist(808,350),wave(750,218);
+        for (auto point:{QPointF(403,196),QPointF(417,391),QPointF(513,350),QPointF(660,350),wrist})
+            dragArtwork(point,point);
+        if (!verify(motion().pins.size()==5 && s.dirty() && s.before.size()==5 && s.project.doc.image(0)==clean,
+                    "Persistent anchors")) return false;
+        const auto unkeyed=motion();
+        QKeyEvent poseReturn(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+        QApplication::sendEvent(canvas,&poseReturn);
+        if (!verify(!modePixels->isEnabled() && poseButton->isEnabled() &&
+                    motion().pins.first().rotation.keys.contains(0) && motion().pins.last().x.keys.contains(0) &&
+                    s.before.size()==6 && s.artwork()->pixels.tiles==original,
+                    "Return keys the entire editable pose")) return false;
+        history(true);
+        if (!verify(motion().pins==unkeyed.pins && puppet->animating(),"Undo just the pose keys")) return false;
+        seek(14);
+        pinPicker->setCurrentIndex(3);
+        if (!verify(puppet->focusPin()==3 && x->value()==660,"Pin picker targets the elbow")) return false;
+        pinPicker->setCurrentIndex(4);
+        automatic->click();
+        x->setValue(825);
+        if (!verify(!canvas->autoKey && motion().pins.last().x.keys.isEmpty() && motion().pins.last().x.base==825,
+                    "Auto key off edits the pin base")) return false;
+        history(true);
+        automatic->click();
+        if (!verify(canvas->autoKey && x->value()==808,"Undo restores the pin base")) return false;
+        if (!verify(s.target.frame==14 && puppet->animating() && angle->isEnabled(),"Scrub held drawing")) return false;
+        dragArtwork(wrist,wave);
+        auto track=motion().pins.last();
+        if (!verify(track.x.keys.keys()==QList<int>{0,14} && track.y.keys.keys()==track.x.keys.keys() &&
+                    track.rotation.keys.isEmpty() && s.project.doc.image(0)==clean &&
+                    s.artwork()->pixels.tiles==original,"Position auto-key only")) return false;
+        angle->setValue(-18);
+        if (!verify(motion().pins.last().rotation.keys.keys()==QList<int>{0,14},"Rotation auto-key")) return false;
+        const auto linear=s.project.doc.image(7);
+        for (auto id:{"puppetLabelX","puppetLabelY","puppetLabelRotation"}) {
+            if (!click(puppet,id)) return false;
+            ease->setCurrentIndex(int(Ease::Custom));
+            x1->setValue(.28);y1->setValue(.04);x2->setValue(.36);y2->setValue(1.);
+        }
+        track=motion().pins.last();
+        const auto raised=s.project.doc.image(14),middle=s.project.doc.image(7);
+        if (!verify(track.x.keys[0].ease==Ease::Custom && track.rotation.keys[0].curve==track.x.keys[0].curve &&
+                    track.y.keys[0].curve.x2==.36 && middle!=linear && middle!=clean && middle!=raised,
+                    "Custom position and rotation interpolation")) return false;
+        if (!click(puppet,"puppetPreviousKey") || s.target.frame!=0 ||
+            !click(puppet,"puppetNextKey") || s.target.frame!=14) return false;
+        if (!click(puppet,"puppetRotationKey") || !verify(!motion().pins.last().rotation.keys.contains(14)
+             && motion().pins.last().x.keys.contains(14),"Independent rotation delete")) return false;
+        history(true);
+        if (!verify(puppet->animating() && s.project.doc.image(14)==raised,"Animated pose undo")) return false;
+        history(false);
+        if (!verify(s.project.doc.image(14)!=raised,"Animated pose redo")) return false;
+        history(true);
+        for (auto [frame,value]:std::array<std::pair<int,int>,3>{{{21,22},{27,-18},{33,16}}}) {
+            seek(frame);
+            angle->setValue(value);
+        }
+        seek(47);
+        dragArtwork(wave,wrist);
+        angle->setValue(0);
+        if (!verify(s.project.doc.image(47)==clean && s.artwork()->pixels.tiles==original &&
+                    motion().pins.last().rotation.keys.size()==6,"Looped animated pose")) return false;
+        seek(0);
+        const auto version=s.version;
+        play->click();
+        timer.setInterval(60000);
+        presentFrame(7);
+        const auto firstHalf=canvas->navigatorPreview(doc.size);
+        presentFrame(14);
+        const auto secondHalf=canvas->navigatorPreview(doc.size);
+        if (!verify(canvas->playing && puppet->animating() && firstHalf!=secondHalf &&
+                    s.target.frame==14 && !angle->isEnabled(),"Main canvas pin playback")) return false;
+        togglePlayback();
+        seek(7);
+        if (!verify(!timer.isActive() && s.version==version && puppet->animating() &&
+                    angle->isEnabled() && canvas->navigatorPreview(doc.size)==firstHalf,"Pause keeps live pose")) return false;
+        if (!click(puppet,"puppetLabelRotation")) return false;
+        QApplication::processEvents();
+        if (!verify(grab().save(path),"Save animated workspace screenshot")) return false;
+        auto *graph=puppet->findChild<QWidget *>("puppetCurve");
+        if (!graph || !graph->isVisible()) return false;
+        auto handle=[&](QEvent::Type type,double x,double y){
+            const auto area=QRectF(graph->rect()).adjusted(9,9,-9,-9);
+            const auto at=QPointF(area.left()+x*area.width(),area.bottom()-y*area.height());
+            QMouseEvent event(type,at,at,at,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(graph,&event);
+        };
+        const auto prior=s.before.size();
+        for (bool abort:{true,false}) {
+            handle(QEvent::MouseButtonPress,.28,.04);
+            handle(QEvent::MouseMove,.68,.9);
+            if (!verify(canvas->navigatorPreview(doc.size)!=firstHalf && s.version==version &&
+                        s.project.doc.image(7)==middle,"Bézier draft before release")) return false;
+            if (abort) cancel();
+            handle(QEvent::MouseButtonRelease,.68,.9);
+            if (!abort) {
+                if (!verify(s.before.size()==prior+1 && s.project.doc.image(7)!=middle,
+                            "Bézier commit once")) return false;
+                history(true);
+            }
+            if (!verify(puppet->animating() && canvas->navigatorPreview(doc.size)==firstHalf &&
+                        s.version==version,"Restore curve preview")) return false;
+        }
+        leaveInspector();
+        if (!verify(!timeline->motionMode() && !keyControls->isVisible(),"Closing Puppet restores drawing lanes")) return false;
+        if (!verify(open() && motion().pins.size()==5 && s.project.doc.image(7)==middle,
+                    "Reopen tool and preserve curves")) return false;
+        const auto expected=motion();
+        leaveInspector();
+        QTemporaryDir folder;
+        const auto destination=study.isEmpty()?folder.filePath("Wave.celproj"):study;
+        Project project=s.project;
+        QString error;
+        if (!folder.isValid() || QFileInfo::exists(destination) || !cel::save(destination,project,error)) return false;
+        auto loaded=cel::load(destination,error);
+        if (!verify(loaded && !loaded->recovered && loaded->doc.image(7)==middle &&
+                    loaded->doc.image(14)==raised,"Reopen puppet animation")) return false;
+        install(*loaded,{},false,false);
+        seek(14);
+        if (!verify(open() && motion()==expected,"Loaded pins editable")) return false;
+        dragArtwork(wave,wave+QPointF(20,15));
+        if (!verify(s.project.doc.image(14)!=raised && s.project.doc.image(0)==clean,
+                    "Edit a saved wrist key")) return false;
+        history(true);
+        if (!verify(s.project.doc.image(14)==raised,"Restore saved pose")) return false;
+        const auto layerMotion=s.row().motion;
+        const auto mouse=[&](QEvent::Type type,int frame){
+            const auto label=timeline->trackLabelWidth();
+            const auto width=(timeline->width()-label-12)/double(doc.extent());
+            const QPointF at(label+(frame+.5)*width,112); // Rotation lane
+            QMouseEvent e(type,at,at,timeline->mapToGlobal(at),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                          type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(timeline,&e);
+        };
+        mouse(QEvent::MouseButtonPress,14);
+        mouse(QEvent::MouseMove,16);
+        mouse(QEvent::MouseButtonRelease,16);
+        if (!verify(puppet->property()==Rotation && puppet->focusPin()==4 && timeline->hasSelectedKeys() &&
+                    motion().pins.last().rotation.keys.contains(16) && !motion().pins.last().rotation.keys.contains(14) &&
+                    motion().pins.last().x==expected.pins.last().x && layerMotion==s.row().motion,
+                    "Retime one pin channel on the main timeline")) return false;
+        actions["Delete keys"]->trigger();
+        if (!verify(motion().pins.size()==5 && !motion().pins.last().rotation.keys.contains(16),
+                    "Delete timeline diamond without deleting pin")) return false;
+        history(true);
+        history(true);
+        if (!verify(motion()==expected && s.row().motion==layerMotion,"Undo pin timeline edits")) return false;
+        seek(14);
+        dragArtwork(wave,wave);
+        QKeyEvent erase(QEvent::KeyPress,Qt::Key_Backspace,Qt::NoModifier);
+        QApplication::sendEvent(canvas,&erase);
+        if (!verify(motion().pins.size()==4,"Backspace with canvas focus removes pin")) return false;
+        history(true);
+        if (!verify(motion()==expected,"Undo pin removal restores its keys")) return false;
+        if (!study.isEmpty()) {
+            GifOptions gif;
+            gif.path=path+".gif";gif.size={700,455};gif.last=48;gif.fps=24;gif.dither=false;
+            if (QFileInfo::exists(gif.path) ||
+                writeGif(loaded->doc,gif).status!=SequenceStatus::Completed) return false;
+        }
+        leaveInspector();
+        auto parts=doc;
+        auto &artwork=parts.layers[0].drawings.first().artwork;
+        QImage flag(parts.size,QImage::Format_ARGB32_Premultiplied);
+        flag.fill(Qt::transparent);
+        {
+            QPainter paint(&flag);
+            paint.fillRect(90,230,85,108,QColor("#ffc24d"));
+        }
+        auto extra=artwork.first();
+        extra.name="Flag";
+        extra.pixels.importImage(flag);
+        artwork.append(extra);
+        extra.name="Locked";
+        extra.locked=true;
+        extra.visible=false;
+        artwork.append(extra);
+        install({parts,{},0},{},false,false);
+        auto view=canvas->viewState();
+        QPainterPath region;
+        region.addEllipse(QRectF(742,279,181,144));
+        view.selection.apply(doc.size,region,SelectionOptions::Operation::Replace,3);
+        canvas->restoreView(view);
+        if (!open()) return false;
+        dragArtwork(wrist,wrist);
+        seek(18);
+        dragArtwork(wrist,wrist+QPointF(0,-34));
+        const auto masked=s.project.doc.image(18);
+        if (!verify(!motion().mask.isNull() && masked!=parts.image(18) &&
+                    masked.copy(0,0,650,650)==parts.image(18).copy(0,0,650,650),"Animate selection only")) return false;
+        const auto sleeve=motion();
+        auto *target=puppet->findChild<QComboBox *>("puppetArtwork");
+        if (!verify(target && target->count()==3 && target->isEnabled() &&
+                    !(target->model()->index(2,0).flags()&Qt::ItemIsEnabled),
+                    "Puppet lists artwork and protects locked layers")) return false;
+        target->setCurrentIndex(1);
+        if (!verify(s.target.art==1 && puppet->animating() && puppet->focusPin()==-1 &&
+                    motion().pins.isEmpty() && !timeline->hasSelectedKeys(),"Switch to independent artwork")) return false;
+        const QPointF center(133,280);
+        dragArtwork(center,center);
+        dragArtwork(center,center+QPointF(30,0));
+        const auto raisedFlag=motion();
+        const auto both=s.project.doc.image(18);
+        if (!verify(raisedFlag.pins.size()==1 && raisedFlag.mask.isNull() &&
+                    raisedFlag.pins.first().x.keys.contains(18) && s.drawing()->artwork[0].puppet==sleeve &&
+                    both!=masked && both.copy(400,0,600,650)==masked.copy(400,0,600,650) &&
+                    s.project.doc.image(0)==parts.image(0),"Key a second layer without inheriting the lasso")) return false;
+        if (!click(layers,"layerArtwork")) return false;
+        auto *tree=layers->findChild<QTreeWidget *>("layerTree");
+        if (!tree || tree->topLevelItemCount()!=3) return false;
+        auto *first=tree->topLevelItem(0);
+        tree->setCurrentItem(first,0,QItemSelectionModel::ClearAndSelect);
+        tree->itemClicked(first,0);
+        if (!verify(puppet->animating() && target->currentIndex()==0 && motion()==sleeve &&
+                    puppet->focusPin()==0 && s.project.doc.image(18)==both,"Select puppet using Artwork panel"))
+            return false;
+        history(true);
+        if (!verify(s.target.art==1 && target->currentIndex()==1 && s.project.doc.image(18)==masked &&
+                    s.drawing()->artwork[0].puppet==sleeve,"Undo one artwork pose")) return false;
+        history(false);
+        if (!verify(s.project.doc.image(18)==both && s.row().motion==parts.layers[0].motion,
+                    "Redo both poses without moving timeline layer")) return false;
+        leaveInspector();
+        if (!verify(s.before.size()==1,"One project edit for the Puppet session")) return false;
+        auto layered=s.project;
+        const auto layersPath=folder.filePath("Layers.celproj");
+        if (!cel::save(layersPath,layered,error)) return false;
+        auto reopened=cel::load(layersPath,error);
+        if (!verify(reopened && reopened->doc.image(18)==both &&
+                    reopened->doc.layers[0].drawings[0].artwork[1].puppet==raisedFlag,
+                    "Save and reopen independent artwork rigs")) return false;
+        view.selection={};
+        canvas->restoreView(view);
+        s.select({0,18,0});
+        refresh();
+        if (!click(layers,"layerMore")) return false;
+        auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!verify(menu,"Open artwork actions")) return false;
+        auto *edit=menu->findChild<QAction *>("layerAnimateArtwork");
+        if (!verify(edit && edit->isVisible() && edit->isEnabled(),"Puppet action on artwork")) return false;
+        menu->close();
+        edit->trigger();
+        return verify(puppet->animating() && !motion().mask.isNull() && s.project.doc.image(18)==both,
+                      "Open from Artwork and restore stored selection without active lasso");
+    }
+
+    bool testPuppetWorkspace(const QString &path,const QString &study) {
+        auto doc=puppetStudy();
+        if (!doc.layers[0].split(24,doc.nextId++)) return false;
+        install({doc,{},0},{},false,false);
+        setMotion(false);
+        select(0,4);
+        const auto clean=s.project.doc.image(4);
+        const auto preview=[this]{return canvas->navigatorPreview({500,325});};
+        const auto original=preview();
+        auto settle=[] {QApplication::processEvents();};
+        auto button=[this](const char *id){return puppet->findChild<QPushButton *>(id);};
+        auto key=[this](int k,Qt::KeyboardModifiers mods={}) {
+            QKeyEvent press(QEvent::KeyPress,k,mods);
+            QApplication::sendEvent(canvas,&press);
+            QApplication::processEvents();
+        };
+        auto pointer=[this](QEvent::Type type,QPointF at,Qt::KeyboardModifiers mods={}) {
+            const bool release=type==QEvent::MouseButtonRelease;
+            QMouseEvent sample(type,at,at,at,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                               release?Qt::NoButton:Qt::LeftButton,mods);
+            QApplication::sendEvent(canvas,&sample);
+        };
+        auto tap=[&](QPointF pt,Qt::KeyboardModifiers mods={}) {
+            const auto at=canvas->artworkTransform().map(pt);
+            pointer(QEvent::MouseButtonPress,at,mods);
+            pointer(QEvent::MouseButtonRelease,at,mods);
+            settle();
+        };
+        auto *action=actions["Puppet Warp…"];
+        puppetTool->click();
+        settle();
+        if (!verify(action && action->isEnabled() && puppet->active() && activeInspector()==puppet &&
+                    puppetTool->isChecked() && puppet->isVisible() && !puppet->isWindow() &&
+                    timeline->isVisible() && !QApplication::activeModalWidget(),"Puppet entry")) return false;
+        if (!drawer->pinned() && !click(drawer,"drawerPin")) return false;
+        if (!puppet->animating() || !button("puppetPixels") || !button("puppetPixels")->isVisible()) return false;
+        button("puppetPixels")->click();
+        if (!verify(button("puppetApply")->isVisible() && button("puppetCancel")->isVisible() &&
+                    !button("puppetKeyAll")->isVisible(),"Pixels exposes Apply and Cancel")) return false;
+        if (!click(puppet,"puppetSettings")) return false;
+        if (!verify(!timeline->motionMode(),"Pixels uses the drawing timeline")) return false;
+        settle();
+        auto *density=puppet->findChild<QSpinBox *>("puppetDensity");
+        auto *expand=puppet->findChild<QSpinBox *>("puppetExpansion");
+        auto *rotation=puppet->findChild<QDoubleSpinBox *>("puppetAngle");
+        auto *count=puppet->findChild<QLabel *>("puppetPinCount");
+        auto *apply=button("puppetApply");
+        if (!verify(density && expand && rotation && count && apply && !apply->isEnabled() &&
+            !button("puppetSelection")->isEnabled() && button("puppetLayer")->isChecked(),"Puppet settings")) return false;
+        density->setValue(18);
+        expand->setValue(4);
+        button("puppetRectangles")->click();
+        button("puppetMesh")->click();
+        button("puppetMesh")->click();
+        button("puppetTriangles")->click();
+        const QPointF wrist(808,350),wave(750,218);
+        for (auto location:{QPointF(403,196),QPointF(417,391),QPointF(513,350),QPointF(660,350),wrist}) tap(location);
+        if (!verify(count->text()=="5 pins" && !apply->isEnabled() && !s.dirty() && preview()==original,
+                    "Puppet pin placement")) return false;
+        pointer(QEvent::MouseButtonPress,canvas->artworkTransform().map(wrist));
+        pointer(QEvent::MouseMove,canvas->artworkTransform().map(wave));
+        QElapsedTimer wait;
+        wait.start();
+        while (wait.elapsed()<2500 && preview()==original) {
+            settle();
+            QThread::msleep(5);
+        }
+        if (!verify(preview()!=original && !s.dirty(),"Puppet drag preview before release")) return false;
+        pointer(QEvent::MouseButtonRelease,canvas->artworkTransform().map(wave));
+        settle();
+        const auto raised=preview();
+        if (!verify(apply->isEnabled() && !s.dirty() && s.before.isEmpty() && raised!=original &&
+            s.project.doc.image(4)==clean && grab().save(path),"Puppet live preview")) return false;
+        if (!study.isEmpty() && !raised.save(path+".pose.png")) return false;
+        tap({422,447});
+        if (!verify(count->text()=="6 pins" && preview()==raised,"Puppet insert without disturbing pose")) return false;
+        actions["Undo"]->trigger();
+        if (!verify(count->text()=="5 pins" && preview()==raised,"Puppet undo pin insertion")) return false;
+        actions["Undo"]->trigger();
+        if (!verify(preview()==original && !apply->isEnabled() && !s.dirty(),"Puppet undo drag")) return false;
+        actions["Redo"]->trigger();
+        if (!verify(preview()==raised,"Puppet redo drag")) return false;
+        const auto screen=canvas->artworkTransform().map(wave);
+        pointer(QEvent::MouseButtonPress,screen+QPointF(0,-23));
+        pointer(QEvent::MouseButtonRelease,screen+QPointF(23,0));
+        if (!verify(std::abs(rotation->value()-90)<.1 && preview()!=raised,"Puppet rotation ring")) return false;
+        rotation->setValue(0);
+        tap({660,350},Qt::ShiftModifier);
+        key(Qt::Key_Right,Qt::ShiftModifier);
+        if (!verify(s.target.frame==4 && !rotation->isEnabled() && preview()!=raised,"Puppet multiple pins")) return false;
+        key(Qt::Key_Backspace);
+        if (!verify(count->text()=="3 pins" && !s.dirty(),"Puppet delete pins")) return false;
+        history(true);
+        history(true);
+        tap(wave,Qt::AltModifier);
+        if (!verify(count->text()=="4 pins","Puppet Option delete")) return false;
+        history(true);
+        button("puppetReset")->click();
+        if (!verify(preview()==original && !apply->isEnabled(),"Puppet reset")) return false;
+        history(true);
+        if (!verify(preview()==raised,"Puppet restore pins")) return false;
+        key(Qt::Key_Return);
+        const auto applied=s.project.doc.image(4);
+        if (!verify(!puppet->active() && !timer.isActive() && s.before.size()==1 && preview()==raised &&
+            applied==s.project.doc.image(20) && s.project.doc.image(24)==clean,"Puppet apply and hold")) return false;
+        if (!study.isEmpty()) {
+            Project sample{doc,{},0};
+            auto &drawings=sample.doc.layers[0].drawings;
+            drawings[1].artwork[0].pixels=s.artwork()->pixels;
+            QString message;
+            if (QFileInfo::exists(study) || !cel::save(study,sample,message) ||
+                !clean.save(path+".before.png") || !applied.save(path+".after.png")) return false;
+        }
+        QTemporaryDir folder;
+        auto project=s.project;
+        QString error;
+        if (!folder.isValid() || !cel::save(folder.path(),project,error)) return false;
+        const auto loaded=cel::load(folder.path(),error);
+        if (!verify(loaded && loaded->doc.image(4)==applied,"Puppet saved drawing")) return false;
+        history(true);
+        if (!verify(!s.dirty() && preview()==original,"Puppet document undo")) return false;
+        history(false);
+        if (!verify(preview()==raised,"Puppet document redo")) return false;
+        history(true);
+
+        auto view=canvas->viewState();
+        view.mirrorX=true;
+        view.angle=15;
+        view.zoom=1.15;
+        QPainterPath shape;
+        shape.addEllipse(QRectF(742,279,181,144));
+        view.selection.apply(doc.size,shape,SelectionOptions::Operation::Replace,3);
+        canvas->restoreView(view);
+        settle();
+        const auto mask=canvas->selectionMask();
+        action->trigger();
+        settle();
+        button("puppetPixels")->click();
+        if (!verify(puppet->active() && button("puppetSelection")->isChecked(),"Puppet selected pixels")) return false;
+        button("puppetLayer")->click();
+        button("puppetSelection")->click();
+        button("puppetRectangles")->click();
+        using Caps=QInputDevice::Capability;
+        QPointingDevice stylus("Test stylus",707,QInputDevice::DeviceType::Stylus,
+                               QPointingDevice::PointerType::Pen,Caps::Position|Caps::Pressure,1,1);
+        for (auto type:{QEvent::TabletPress,QEvent::TabletMove,QEvent::TabletRelease}) {
+            const auto pt=canvas->artworkTransform().map(type==QEvent::TabletPress?wrist:wrist+QPointF(-15,-48));
+            const bool up=type==QEvent::TabletRelease;
+            QTabletEvent e(type,&stylus,pt,pt,up?0.:.55,0,0,0,0,0,Qt::NoModifier,
+                           type==QEvent::TabletMove?Qt::NoButton:Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+            QApplication::sendEvent(canvas,&e);
+        }
+        if (!verify(apply->isEnabled() && !s.dirty() && canvas->selectionMask()==mask,"Puppet stylus preview")) return false;
+        apply->click();
+        if (!verify(!puppet->active() && s.dirty() && canvas->selectionMask()!=mask &&
+            s.project.doc.image(4).copy(0,0,650,650)==clean.copy(0,0,650,650),"Puppet selection commit")) return false;
+        history(true);
+        if (!verify(!s.dirty() && canvas->selectionMask()==mask,"Puppet selection undo")) return false;
+        action->trigger();
+        settle();
+        button("puppetPixels")->click();
+        dragArtwork(wrist,wave);
+        cancel();
+        if (!verify(!puppet->active() && !s.dirty() && canvas->selectionMask()==mask &&
+            s.project.doc.image(4)==clean,"Puppet cancel")) return false;
+        action->trigger();
+        settle();
+        button("puppetPixels")->click();
+        dragArtwork(wrist,wave);
+        seek(25);
+        return verify(!puppet->active() && !s.dirty() && s.project.doc.image(25)==clean,
+                      "Puppet discard on playhead change");
     }
 
     bool testLiquifyWorkspace(const QString &path) {
@@ -7874,7 +10466,36 @@ public:
             s.project.doc.image(9)==edited && canvas->sceneTransform()==fit,"Liquify switch tool");
     }
 
+    bool testSvgPreview() {
+        QTemporaryDir temp;
+        QFile svg(temp.filePath("Logo.svg"));
+        if (!svg.open(QIODevice::WriteOnly)) return false;
+        svg.write(R"(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="10" height="9"/><circle cx="18" cy="18" r="5"/></svg>)");
+        svg.close();
+        const auto before=s.project.doc;
+        const auto steps=s.before.size();
+        for (bool accept:{false,true}) {
+            bool available=false;
+            QObject guard;
+            QTimer::singleShot(0,&guard,[&]{
+                auto *review=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!review) return;
+                auto *split=review->findChild<QCheckBox *>("svgSeparate");
+                available=split && split->isEnabled();
+                if (available) split->click();
+                if (accept) review->accept(); else review->reject();
+            });
+            graphic(GraphicEdit::Import,svg.fileName());
+            if (!available || (!accept && (s.before.size()!=steps || s.project.doc.layers.size()!=before.layers.size())))
+                return false;
+        }
+        if (s.before.size()!=steps+1 || s.project.doc.layers.size()!=before.layers.size()+3 || !s.row().stack.group) return false;
+        history(true);
+        return s.project.doc.layers.size()==before.layers.size() && s.before.size()==steps;
+    }
+
     bool testStudioWorkspace(const QString &path) {
+        if (!verify(testSvgPreview(),"SVG placement, cancel and Undo")) return false;
         auto doc=Document::create(false,{360,240},24,"Studio",48);
         doc.background=QColor("#17243b");
         install({doc,{},0},{},false,false);
@@ -7899,6 +10520,8 @@ public:
                     input->textCursor().hasSelection(),"new text")) return false;
         const auto initial=*s.row().title;
         const auto before=s.before.size();
+        if (!verify(s.toolHistory && before==0 && s.toolHistory->before.size()==1 &&
+                    !actions["Undo"]->isEnabled(),"Text starts after layer insertion")) return false;
         for (const auto c:QString("Moon")) {
             const auto mods=c.isUpper()?Qt::ShiftModifier:Qt::NoModifier;
             QKeyEvent typed(QEvent::KeyPress,c.toUpper().unicode(),mods,QString(c));
@@ -7909,6 +10532,9 @@ public:
         QKeyEvent undoKey(QEvent::KeyPress,doUndo.key(),doUndo.keyboardModifiers());
         QApplication::sendEvent(input,&undoKey);
         if (!verify(s.row().title==initial && input->toPlainText()==initial.text,"undo typing")) return false;
+        history(true);
+        if (!verify(s.row().title==initial && s.before.isEmpty() && s.after.size()==1,
+                    "Text cannot undo layer insertion")) return false;
         const auto doRedo=actions["Redo"]->shortcut()[0];
         QKeyEvent redoKey(QEvent::KeyPress,doRedo.key(),doRedo.keyboardModifiers());
         QApplication::sendEvent(input,&redoKey);
@@ -7919,15 +10545,22 @@ public:
         if (!verify(carets.size()==5 && !carets[2].isNull(),"title carets")) return false;
         drag(carets[2].center(),carets[2].center());
         if (!verify(input->textCursor().position()==2,"canvas insertion point")) return false;
+        drag(carets[1].center(),carets[3].center());
+        if (!verify(input->textCursor().selectedText()=="oo" && s.row().title->box==box,
+                    "select title characters without moving box")) return false;
         const auto image=canvas->grab().toImage();
-        mouse(QEvent::MouseButtonPress,box.center());
-        mouse(QEvent::MouseMove,box.center()+delta);
+        if (!verify(!letters->moveGrip().isEmpty(),"title grip")) return false;
+        const auto grip=canvas->sceneTransform().inverted().map(letters->moveGrip().center());
+        mouse(QEvent::MouseButtonPress,grip);
+        mouse(QEvent::MouseMove,grip+delta);
         if (!verify(s.row().title->box==box && image!=canvas->grab().toImage(),"box preview")) return false;
         cancel();
-        mouse(QEvent::MouseButtonRelease,box.center()+delta);
-        if (!verify(letters->isVisible() && s.row().title->box==box && s.before.size()==before+1,
+        mouse(QEvent::MouseButtonRelease,grip+delta);
+        QApplication::processEvents();
+        if (!verify(letters->moveGrip().contains(canvas->sceneTransform().map(grip)),"restore title grip") ||
+            !verify(letters->isVisible() && s.row().title->box==box && s.before.size()==before+1,
                     "cancel box move")) return false;
-        drag(box.center(),box.center()+delta);
+        drag(grip,grip+delta);
         const auto moved=box.translated(delta);
         if (!verify(QLineF(moved.topLeft(),s.row().title->box.topLeft()).length()<.01,"move title")) return false;
         drag(moved.bottomRight(),moved.bottomRight()+delta);
@@ -7944,9 +10577,19 @@ public:
             !click(letters,"titleEdit")) return false;
         seek(0);
         actions["Draw paths…"]->trigger();
+        if (!verify(s.toolHistory && s.before.isEmpty() && s.after.isEmpty() &&
+                    s.toolHistory->before.size()==3 && current.layers.size()==3,
+                    "Text groups before new Paths layer and fresh local history")) return false;
         if (!click(paths,"pathBox")) return false;
         drag({52,50},{200,160});
         if (!verify(s.row().vectorArt && s.row().vectorArt->shapes.size()==1,"create path")) return false;
+        history(true);
+        history(true);
+        if (!verify(s.row().vectorArt && s.row().vectorArt->shapes.isEmpty() &&
+                    current.layers.size()==3 && s.after.size()==1,
+                    "Paths undo leaves the layer and the previous tool intact")) return false;
+        history(false);
+        if (!verify(s.row().vectorArt && s.row().vectorArt->shapes.size()==1,"Paths redo")) return false;
         const QPointF first=s.row().vectorArt->shapes.first().path.elementAt(0);
         if (!click(paths,"pathMorph") || !verify(actions["Next key"]->isEnabled(),"morph shortcuts")) return false;
         seek(11);
@@ -7958,6 +10601,12 @@ public:
         if (!verify(s.target.frame==11,"next morph key")) return false;
 
         openGradient();
+        if (!verify(!s.toolHistory && s.before.size()==4,"Paths and Morph close as one project edit")) return false;
+        history(true);
+        if (!verify(s.row().vectorArt && s.row().vectorArt->shapes.isEmpty() && s.row().morph.isEmpty(),
+                    "undo whole Paths session")) return false;
+        history(false);
+        if (!verify(morphFrames(s.row().morph)==QVector<int>{0,11},"redo whole Paths session")) return false;
         if (!click(gradients,"gradientNewLayer")) return false;
         rig(RigPage::Setup);
         drag({50,90},{100,90});
@@ -7996,9 +10645,12 @@ public:
             if (!verify(a.title==b.title && a.reveal==b.reveal && a.vectorArt==b.vectorArt &&
                         a.morph==b.morph && a.skeleton==b.skeleton && a.mesh==b.mesh,"saved tools")) return false;
         }
-        return verify(!QApplication::activeModalWidget() && fit==canvas->sceneTransform() &&
-            canvasSize==canvas->size() && timeline->isVisible() && meshPanel->isVisible() &&
-            grab().save(path),"shared canvas");
+        if (!verify(!QApplication::activeModalWidget() && timeline->isVisible() && meshPanel->isVisible() &&
+                    !canvas->rect().intersects(QRect(canvas->mapFromGlobal(drawer->mapToGlobal(QPoint())),drawer->size())) &&
+                    canvas->rect().contains(canvas->sceneTransform().map(QPoint(180,120))) &&
+                    grab().save(path),"shared canvas and accessible mesh handles")) return false;
+        if (!click(drawer,"drawerClose")) return false;
+        return verify(fit==canvas->sceneTransform() && canvasSize==canvas->size(),"restore canvas after mesh");
     }
 
     bool testCanvasInspectors(const QString &path) {
@@ -8151,7 +10803,7 @@ public:
             timeline->motionMode() && canvas->fx.active && s.row().id==layer,"add blur")) return false;
         auto *slider=live->findChild<QSlider *>("fxSlider0");
         auto *value=live->findChild<QDoubleSpinBox *>("fxValue0");
-        if (!verify(slider && value && slider->isVisible(),"radius controls")) return false;
+        if (!verify(slider && value && value->isVisible() && !slider->isVisible(),"radius controls")) return false;
         value->setValue(0);
         const auto keys=[this]{return s.row().effects.first().params.first().keys;};
         if (!verify(keys().contains(0) && keys().value(0).value==0,"first key")) return false;
@@ -8163,14 +10815,16 @@ public:
         slider->setValue(250);
         if (!verify(canvas->fx.preview && live->dragging() && frame!=canvas->grab().toImage() &&
              s.before.size()==before && !keys().contains(23),"live draft")) return false;
-        cancel();
+        actions["Undo"]->trigger();
         if (!verify(!live->dragging() && !canvas->fx.preview && effectsOpen() &&
-             !keys().contains(23) && frame==canvas->grab().toImage(),"cancel")) return false;
+             s.before.size()==before && !keys().contains(23) && frame==canvas->grab().toImage(),
+             "Undo cancels only the unfinished slider adjustment")) return false;
         slider->setSliderDown(true);
         slider->setValue(75);
         slider->setValue(150);
         slider->setSliderDown(false);
         if (!verify(s.before.size()==before+1 && keys().value(23).value==18 &&
+             !actions["Rasterize effects"]->isEnabled() &&
              !canvas->fx.preview && frame!=canvas->grab().toImage(),"single undo step")) return false;
         actions["Undo"]->trigger();
         if (!verify(!keys().contains(23) && canvas->grab().toImage()==frame,"undo")) return false;
@@ -8487,7 +11141,7 @@ public:
         actions["Motion mode"]->trigger();
         if (!canvas->motionMode() || !timeline->motionMode() || pages->currentWidget()!=motion ||
             actions["Delete drawing"]->isEnabled() || actions["Copy pixels"]->isEnabled()) return false;
-        const auto fields = motion->findChildren<QDoubleSpinBox*>();
+        const auto fields = motion->findChildren<QDoubleSpinBox*>(QRegularExpression("^motionChannel[0-9]+$"));
         if (fields.size()!=ChannelCount) return false;
         fields[PositionX]->setValue(72);
         if (s.row().motion.value(PositionX,6)!=36 || !s.row().motion.keyed()) return false;
@@ -8531,6 +11185,13 @@ public:
         if (s.row().motion.value(PositionX,6)!=20) return false;
         const auto through = s.project.doc.image(12);
         if (through==s.project.doc.stageImage(12)) return false;
+        auto *mini=motion->findChild<QPushButton *>("cameraMini");
+        if (!verify(mini && mini->isVisible(),"Frame camera from Motion")) return false;
+        mini->click();
+        const auto cameraThumb=canvas->framingPreview({212,110});
+        if (!verify(!cameraThumb.isNull() && cameraThumb.width()<=212 && cameraThumb.height()<=110 &&
+                    s.target.frame==12 && !canvas->cameraPreview,"Camera thumbnail keeps stage and playhead")) return false;
+        mini->click();
         actions["Camera guide"]->trigger();
         actions["Camera preview"]->trigger();
         if (!canvas->cameraPreview || s.row().visible || through!=s.project.doc.image(12) ||
@@ -8542,7 +11203,23 @@ public:
         depth.layers[2].effects.append(makeEffect(Fx::Parallax));
         depth.layers[2].locked=true;
         if (!s.commit(std::move(depth),s.target)) return false;
-        actions["Reset parallax origin"]->trigger();
+        for (bool accept:{false,true}) {
+            QObject guard;
+            bool listed=false;
+            QTimer::singleShot(0,&guard,[&]{
+                if (auto *review=qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                    auto *rows=review->findChild<QListWidget *>();
+                    listed=rows && rows->count()==1;
+                    if (auto *pan=review->findChild<QSlider *>()) pan->setValue(0);
+                    if (!accept) {review->close();return;}
+                    review->setActiveAction(review->actions().last());
+                    QKeyEvent enter(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
+                    QApplication::sendEvent(review,&enter);
+                }
+            });
+            actions["Reset parallax origin"]->trigger();
+            if (!listed || s.target.frame!=12 || (!accept && s.project.doc.layers.at(1).effects.last().value(1,12)!=1)) return false;
+        }
         if (s.project.doc.layers.at(1).effects.last().value(1,12)!=13 ||
             s.project.doc.layers.at(2).effects.last().value(1,12)!=1) return false;
         history(true);
@@ -8590,7 +11267,7 @@ public:
         source.markers={{"Closed",0,1,false},{"Call",1,6,true}};
         if (!s.commit(std::move(source),s.target)) return false;
         actions["Apply and return"]->trigger();
-        if (inSource() || !posesOpen() || actions["Add frame marker…"]->isEnabled()) return false;
+        if (inSource() || !posesOpen() || !actions["Add frame marker…"]->isEnabled()) return false;
         if (!poseShortcuts[0]->isEnabled() || poseShortcuts[2]->isEnabled()) return false;
         dock->hide();
         if (poseShortcuts[0]->isEnabled()) return false;
@@ -8666,6 +11343,10 @@ int runEditor(QApplication &app) {
         app.processEvents();
         return window.testProduction() ? 0 : 1;
     }
+#ifdef PLUTO_CODEX_BRIDGE
+    if(args.size()==3 && args[1]=="--self-test" && args[2]=="connection")
+        return window.testConnection()?0:1;
+#endif
     if(args.size()==4 && args[1]=="--self-test" && args[2]=="navigator") {
         app.processEvents();
         return window.testNavigator(args[3]) ? 0 : 1;
@@ -8702,9 +11383,37 @@ int runEditor(QApplication &app) {
         app.processEvents();
         return window.testDrawers(args[3]) ? 0 : 1;
     }
+    if(args.size()==4 && args[1]=="--self-test" && args[2]=="production-tools") {
+        app.processEvents();
+        return window.testProductionTools(args[3]) ? 0 : 1;
+    }
+    if(args.size()==4 && args[1]=="--self-test" && args[2]=="drawing-tools") {
+        app.processEvents();
+        return window.testDrawingTools(args[3]) ? 0 : 1;
+    }
+    if(args.size()==4 && args[1]=="--self-test" && args[2]=="mixed-artwork") {
+        app.processEvents();
+        return window.testMixedArtwork(args[3]) ? 0 : 1;
+    }
+    if(args.size()==4 && args[1]=="--self-test" && args[2]=="artwork-animation") {
+        app.processEvents();
+        return window.testArtworkAnimation(args[3]) ? 0 : 1;
+    }
+    if(args.size()==3 && args[1]=="--self-test" && args[2]=="layer-workflow") {
+        app.processEvents();
+        return window.testLayerWorkflow() ? 0 : 1;
+    }
     if(args.size()==4 && args[1]=="--self-test" && args[2]=="transform") {
         app.processEvents();
         return window.testTransformWorkspace(args[3]) ? 0 : 1;
+    }
+    if ((args.size()==4 || args.size()==5) && args[1]=="--self-test" && args[2]=="puppet-keys") {
+        app.processEvents();
+        return window.testPuppetAnimation(args[3],args.value(4)) ? 0 : 1;
+    }
+    if ((args.size()==4 || args.size()==5) && args[1]=="--self-test" && args[2]=="puppet") {
+        app.processEvents();
+        return window.testPuppetWorkspace(args[3],args.value(4)) ? 0 : 1;
     }
     if(args.size()==4 && args[1]=="--self-test" && args[2]=="liquify") {
         app.processEvents();

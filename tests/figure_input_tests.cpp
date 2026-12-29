@@ -81,11 +81,29 @@ void threePointArc(bool paths,bool tablet) {
     CHECK(f.canvas.figureActive() && !f.s.dirty() && f.s.before.isEmpty());
     const auto chord=f.preview();
     CHECK(chord!=blank);
+    f.send(down,{380,180});
+    f.send(move,{369,164});
+    f.send(up,{354,157});
+    CHECK(f.canvas.bendingArc() && !f.s.dirty() && f.preview()!=chord);
+    f.send(down,{354,157});
+    f.send(up,{380,180});
+    CHECK(f.canvas.bendingArc() && !f.s.dirty());
     f.send(move,{240,80},Qt::NoModifier,true);
     CHECK(f.canvas.figureActive() && !f.s.dirty());
     CHECK(f.preview()!=chord);
+    auto *back=f.canvas.findChild<QPushButton *>("arcBack");
+    auto *apply=f.canvas.findChild<QPushButton *>("arcApply");
+    CHECK(back && apply && !apply->isEnabled());
+    f.send(down,{240,120});
+    f.send(up,{240,120});
+    CHECK(f.canvas.bendingArc() && !f.s.dirty() && back->isEnabled() && apply->isEnabled());
+    back->click();
+    CHECK(f.canvas.bendingArc() && !apply->isEnabled() && !f.s.dirty());
     f.send(down,{240,80});
     f.send(up,{240,80});
+    f.send(move,{300,60},Qt::NoModifier,true);
+    CHECK(f.canvas.bendingArc() && apply->isEnabled() && !f.s.dirty());
+    apply->click();
     CHECK(!f.canvas.figureActive() && f.s.before.size()==1 && f.s.project.doc.valid());
     const auto image=f.s.project.doc.image(0);
     CHECK(image.pixelColor(240,80)==Qt::red);
@@ -101,12 +119,33 @@ void threePointArc(bool paths,bool tablet) {
     CHECK(f.canvas.history(true) && !f.s.dirty() && f.s.before.isEmpty());
     // Neither abandoning the third point nor leaving the tool consumes Redo.
     f.drag({100,180},{380,180});
+    auto *cancel=f.canvas.findChild<QPushButton *>("arcCancel");
+    CHECK(cancel && cancel->isEnabled());
+    cancel->click();
+    CHECK(!f.canvas.figureActive() && f.preview()==blank);
+    f.drag({100,180},{380,180});
     f.escape();
     CHECK(!f.canvas.figureActive() && f.preview()==blank);
     f.drag({100,180},{380,180});
     f.canvas.finish();
     CHECK(!f.canvas.figureActive() && !f.s.dirty() && f.s.after.size()==1);
     CHECK(f.canvas.history(false) && f.s.project.doc.image(0)==image);
+}
+
+void constrainedWithoutShift() {
+    Fixture f(true);
+    f.canvas.figureKind=FigureKind::Line;
+    f.canvas.figureAngleSnap=true;
+    f.drag({50,50},{200,145});
+    auto path=f.s.row().vectorArt->shapes.last().path;
+    CHECK(std::abs(path.currentPosition().x()-path.currentPosition().y())<.01);
+    f.canvas.figureKind=FigureKind::Polygon;
+    f.canvas.figureRegular=true;
+    f.canvas.figureSides=6;
+    f.drag({100,60},{230,130});
+    path=f.s.row().vectorArt->shapes.last().path;
+    CHECK(std::abs(QLineF(path.elementAt(0),path.elementAt(1)).length()-
+                   QLineF(path.elementAt(1),path.elementAt(2)).length())<.01);
 }
 
 void blankFrame() {
@@ -219,6 +258,7 @@ int main(int argc,char **argv) {
         }
         blankFrame();
         constrainedPaths();
+        constrainedWithoutShift();
         texturedDrag();
         std::cout<<"Figure input, three-point previews, tablet, cancellation, locks, symmetry and history passed\n";
     } catch (const std::exception &error) {

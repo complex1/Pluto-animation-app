@@ -2,8 +2,8 @@
 #include "transform.h"
 
 namespace cel {
-// Timeline groups own a transform. Artwork groups only have pixels in the
-// current drawing, so all descendants must be writable before lifting them.
+// Mixed or animated artwork groups keep their children editable. Plain
+// raster folders can still lift all their pixels for a destructive transform.
 inline bool canTransformGroup(const Session &s,bool artwork,int index) {
     const auto &rows=s.project.doc.layers;
     const int row=artwork ? s.target.row : index;
@@ -19,16 +19,17 @@ inline bool canTransformGroup(const Session &s,bool artwork,int index) {
     bool ink=false;
     for (int i=index+1,end=stackEnd(items,index);i<end;++i) {
         if (items[i].locked) return false;
-        ink|=!items[i].pixels.tiles.isEmpty();
+        ink|=items[i].special() || !items[i].pixels.tiles.isEmpty();
     }
     return ink;
 }
 
 struct GroupTransform {
     QRectF bounds;
-    bool timeline=false;
+    bool timeline=false,editable=false;
+    bool usesEffects() const {return timeline || editable;}
     QVector<QPair<int,PixelLift>> children;
-    static std::optional<GroupTransform> from(const Session &);
+    static std::optional<GroupTransform> from(const Session &,bool bypassEffects=false);
     std::optional<Document> preview(const Session &,const PixelPose &,bool bilinear,bool bypassEffects) const;
 };
 }

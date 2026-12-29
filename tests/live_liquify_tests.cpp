@@ -113,8 +113,24 @@ struct Studio {
     }
 };
 
+void splitHold() {
+    Studio a;
+    const auto initial=a.s.project.doc.image(0);
+    a.click("Split");
+    CHECK(a.s.drawing()->begin==3 && a.s.drawing()->end==12 && !a.get<QAbstractButton>("Split")->isVisible());
+    a.push();
+    CHECK(a.s.project.doc.image(0)==initial && a.s.project.doc.image(3)!=initial);
+    a.history();
+    CHECK(a.s.drawing()->begin==3 && a.s.project.doc.image(3)==initial);
+    a.history();
+    CHECK(a.s.drawing()->begin==0 && !a.s.dirty());
+}
+
 void gestures() {
     Studio a;
+    CHECK(!a.get<QSlider>("SizeSlider")->isVisible());
+    CHECK(a.get<QSpinBox>("Intensity")->accessibleName()=="Strength");
+    CHECK(a.get<QWidget>("SizePenRow")->isVisible());
     const auto original=a.pixels();
     const auto frame=a.s.project.doc.image(3);
     const auto empty=a.overlay();
@@ -131,7 +147,8 @@ void gestures() {
     CHECK(a.start());
     a.move(to);
     CHECK(a.preview && a.preview->image(3)!=frame && a.s.project.doc.image(3)==frame);
-    CHECK(a.ui.cancel() && !a.preview && !a.s.dirty() && a.pixels()==original);
+    a.click("Cancel");
+    CHECK(!a.preview && !a.s.dirty() && a.pixels()==original);
     a.push();
     const auto bent=a.pixels();
     CHECK(a.s.before.size()==1 && a.s.target.frame==3 && a.s.dirty());
@@ -282,6 +299,7 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     QStandardPaths::setTestModeEnabled(true);
     try {
+        splitHold();
         gestures();
         sampling();
         stationary();

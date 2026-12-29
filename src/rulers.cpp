@@ -18,7 +18,7 @@ QPointF normal(QPointF d) {return {-d.y(),d.x()};}
 QPointF unit(QPointF d) {return d/length(d);}
 double minor(const Ruler &r) {return dot(r.c-r.a,normal(unit(r.b-r.a)));}
 bool finite(QPointF p) {return std::abs(p.x())<=1.e6 && std::abs(p.y())<=1.e6;}
-bool threeHandles(const Ruler &r) {return r.kind==Kind::Curve || r.kind==Kind::Ellipse;}
+bool threeHandles(const Ruler &r) {return r.kind==Kind::Curve || (r.kind==Kind::Ellipse || r.kind==Kind::Rectangle);}
 
 // Closest point of a quadratic Bézier. Its squared distance has a cubic
 // derivative. Split at that cubic's turning points to bracket every minimum,
@@ -92,6 +92,14 @@ QPointF ellipsePoint(const Ruler &r,QPointF start,QPointF raw) {
 
 QPointF project(const Ruler &r,QPointF start,QPointF raw) {
     if (r.kind==Kind::Curve) return curvePoint(r,raw);
+    if (r.kind==Kind::Rectangle) {
+        const auto u=unit(r.b-r.a),v=normal(u);
+        const double a=length(r.b-r.a),b=std::abs(minor(r));
+        const double x=dot(raw-r.a,u),y=dot(raw-r.a,v);
+        if (a-std::abs(x)<b-std::abs(y))
+            return r.a+u*std::copysign(a,x)+v*std::clamp(y,-b,b);
+        return r.a+u*std::clamp(x,-a,a)+v*std::copysign(b,y);
+    }
     if (r.kind==Kind::Ellipse) return ellipsePoint(r,start,raw);
     const auto anchor=r.kind==Kind::Parallel ? start : r.a;
     const auto d=unit(r.b-r.a);
@@ -99,7 +107,7 @@ QPointF project(const Ruler &r,QPointF start,QPointF raw) {
 }
 
 QPointF thirdHandle(const Ruler &r) {
-    return r.kind==Kind::Ellipse ? r.a+minor(r)*normal(unit(r.b-r.a)) : r.c;
+    return (r.kind==Kind::Ellipse || r.kind==Kind::Rectangle) ? r.a+minor(r)*normal(unit(r.b-r.a)) : r.c;
 }
 QPointF snapAngle(QPointF anchor,QPointF pos) {
     const auto d=pos-anchor;
@@ -122,7 +130,7 @@ Ruler makeRuler(RulerKind kind,QSize page,int index) {
         r.a+=.13*bend;
         r.b+=.13*bend;
         r.c=center-.30*bend;
-    } else if (kind==Kind::Ellipse) {
+    } else if (kind==Kind::Ellipse || kind==Kind::Rectangle) {
         r.a=center;
         r.b=center+along*(half*.83);
         r.c=center-.19*bend;
@@ -138,9 +146,9 @@ Ruler makeRuler(RulerKind kind,QSize page,int index) {
 }
 
 bool validRuler(const Ruler &r) {
-    return r.kind>=Kind::Straight && r.kind<=Kind::Measure &&
+    return r.kind>=Kind::Straight && r.kind<=Kind::Rectangle &&
            finite(r.a) && finite(r.b) && finite(r.c) && length(r.b-r.a)>epsilon &&
-           (r.kind!=Kind::Ellipse || std::abs(minor(r))>epsilon);
+           ((r.kind!=Kind::Ellipse && r.kind!=Kind::Rectangle) || std::abs(minor(r))>epsilon);
 }
 
 QPointF rulerPoint(const Ruler &r,QPointF start,QPointF raw) {
@@ -202,7 +210,7 @@ int hitRuler(const Rulers &rulers,QPointF pos,double tolerance,int selected,int 
 void moveRuler(Ruler &r,int handle,QPointF pos,bool constrain) {
     if (!validRuler(r) || !finite(pos) || handle<0 || handle>2) return;
     auto next=r;
-    if (r.kind==Kind::Ellipse) {
+    if ((r.kind==Kind::Ellipse || r.kind==Kind::Rectangle)) {
         if (handle==0) {
             next.a=pos;
             next.b+=pos-r.a;
@@ -227,9 +235,10 @@ const QColor ink("#19182b"),mint("#7af2d5"),violet("#c9b3ff"),amber("#ffcf75");
 QColor alpha(QColor color,int a) {color.setAlpha(a);return color;}
 QPainterPath edge(const Ruler &r) {
     QPainterPath path;
-    if (r.kind==Kind::Ellipse) {
+    if ((r.kind==Kind::Ellipse || r.kind==Kind::Rectangle)) {
         const auto u=r.b-r.a,v=thirdHandle(r)-r.a;
-        path.addEllipse(QRectF(-1,-1,2,2));
+        if (r.kind==Kind::Rectangle) path.addRect(QRectF(-1,-1,2,2));
+        else path.addEllipse(QRectF(-1,-1,2,2));
         return QTransform(u.x(),u.y(),v.x(),v.y(),r.a.x(),r.a.y()).map(path);
     }
     path.moveTo(r.a);
@@ -298,7 +307,7 @@ QString reading(const Ruler &r,const QPainterPath &path) {
     const auto degrees=std::fmod(std::round(angle*10)/10+360.,360.);
     if (r.kind==Kind::Curve) return decimal(path.length())+" px arc";
     QString size=decimal(length(axis));
-    if (r.kind==Kind::Ellipse) size=decimal(2*length(axis))+" × "+decimal(2*std::abs(minor(r)));
+    if ((r.kind==Kind::Ellipse || r.kind==Kind::Rectangle)) size=decimal(2*length(axis))+" × "+decimal(2*std::abs(minor(r)));
     return size+" px   ·   "+decimal(degrees)+"°";
 }
 
@@ -349,7 +358,7 @@ void drawOne(QPainter &p,const Ruler &r,const QTransform &view,QRectF bounds,boo
         graduations(p,a,b,length(r.b-r.a),color,bounds);
     } else if (edit && active && threeHandles(r)) {
         p.setPen(QPen(alpha(ink,132),3));
-        const QPolygonF controls=r.kind==Kind::Ellipse ? QPolygonF{b,a,c} : QPolygonF{a,c,b};
+        const QPolygonF controls=(r.kind==Kind::Ellipse || r.kind==Kind::Rectangle) ? QPolygonF{b,a,c} : QPolygonF{a,c,b};
         p.drawPolyline(controls);
         p.setPen(QPen(alpha(color,230),1,Qt::DashLine));
         p.drawPolyline(controls);
@@ -375,7 +384,7 @@ void drawOne(QPainter &p,const Ruler &r,const QTransform &view,QRectF bounds,boo
         if (r.kind==Kind::Curve) {
             if (dot(c-pos,n)<0) outward=n;
             pos=screen.pointAtPercent(.5);
-        } else if (r.kind==Kind::Ellipse) {
+        } else if ((r.kind==Kind::Ellipse || r.kind==Kind::Rectangle)) {
             pos=2*a-c;
             outward=unit(a-c);
         }

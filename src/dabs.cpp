@@ -102,7 +102,9 @@ struct Impression {
     const QPointF center,u,v,anchor;
     const double radius,grainW,grainH,contrast;
     const bool hasTip,grain,shaped,limited;
-    const double feather,opacity,flow;
+    const double feather,opacity,flow,depth;
+    bool antialias;
+    Blend blend;
 
     double at(int x,int y) const {
         const QPointF p(x+.5,y+.5),q=p-center;
@@ -120,6 +122,7 @@ struct Impression {
             const double r=std::sqrt((dx-.5)*(dx-.5)+(dy-.5)*(dy-.5))*2.;
             coverage=std::clamp((1.-r)*radius+.5,0.,1.);
         }
+        if (!antialias) coverage=coverage>=.5 ? 1. : 0.;
         if (!coverage) return 0;
         if (feather>0) {
             const double r=hasTip ? 2.*std::max(std::abs(dx-.5),std::abs(dy-.5)) :
@@ -133,7 +136,7 @@ struct Impression {
             double value=sample(grainTexture,b.flipGrainX ? 1-gx : gx,b.flipGrainY ? 1-gy : gy,true);
             if (b.invertGrain) value=1.-value;
             value=std::clamp((value-.5)*contrast+.5+b.brightness*.01,0.,1.);
-            coverage*=1.-b.depth*.01*(1-value);
+            coverage*=1.-depth*.01*(1-value);
         }
         return coverage;
     }
@@ -280,15 +283,31 @@ QRect deposit(Surface &surface,DabState &state,const Impression &stamp,int key,Q
             if (!dest) dest=&destination(surface,key,tile.size());
             if (!line) line=reinterpret_cast<QRgb *>(dest->scanLine(y-tile.y()));
             auto &pixel=line[x-tile.x()];
-            const auto result=blended(pixel,rgb,alpha,mode,constrain,linear);
+            const auto result=blended(pixel,mode==PaintMode::Front && stamp.blend!=Blend::Normal ?
+                brushBlendColor(pixel,rgb,stamp.blend,constrain) : rgb,alpha,mode,constrain,linear);
             if (pixel!=result) {pixel=result;changed=true;}
         }
     }
     return changed ? clip : QRect{};
 }
 
-// Each tip has its own spacing and rotation sequence. Accumulate uncolored
-// coverage, then apply strength and selection just once to the combined mask.
+// The tips advance on separate arc-length lattices. Keep their pigments
+// independent until both masks have been sampled, so splitting an input
+// event cannot alter pickup or add a second dose of color.
+QRgb dualPigment(QRgb first,QRgb second,int a,int b,DualMode mode,bool linear) {
+    if (!a) return second;
+    if (!b || first==second || mode==DualMode::Subtract) return first;
+    if (mode==DualMode::Difference) return a>b ? first : second;
+    const int left=a*qAlpha(first),right=b*qAlpha(second);
+    if (!left && !right) return 0;
+    const int alpha=(left+right+(a+b)/2)/(a+b);
+    const auto rgb=blended(first|0xff000000u,second|0xff000000u,
+                           qRound(255.*right/(left+right)),PaintMode::Front,false,linear);
+    return qRgba(qRed(rgb),qGreen(rgb),qBlue(rgb),alpha);
+}
+
+// Store coverage and pigment separately. Strength and selection affect
+// the combined mask only once, including when the second tip paints alone.
 void accumulate(DualTile &layer,const Impression &stamp,QRect clip,QRect tile,
                 const QImage &selection,bool second,QColor ink,bool vary) {
     auto &mask=second ? layer.secondary : layer.primary;
@@ -297,13 +316,14 @@ void accumulate(DualTile &layer,const Impression &stamp,QRect clip,QRect tile,
         mask=QImage(tile.size(),stamp.limited ? QImage::Format_Grayscale16 : QImage::Format_Alpha8);
         mask.fill(0);
     }
-    if (vary && !second && layer.ink.isNull()) {
-        layer.ink=QImage(tile.size(),QImage::Format_ARGB32);
-        layer.ink.fill(0);
+    auto &pigment=second ? layer.secondaryInk : layer.ink;
+    if (vary && pigment.isNull()) {
+        pigment=QImage(tile.size(),QImage::Format_ARGB32);
+        pigment.fill(0);
     }
     for (int y=clip.top();y<=clip.bottom();++y) {
         auto *row=mask.scanLine(y-tile.y());
-        auto *colors=vary && !second ? reinterpret_cast<QRgb *>(layer.ink.scanLine(y-tile.y())) : nullptr;
+        auto *colors=vary ? reinterpret_cast<QRgb *>(pigment.scanLine(y-tile.y())) : nullptr;
         const auto *selected=selection.isNull() ? nullptr : selection.constScanLine(y);
         for (int x=clip.left();x<=clip.right();++x) {
             if (selected && !selected[x]) continue;
@@ -322,8 +342,9 @@ void accumulate(DualTile &layer,const Impression &stamp,QRect clip,QRect tile,
 QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selection,bool locked,
                     const QVector<int> &keys,DabState &state,QColor initial) {
     const bool constrain=locked && !stroke.erase;
-    const auto mode=stroke.erase ? PaintMode::Erase : PaintMode::Front;
+    const auto mode=stroke.erase ? PaintMode::Erase : stroke.brush.behind ? PaintMode::Behind : PaintMode::Front;
     const QRgb initialInk=initial.rgba();
+    const bool wet=stroke.brush.wetActive() && !stroke.erase;
     QRect dirty;
     for (const int key:keys) {
         auto &layer=state.dual[key];
@@ -342,6 +363,8 @@ QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selectio
             };
             const auto a=maskRow(layer.primary),b=maskRow(layer.secondary);
             const auto *colors=layer.ink.isNull() ? nullptr : reinterpret_cast<const QRgb *>(layer.ink.constScanLine(line));
+            const auto *secondColors=layer.secondaryInk.isNull() ? nullptr :
+                reinterpret_cast<const QRgb *>(layer.secondaryInk.constScanLine(line));
             const auto *base=layer.original.isNull() ? nullptr : reinterpret_cast<const QRgb *>(layer.original.constScanLine(line));
             const auto *selected=selection.isNull() ? nullptr : selection.constScanLine(y);
             QRgb *out=nullptr;
@@ -351,10 +374,13 @@ QRect compositeDual(Surface &surface,const Stroke &stroke,const QImage &selectio
                 const int first=a(j),second=b(j);
                 if (!first && !second) continue;
                 const int combined=dualAlpha(first,second,stroke.brush.dual.mode);
-                const QRgb color=colors && first ? colors[j] : initialInk;
+                const QRgb color=wet ? dualPigment(colors ? colors[j] : 0,secondColors ? secondColors[j] : 0,
+                                                       first,second,stroke.brush.dual.mode,stroke.linearBlend)
+                                     : colors && first ? colors[j] : initialInk;
                 const int alpha=qRound(combined*qAlpha(color)*(selected ? selected[x]/255. : 1.)/255.);
                 const QRgb source=base ? base[j] : 0;
-                const QRgb result=alpha ? blended(source,color|0xff000000u,alpha,mode,constrain,stroke.linearBlend) : source;
+                const QRgb result=alpha ? blended(source,mode==PaintMode::Front && stroke.brush.blend!=Blend::Normal ?
+                    brushBlendColor(source,color,stroke.brush.blend,constrain) : color|0xff000000u,alpha,mode,constrain,stroke.linearBlend) : source;
                 if (!out) {
                     if (!result && !surface.tiles.contains(key)) continue;
                     if (!dest) dest=&destination(surface,key,tile.size());
@@ -394,12 +420,13 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
         state->dual.clear();
         state->coverage.clear();
         state->wet={};
+        state->secondaryWet={};
         if (wet) state->pickup=surface.tiles;
     }
     const auto origin=copy.map(stroke.points.first().position);
     const auto page=QRect({},surface.size);
     const bool constrain=locked && !stroke.erase;
-    const auto mode=stroke.erase ? PaintMode::Erase : PaintMode::Front;
+    const auto mode=stroke.erase ? PaintMode::Erase : stroke.brush.behind ? PaintMode::Behind : PaintMode::Front;
     QVector<int> touched;
     QRect dirty;
     const double speed=z.timeMs>a.timeMs ? std::min(1.,length/(2.*double(z.timeMs-a.timeMs))) : 0.;
@@ -408,12 +435,12 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
     auto stampTip=[&](const BrushStamp &b,double diameter,bool second) {
         const auto &dyn=b.dynamics;
         const bool shaped=dyn.compression || dyn.stretch || dyn.bleed;
-        const bool limited=dyn!=StampDynamics{};
+        const bool limited=dyn!=StampDynamics{} || brush.falloff || brush.pixelPerfect || brush.blend!=Blend::Normal;
         const bool defaultSize=dyn.size==StampDynamics{}.size;
         const double spread=1.+.005*dyn.bleed;
         const double feather=std::min(1.,(dyn.gradation*.01+spread-1.)/spread);
         const auto seed=quint32(b.seed)^(stroke.variant*0x9e3779b9u);
-        const double step=std::max(.5,diameter*b.spacing/100.);
+        const double step=brush.pixelPerfect && diameter<=4 ? .5 : std::max(.5,diameter*b.spacing/100.);
         const auto first=i ? qint64(std::floor(prior/step+1.e-9))+1 : 0;
         const auto last=i ? qint64(std::floor((prior+length)/step+1.e-9)) : 0;
         const double direction=b.follow ? tangent : 0.;
@@ -421,12 +448,12 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
         const double grainW=std::max(1.,grainTexture.width*b.scale*.01);
         const double grainH=std::max(1.,grainTexture.height*b.scale*.01);
         const double contrast=1+b.contrast/(b.contrast>0 ? 50. : 100.);
-        const bool hasTip=!b.tip.isNull(),grain=!b.grain.isNull() && b.depth>0;
+        const bool hasTip=!b.tip.isNull(),grain=!b.grain.isNull();
         const double aspect=hasTip ? double(tipTexture.width)/tipTexture.height : 1.;
         for (auto d=first;d<=last;++d) {
             const double t=i ? std::clamp((d*step-prior)/length,0.,1.) : 0;
             const double pressure=stroke.device=="mouse" ? 1. :
-                std::pow(std::clamp(std::lerp(a.pressure,z.pressure,t),0.,1.),stroke.pressureExponent);
+                brush.pressureAt(std::pow(std::clamp(std::lerp(a.pressure,z.pressure,t),0.,1.),stroke.pressureExponent));
             const auto input=readings(a,z,t,pressure,speed,stroke.device!="mouse");
             const double reduction=(1.+randomSigned(seed,quint32(d),8))*.005*dyn.countJitter;
             const int count=std::max(1,dyn.count-qRound((dyn.count-1)*reduction));
@@ -437,7 +464,10 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                 const quint32 index=quint32(d)^(quint32(n)*0xa511e9b3u);
                 auto random=[&](int channel){return randomSigned(seed,index,channel);};
                 const double size=defaultSize ? .08+.92*pressure : input.response(dyn.size,random(11));
-                const double opacity=input.response(dyn.opacity,random(12));
+                const double opacity=input.response(dyn.opacity,random(12))*
+                    std::max(0.,1.-brush.falloff*.001*d*step/stroke.width);
+                const double depth=std::clamp(b.depth+(input.pen ? (pressure-1.)*b.depthPressure : 0.)+
+                    b.depthTilt*input.tilt+b.depthSpeed*input.speed+b.depthJitter*random(14),0.,100.);
                 const double flow=input.response(dyn.flow,random(13));
                 if (size<=0 || opacity<=0 || flow<=0) continue;
                 const double radius=std::max(.5,diameter*size*.5);
@@ -449,7 +479,9 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                 // Offset before mapping so a mirror reflects the entire cluster.
                 const auto position=copy.map(point);
                 auto fixed=[](double x){return std::round(x*65536.)/65536.;};
-                const QPointF center(fixed(position.x()),fixed(position.y()));
+                const QPointF center=brush.pixelPerfect ?
+                    QPointF(std::floor(position.x())+.5,std::floor(position.y())+.5) :
+                    QPointF(fixed(position.x()),fixed(position.y()));
                 const auto extent=tipExtent(2*radius,aspect,dyn);
                 const double width=extent.width(),height=extent.height();
                 const auto u=(copy.map(axis)-zero)/width;
@@ -460,7 +492,8 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                 auto color=stroke.erase ? QColor(Qt::white) : brushColor(stroke,seed,index);
                 const auto anchor=b.mode==GrainMode::Stroke ? origin+(center-origin)*(b.movement/100.) : QPointF{};
                 const Impression stamp{b,tipTexture,grainTexture,center,u,v,anchor,shaped ? .5*std::min(width,height) : radius,
-                                       grainW,grainH,contrast,hasTip,grain,shaped,limited,feather,opacity,flow};
+                                       grainW,grainH,contrast,hasTip,grain,shaped,limited,feather,opacity,flow,depth,
+                                       brush.antialias && !brush.pixelPerfect,brush.blend};
                 if (wet) {
                     const double tx=std::lerp(a.tiltX,z.tiltX,t),ty=std::lerp(a.tiltY,z.tiltY,t);
                     const double tilt=std::min(1.,std::hypot(tx,ty)/60.);
@@ -469,7 +502,8 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                         qRadiansToDegrees(std::atan2(ty,tx));
                     const auto picked=bounds.isEmpty() ? QColor(Qt::transparent) :
                         pickup(surface,*state,bounds,stamp,selection,stroke.linearBlend);
-                    color=wetPigment(state->wet,brush.wet,color,picked,pressure,tilt,std::abs(angle)/180.,
+                    auto &reservoir=second ? state->secondaryWet : state->wet;
+                    color=wetPigment(reservoir,brush.wet,color,picked,pressure,tilt,std::abs(angle)/180.,
                         d && n==0 ? step/stroke.width : 0.,random(6),random(7),stroke.linearBlend);
                 }
                 if (bounds.isEmpty() || (!dual && !color.alpha())) continue;
@@ -484,7 +518,8 @@ QRect paintDabs(Surface &surface,const Stroke &stroke,qsizetype i,const QImage &
                         }
                         if (it->changed.isEmpty()) touched.append(key);
                         it->changed|=clip;
-                        accumulate(*it,stamp,clip,tile,selection,second,color,brush.perDab && !stroke.erase);
+                        accumulate(*it,stamp,clip,tile,selection,second,color,
+                                   wet || (!second && brush.perDab && !stroke.erase));
                         return;
                     }
                     dirty|=deposit(surface,*state,stamp,key,tile,clip,selection,color,mode,constrain,stroke.linearBlend);

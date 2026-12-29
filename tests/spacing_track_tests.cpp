@@ -72,11 +72,15 @@ void navigation() {
         send(t,QEvent::MouseButtonDblClick,cell(7));
         CHECK(h.opened==2 && h.path==1 && h.point==1 && h.session.target.frame==7);
         h.click(60,70);
+        CHECK(t.soundSelected() && !h.audio);
+        h.click(t.trackLabelWidth()-17,70); // Ellipsis opens sound settings.
         h.click(60,100);
-        CHECK(h.audio==1 && h.poses==1 && !h.session.dirty());
+        CHECK(h.audio==1 && h.poses==1 && !t.soundSelected() && !h.session.dirty());
         h.doc.spacing={};
         t.sync(1,7);
         h.click(60,40);
+        CHECK(t.soundSelected() && h.audio==1);
+        send(t,QEvent::MouseButtonDblClick,{60,40});
         h.click(60,76);
         CHECK(h.audio==2 && h.poses==2 && h.opened==2);
     }
@@ -149,6 +153,22 @@ void edits() {
     CHECK(t.trackLabelWidth()==210 && h.session.before.size()==count+1);
 }
 
+void sharedFrames() {
+    Fixture h;
+    auto &t=h.timeline;
+    h.doc.spacing.paths[0].points.insert(2,SpacingPoint{6,.45});
+    CHECK(h.doc.valid());
+    t.setSpacingFocus(0,true);
+    drag(t,cell(6),cell(9));
+    auto together=[&](int frame) {
+        const auto &points=h.doc.spacing.paths.first().points;
+        CHECK(points.at(1).frame==frame && points.at(2).frame==frame && h.doc.valid());
+    };
+    together(9);
+    h.history(true);
+    together(6);
+}
+
 void pinned() {
     auto doc=Document::create(false,{120,90},24,"Long scene",MaxFrames);
     for (int i=1;i<15;++i) doc.layers.append({doc.nextId++,"Layer",true,false,{}});
@@ -192,6 +212,7 @@ int main(int argc,char **argv) {
     try {
         navigation();
         edits();
+        sharedFrames();
         pinned();
         std::cout<<"Timing guide navigation, retiming, history and scrolling passed\n";
         return 0;

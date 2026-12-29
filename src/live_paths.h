@@ -14,6 +14,7 @@ public:
     void setInk(QColor);
     bool morphing() const;
     std::function<void(int)> gradientRequested;
+    std::function<void(QString)> propertyRequested;
     void sync() override;
     void overlay(QPainter &,const QTransform &) const override;
     bool press(QPointF,const QTransform &,Qt::KeyboardModifiers) override;

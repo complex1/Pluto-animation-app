@@ -51,6 +51,20 @@ struct LiveLiquify::Panel {
         controls->compare=[this](bool on){compare(on);};
         controls->filterChanged=[this](LiquifyFilter f){sampleWith(f);};
         controls->resetRequested=[this]{reset();};
+        controls->cancelRequested=[this]{cancel();};
+        controls->splitRequested=[this]{
+            if (painting || comparing || !ui.commit || !warning().isEmpty()) return;
+            const auto previous=selected();
+            const auto revision=s.version;
+            const int at=s.target.frame;
+            if (ui.prepare) ui.prepare();
+            if (selected()!=previous || s.version!=revision || s.target.frame!=at || !warning().isEmpty()) return;
+            auto next=s.project.doc;
+            if (!next.layers[s.target.row].split(at,next.nextId)) return;
+            ++next.nextId;
+            if (ui.commit(std::move(next))) forget();
+            sync();
+        };
         hold.setInterval(60);
         QObject::connect(&hold,&QTimer::timeout,&ui,[this]{
             if (!painting || !hover) return;
@@ -141,6 +155,8 @@ struct LiveLiquify::Panel {
             if (s.row().alphaLocked || s.artwork()->alphaLocked) range+="  ·  Alpha lock";
         }
         const auto reason=warning();
+        controls->setSplitFrame(reason.isEmpty() && drawing && s.target.frame>drawing->begin &&
+                                !painting && !comparing ? s.target.frame : -1);
         controls->sync(label,range,reason,reason.isEmpty(),changed(),painting);
     }
     bool cancel() {
@@ -253,7 +269,7 @@ struct LiveLiquify::Panel {
         accept(true);
     }
     void paint(QPainter &p,const QTransform &view) const {
-        if (!s.artwork() || (!controls->grid() && !hover)) return;
+        if (!s.artwork() || (!controls->grid() && !hover && !controls->previewBrush)) return;
         const auto transform=matrix(view);
         if (!transform.isInvertible()) return;
         const QRectF page({},s.artwork()->pixels.size);
@@ -276,10 +292,15 @@ struct LiveLiquify::Panel {
                 }
             }
         }
-        if (hover && !comparing && warning().isEmpty()) {
-            const auto at=transform.inverted().map(*hover);
+        auto center=hover;
+        if (controls->previewBrush) {
+            const auto visible=page.intersected(transform.inverted().mapRect(QRectF(p.viewport())));
+            if (!visible.isEmpty()) center=transform.map(visible.center());
+        }
+        if (center && !comparing && warning().isEmpty()) {
+            const auto at=transform.inverted().map(*center);
             if (page.contains(at) || painting) {
-                const auto brush=controls->settings();
+                const auto brush=controls->previewBrush.value_or(controls->settings());
                 const double radius=brush.diameter*.5;
                 const auto ring=[&](double r){
                     QPainterPath outline;
@@ -287,12 +308,18 @@ struct LiveLiquify::Panel {
                     p.drawPath(transform.map(outline));
                 };
                 p.setBrush(Qt::NoBrush);
+                if (controls->previewBrush) {
+                    p.setBrush(ui::alpha(QColor(ui::accent),qRound(brush.intensity*.9)));
+                    p.setPen(Qt::NoPen);
+                    ring(radius);
+                    p.setBrush(Qt::NoBrush);
+                }
                 for (auto pen:{QPen(ui::alpha(QColor(ui::well),220),3.2),
                          QPen(painting?QColor(ui::accent):QColor("#ffffff"),1.3)}) {
                     p.setPen(pen);
                     ring(radius);
-                    p.drawLine(*hover-QPointF(4,0),*hover+QPointF(4,0));
-                    p.drawLine(*hover-QPointF(0,4),*hover+QPointF(0,4));
+                    p.drawLine(*center-QPointF(4,0),*center+QPointF(4,0));
+                    p.drawLine(*center-QPointF(0,4),*center+QPointF(0,4));
                 }
                 if (brush.hardness>0 && brush.hardness<100) {
                     p.setPen(QPen(ui::alpha(QColor(ui::well),175),1.5,Qt::DashLine));

@@ -332,7 +332,9 @@ void wetAndDual() {
     paintSegment(soft,ribbon,mask,false);
     check(qAlpha(flatten(soft).pixel(28,132))==64,"strength or feather applied twice");
     ribbon.brush.wet={99,0,0};
-    check(rendered(ribbon).pixelColor(28,132)==ribbon.color,"wet mode leaked into dual masks");
+    check(!rendered(ribbon).pixel(28,132),"wet dual blender added ink to blank artwork");
+    ribbon.brush.wetWithDual=false;
+    check(rendered(ribbon).pixelColor(28,132)==ribbon.color,"legacy dry dual mask changed");
     ribbon.brush.tip=QImage(8,8,QImage::Format_Grayscale8);ribbon.brush.tip.fill(160);
     ribbon.brush.dual.secondary.tip=QImage(8,8,QImage::Format_Grayscale8);ribbon.brush.dual.secondary.tip.fill(96);
     ribbon.color=Qt::blue;
@@ -341,6 +343,54 @@ void wetAndDual() {
         ribbon.brush.dual.mode=DualMode(k);
         check(qAlpha(rendered(ribbon).pixel(28,132))==values[k],"wrong mask blend calculation");
     }
+}
+
+void simultaneous() {
+    for (int i=0;i<int(DualMode::Count);++i) for (const bool linear:{false,true}) {
+        auto stroke=line(8);
+        stroke.linearBlend=linear;
+        stroke.color=Qt::red;
+        auto &pair=stroke.brush.dual;
+        pair.enabled=true;
+        pair.size=72;
+        pair.mode=DualMode(i);
+        pair.secondary.spacing=27;
+        const auto original=stripe();
+        auto result=original;
+        result.replay(stroke);
+        const auto painted=flatten(result);
+        check(painted!=flatten(original),"dual blender left pigment behind");
+        check(!painted.pixel(46,132),"wet dual stroke leaked selected color");
+        const auto saved=Stroke::parse(exchange(stroke.toJson()));
+        check(saved && saved->brush==stroke.brush,"wet dual serialization");
+        auto small=stripe(37);
+        small.replay(*saved);
+        check(flatten(small)==painted,"wet dual pickup depends on tile boundaries");
+        stroke.points.clear();
+        for (int x=28;x<=540;x+=4) stroke.points.append({quint64(x),{double(x),132.},1,0,0,{}});
+        auto detailed=original;
+        detailed.replay(stroke);
+        check(flatten(detailed)==painted,"independent wet reservoirs changed with input density");
+        auto blank=Surface{TileEdge,{},page};
+        blank.replay(stroke);
+        check(blank.tiles.isEmpty(),"secondary tip painted from an empty reservoir");
+    }
+    auto wet=line(7);
+    wet.brush.dual.enabled=true;
+    wet.brush.dual.size=155;
+    wet.brush.dual.mode=DualMode::Screen;
+    wet.brush.wet={100,0,0};
+    auto image=stripe();
+    image.replay(wet);
+    const auto carried=flatten(image).pixelColor(198,151);
+    check(carried.alpha()>0 && carried.blue()>200,"wet pigment was missing on secondary-only coverage");
+    auto clipped=stripe();
+    QImage mask(page,QImage::Format_Alpha8);
+    mask.fill(255);
+    for (int y=0;y<page.height();++y) std::fill_n(mask.scanLine(y),178,0);
+    DabState state;
+    for (int i=0;i<2;++i)
+        check(paintDabs(clipped,wet,i,mask,false,0,{},&state).isEmpty(),"dual pigment sampled outside selection");
 }
 
 void live() {
@@ -420,7 +470,32 @@ void live() {
         check(session.history(false) && flatten(session.pixels())==flatten(reference),"wet/dual redo");
         check(session.history(true),"rollback failed");
     }
+    c.tool=Tool::Smudge;
+    c.brush=defaultBrush(0);
+    c.brush.dual.enabled=true;
+    c.brush.dual.mode=DualMode::Screen;
+    c.brush.dual.size=128;
+    c.brush.smudge={92,28,4,Blend::Difference};
+    c.brush.spacing=22;
+    const auto brush=c.brush;
+    auto source=stripe();
+    session.pixels()=source;
+    draw();
+    check(c.brush==brush && session.trace.brush==brush.smudger(),"smudge overwrote preset or lost properties");
+    const auto smudged=flatten(session.pixels());
+    auto replay=source;
+    replay.replay(*Stroke::parse(exchange(session.trace.toJson())));
+    check(smudged!=flatten(source) && smudged==flatten(replay),"smudge replay changed");
+    check(session.history(true) && flatten(session.pixels())==flatten(source),"smudge undo");
+    c.brush.smudge.blend=Blend::Normal;
+    draw();
+    check(flatten(session.pixels())!=smudged && session.history(true),"smudge blend did not affect pigment");
     c.symmetry.enabled=true;
+    draw();
+    check(!flatten(session.pixels()).pixel(349,152) && flatten(session.pixels()).pixel(226,152),
+          "smudge symmetry shared dual pigment");
+    check(session.history(true),"smudge symmetry undo");
+    c.tool=Tool::Pen;
     c.brush=defaultBrush(8);
     draw();
     const auto oneSide=flatten(session.pixels());
@@ -442,6 +517,7 @@ int main(int argc,char **argv) {
         distribution();
         colorAndMasks();
         wetAndDual();
+        simultaneous();
         live();
         qInfo("Brush exchange, spacing, wet pickup, dual masks, color, symmetry, live replay and history passed");
         return 0;

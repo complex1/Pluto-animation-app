@@ -99,22 +99,28 @@ void editing() {
     CHECK(!doc.rulers.last().assist);
     f.click("removeRuler");
     CHECK(f.c.activeRuler()==2);
-    QTimer::singleShot(0,[]{
-        auto *d=QApplication::activeModalWidget();
-        if (!d) return;
-        d->findChild<QDoubleSpinBox *>("rulerX")->setValue(285);
-        d->findChild<QDoubleSpinBox *>("rulerY")->setValue(150);
-        d->findChild<QDoubleSpinBox *>("rulerAngle")->setValue(90);
-        d->findChild<QDoubleSpinBox *>("rulerLength")->setValue(124.5);
-        d->findChild<QDoubleSpinBox *>("rulerRadius")->setValue(37);
-        d->findChild<QPushButton *>("accent")->click();
-    });
     f.click("rulerDimensions");
+    auto *d=f.c.findChild<QFrame *>("rulerSettings");
+    CHECK(d && !d->isWindow() && !QApplication::activeModalWidget());
+    const auto beforeForm=doc.rulers[2];
+    d->findChild<QDoubleSpinBox *>("rulerX")->setValue(285);
+    d->findChild<QDoubleSpinBox *>("rulerY")->setValue(150);
+    d->findChild<QDoubleSpinBox *>("rulerAngle")->setValue(90);
+    d->findChild<QDoubleSpinBox *>("rulerLength")->setValue(124.5);
+    d->findChild<QDoubleSpinBox *>("rulerRadius")->setValue(37);
+    CHECK(f.c.rulerPreview && doc.rulers[2]==beforeForm);
+    near(f.c.rulerPreview->b,{285,274.5});
+    d->findChild<QPushButton *>("accent")->click();
     near(doc.rulers[2].a,{285,150});near(doc.rulers[2].b,{285,274.5});
     CHECK(std::abs(QLineF(doc.rulers[2].a,doc.rulers[2].c).length()-37)<.01);
     const auto before=f.s.version;
-    QTimer::singleShot(0,[]{QApplication::activeModalWidget()->findChild<QPushButton *>("accent")->click();});
+    QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
     f.click("rulerDimensions");
+    d=f.c.findChild<QFrame *>("rulerSettings");
+    d->findChild<QDoubleSpinBox *>("rulerAngle")->setValue(32);
+    d->findChild<QPushButton *>("rulerCancel")->click();
+    CHECK(!f.c.rulerPreview);
+    near(doc.rulers[2].b,{285,274.5});
     CHECK(f.s.version==before);
     f.key(Qt::Key_Return);
     CHECK(!f.c.editingRulers() && doc.image(0)==clean);
@@ -146,6 +152,12 @@ void strokes() {
     f.rulers({{RulerKind::Parallel,{90,185},{475,185},{}}});
     f.drag({146,112},{287,401});
     near(f.s.trace.points.last().position,{246,112});
+    f.c.freehandOnce=true;
+    f.drag({146,112},{287,401});
+    near(f.s.trace.points.last().position,{246,401});
+    CHECK(!f.c.freehandOnce && f.c.guide.assist && f.s.project.doc.rulers[0].assist);
+    f.drag({146,112},{287,401});
+    near(f.s.trace.points.last().position,{246,112});
     f.c.guide.assist=false;
     f.rulers({{RulerKind::Measure,{100,180},{400,180},{}}});
     f.drag({146,180},{287,401});
@@ -154,6 +166,22 @@ void strokes() {
     const auto saved=f.s.version;
     f.drag({146,180},{287,401});
     CHECK(f.s.version==saved);
+}
+
+void pauseMirror() {
+    Test f;
+    f.c.symmetry.enabled=true;
+    f.c.symmetry.visible=false;
+    const auto settings=f.c.symmetry;
+    auto mirrored=[&](int y) {return f.s.project.doc.image(0).pixelColor(480,y).alpha()>0;};
+    f.drag({100,60},{140,60});
+    CHECK(mirrored(60));
+    f.c.symmetryPaused=true;
+    f.drag({100,90},{140,90});
+    CHECK(!mirrored(90));
+    f.c.symmetryPaused=false;
+    f.drag({100,120},{140,120});
+    CHECK(mirrored(120) && settings==f.c.symmetry);
 }
 
 void arcs(bool vector) {
@@ -191,6 +219,7 @@ void arcs(bool vector) {
     CHECK(f.s.trace.points.size()>5);
     for (const auto &p:f.s.trace.points) CHECK(std::abs(QLineF(p.position,{300,420}).length()-300)<.05);
     CHECK(f.s.trace.points.last().position.y()>155);
+    f.c.lensLock=0;
     f.drag({22,19},{111,122});
     near(f.s.trace.points.last().position,{111,122});
 }
@@ -199,7 +228,7 @@ void arcs(bool vector) {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
-        editing();strokes();arcs(false);arcs(true);
+        editing();strokes();pauseMirror();arcs(false);arcs(true);
         std::cout<<"Ruler toolbar, keyboard, mouse, stylus, history, raster, vector and fisheye checks passed\n";
     } catch(const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}
 }

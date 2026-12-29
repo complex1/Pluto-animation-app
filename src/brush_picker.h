@@ -4,6 +4,7 @@
 #include <functional>
 
 class QFrame;
+class QButtonGroup;
 class QLineEdit;
 namespace cel {
 class BrushList;
@@ -17,8 +18,10 @@ public:
 private:
     Preset current;
     QPixmap sample;
+    bool lightSample=false;
     QFrame *popup;
     QLineEdit *search;
+    QButtonGroup *collections;
     BrushList *list;
     BrushLibrary library;
     bool writable=false;

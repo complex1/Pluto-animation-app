@@ -1,4 +1,6 @@
 #include "export.h"
+#include "composite.h"
+#include <QScopedValueRollback>
 #include <QDir>
 #include <QFutureWatcher>
 #include <QMessageBox>
@@ -19,6 +21,17 @@
 #endif
 
 namespace cel {
+QImage exportFrame(const Document &doc,int frame,QSize size,int sampling) {
+    if (sampling==1)
+        return doc.image(frame).scaled(size,Qt::IgnoreAspectRatio,Qt::FastTransformation);
+    QScopedValueRollback<bool> filter(nearestRasterExport,sampling==2);
+    if (sampling==3) {
+        const auto doubled=size*2;
+        if (Document::supports(doubled,doc.fps))
+            return doc.imageAtSize(frame,doubled).scaled(size,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+    }
+    return doc.imageAtSize(frame,size);
+}
 // A simultaneous job may finish after validation. Refuse replacement even
 // when an empty directory has appeared at the target during encoding.
 bool publishExport(const QString &source, const QString &target) {

@@ -16,6 +16,10 @@ struct WorkspaceLayout {
     bool navigator=false,navigatorFolded=false;
     QPointF navigatorPosition{1,0}; // Fraction of available travel on each axis.
     int navigatorWidth=274;
+    int contextOpacity=34,cameraDarkness=32;
+    bool light=false,alwaysShade=true,thumbnails=true,wrapOnions=false,linkOnions=false;
+    bool autoKey=true,anchorFirst=true,manualFirst=false;
+    bool summaryAlways=true,keyedOnly=false,allKeyLayers=false,selectedEffectOnly=false;
     bool operator==(const WorkspaceLayout &) const=default;
 };
 

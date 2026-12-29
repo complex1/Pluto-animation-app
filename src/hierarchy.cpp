@@ -1,4 +1,6 @@
+#include "pen_text.h"
 #include "hierarchy.h"
+#include "composite.h"
 #include "ui_theme.h"
 #include "workspace_icons.h"
 #include <QtWidgets>
@@ -100,6 +102,7 @@ HierarchyPanel::HierarchyPanel(Session &session, QWidget *parent)
     field->setStyleSheet(ui::style("color:@muted;"));
     body->addWidget(field);
     name=new QLineEdit;
+    penText(name);
     name->setObjectName("hierarchyName");
     name->setAccessibleName("Transform name");
     name->setMaxLength(96);
@@ -124,9 +127,9 @@ HierarchyPanel::HierarchyPanel(Session &session, QWidget *parent)
     table->setColumnWidth(1,104);
     table->setStyleSheet(ui::style(R"(
         QTreeWidget{background:@well;border:1px solid @line;border-radius:4px;}
-        QTreeWidget::item{height:30px;padding:0 3px;}
+        QTreeWidget::item{height:38px;padding:0 3px;}
         QTreeWidget::item:hover{background:@bar;}
-        QTreeWidget::indicator{width:14px;height:14px;}
+        QTreeWidget::indicator{width:22px;height:22px;}
         QTreeWidget::indicator:unchecked{background:@control;border:1px solid @dim;border-radius:3px;}
         QHeaderView::section{background:@bar;color:@muted;border:0;padding:6px;}
         QScrollBar:vertical{background:@well;width:7px;margin:0;}
@@ -139,6 +142,18 @@ HierarchyPanel::HierarchyPanel(Session &session, QWidget *parent)
     keep->setObjectName("hierarchyKeepPose");
     keep->setToolTip("Use a fixed offset to preserve this frame. Clear to use the existing local values directly.");
     body->addWidget(keep);
+    compareAt=new QComboBox;
+    compareAt->setObjectName("hierarchyCompare");
+    compareAt->setAccessibleName("Compare inherited movement without changing the playhead");
+    compareAt->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    body->addWidget(compareAt);
+    comparison=new QLabel;
+    comparison->setObjectName("hierarchyPoses");
+    comparison->setAlignment(Qt::AlignCenter);
+    comparison->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    comparison->setFixedHeight(82);
+    comparison->hide();
+    body->addWidget(comparison);
     note=new QLabel;
     note->setObjectName("hierarchyStatus");
     note->setTextFormat(Qt::PlainText);
@@ -166,6 +181,7 @@ HierarchyPanel::HierarchyPanel(Session &session, QWidget *parent)
     connect(parents,&QComboBox::currentIndexChanged,this,update);
     connect(table,&QTreeWidget::itemChanged,this,update);
     connect(keep,&QCheckBox::toggled,this,update);
+    connect(compareAt,&QComboBox::currentIndexChanged,this,update);
 }
 
 void HierarchyPanel::open(QVector<int> selected, bool create) {
@@ -212,6 +228,10 @@ void HierarchyPanel::open(QVector<int> selected, bool create) {
     if (!create) parents->setCurrentIndex(parents->findData(s.row().parentId));
     keep->setText(QString("Keep current pose at frame %1").arg(target.frame+1));
     keep->setChecked(true);
+    compareAt->addItem("Preview before and after…",-1);
+    compareAt->addItem("First pose · F1",0);
+    compareAt->addItem(QString("Current pose · F%1").arg(target.frame+1),target.frame);
+    compareAt->addItem(QString("Last pose · F%1").arg(doc.length),doc.length-1);
     editing=true;
     validate();
     if (create) {
@@ -224,6 +244,9 @@ void HierarchyPanel::closeTool() {
     editing=false;
     table->clear();
     parents->clear();
+    compareAt->clear();
+    comparison->clear();
+    comparison->hide();
     ok->setEnabled(false);
 }
 
@@ -254,14 +277,47 @@ ParentResult HierarchyPanel::validate() {
         if (item->checkState(0)==Qt::Checked) options.rows.append(item->data(0,Qt::UserRole).toInt());
     }
     auto plan=planParent(s.project.doc,target.frame,options);
+    compareAt->setEnabled(plan.doc.has_value());
+    comparison->setVisible(plan.doc && compareAt->currentIndex()>0);
+    if (plan.doc && compareAt->currentIndex()>0) comparePoses(*plan.doc);
     if (plan.doc && !creating && options.rows.contains(target.row)) plan.row=target.row;
     ok->setEnabled(plan.doc.has_value());
     note->setStyleSheet(ui::style(plan.doc ? "color:@muted;" : "color:@playhead;"));
     note->setText(!plan.doc ? plan.error : options.rows.isEmpty() ?
         "Creates an empty control. Attach layers later with Set parent." :
-        options.keepPose ? "Other frames will follow the parent’s motion." :
+        options.keepPose ? "Other frames follow the parent’s motion. Stacking stays unchanged." :
         "Clears parent offsets. Artwork may move on this frame.");
     return plan;
+}
+
+void HierarchyPanel::comparePoses(const Document &after) {
+    // Evaluate both temporary views at the same clock. No seeking, commits
+    // or full-size image allocations when reviewing a parenting change.
+    const int frame=compareAt->currentData().toInt();
+    const int width=std::clamp(this->width()-26,180,266)/2;
+    QPixmap strip(width*4,164);
+    strip.setDevicePixelRatio(2.);
+    strip.fill(QColor(ui::well));
+    QPainter p(&strip);
+    auto sample=[&](const Document &doc,int x,QString title) {
+        const auto size=doc.size.scaled(QSize(width*2-8,124),Qt::KeepAspectRatio).expandedTo({1,1});
+        QImage image(size,QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter paint(&image);
+        const auto transform=QTransform::fromScale(double(size.width())/doc.size.width(),
+                                                    double(size.height())/doc.size.height());
+        compositeTimeline(paint,doc,frame,transform,false,size);
+        paint.end();
+        image.setDevicePixelRatio(2.);
+        p.drawImage(QPointF(x+(width-size.width()/2.)/2.,(64-size.height()/2.)/2.),image);
+        p.setPen(QColor(ui::text));
+        p.drawText(QRect(x,64,width,18),Qt::AlignCenter,title);
+    };
+    sample(s.project.doc,0,"Before");
+    sample(after,width,"After");
+    p.end();
+    comparison->setPixmap(strip);
+    comparison->setAccessibleName(QString("Before and after parenting at frame %1").arg(frame+1));
 }
 
 bool HierarchyPanel::apply() {

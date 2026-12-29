@@ -20,14 +20,21 @@ QPixmap thumbnail(const Preset &);
 // Row positions can change under a filter. The item always carries its
 // index in the complete library, shared with the secondary stamp picker.
 class BrushList final : public QListWidget {
+    enum class Intent { Idle, Choose, Favorite, Grip, Scroll, Reorder };
+    Intent intent=Intent::Idle;
+    QPersistentModelIndex pressed;
+    QPoint origin;
+    int scrollStart=0;
+    bool tablet=false;
     int insertion=-1;
     void setInsertion(int row);
-    void mousePressEvent(QMouseEvent *) override;
+    void cancelGesture();
+    void moveGesture(QPoint pos);
+    void releaseGesture(QPoint pos);
+    bool viewportEvent(QEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
-    void startDrag(Qt::DropActions) override;
     void dragEnterEvent(QDragEnterEvent *) override;
     void dragMoveEvent(QDragMoveEvent *) override;
-    void dragLeaveEvent(QDragLeaveEvent *) override;
     void dropEvent(QDropEvent *) override;
     void paintEvent(QPaintEvent *) override;
 public:

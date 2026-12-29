@@ -1,4 +1,5 @@
 #include "video.h"
+#include "pen_value.h"
 #include "sound.h"
 #include <QtWidgets>
 #include <cmath>
@@ -6,8 +7,15 @@
 namespace cel {
 namespace {
 constexpr int MaxDurationMs=MaxClipSamples*1000LL/SampleRate;
-const QStringList inputOptions{"-protocol_whitelist","file","-enable_drefs","0",
-                               "-max_pixels","67108864","-f","mov"};
+bool webm(const QString &path) {
+    return QFileInfo(path).suffix().compare("webm",Qt::CaseInsensitive)==0;
+}
+QStringList inputOptions(const QString &path) {
+    QStringList args{"-protocol_whitelist","file","-max_pixels","67108864"};
+    if (webm(path)) args << "-f" << "matroska";
+    else args << "-enable_drefs" << "0" << "-f" << "mov";
+    return args;
+}
 
 QString probePath() {
     const auto dir=QFileInfo(ffmpegPath()).absolutePath();
@@ -81,15 +89,16 @@ QSize fitted(QSize src,QSize box) {
     return scaled.expandedTo({1,1});
 }
 
-QStringList decodeArgs(const QString &path,int startMs,bool video) {
+QStringList decodeArgs(const QString &path,int startMs,bool video,const QString &decoder={}) {
     QStringList args{"-v","error","-nostdin","-xerror","-threads","2","-filter_threads","1"};
-    args+=inputOptions;
+    args+=inputOptions(path);
     if (startMs) {
         args << "-ss" << QString::number(startMs/1000.,'f',3);
         // Retain pre-roll. The fps filter selects the picture already visible
         // at the in point even when it lands between two VFR presentations.
         if (video) args << "-noaccurate_seek";
     }
+    if (!decoder.isEmpty()) args << "-c:v" << decoder;
     args << "-i" << QFileInfo(path).absoluteFilePath();
     return args;
 }
@@ -101,13 +110,21 @@ int frameCount(int ms,int fps) {
 }
 
 bool pictures(const QString &path,const VideoOptions &o,QSize size,VideoTrack &track,
-              QString &error,QWidget *parent) {
+              QString &error,QWidget *parent,const QString &codec={}) {
     const int count=frameCount(o.durationMs,o.fps);
     const auto filter=QString("fps=%1:start_time=0:round=up:eof_action=pass,scale=%2:%3,setsar=1")
         .arg(o.fps).arg(size.width()).arg(size.height());
-    auto args=decodeArgs(path,o.startMs,true);
+    // FFmpeg's native VP9 decoder may ignore WebM's auxiliary alpha plane.
+    QString decoder;
+    if (o.preserveAlpha && webm(path)) {
+        if (codec=="VP9") decoder="libvpx-vp9";
+        else if (codec=="VP8") decoder="libvpx";
+    }
+    auto args=decodeArgs(path,o.startMs,true,decoder);
     args << "-map" << "0:V:0" << "-vf" << filter << "-frames:v" << QString::number(count)
-         << "-threads" << "2" << "-c:v" << "mjpeg" << "-q:v" << "3" << "-pix_fmt" << "yuvj444p"
+         << "-threads" << "2";
+    if (o.preserveAlpha) args << "-pix_fmt" << "rgba" << "-f" << "rawvideo" << "pipe:1";
+    else args << "-c:v" << "mjpeg" << "-q:v" << "3" << "-pix_fmt" << "yuvj444p"
          << "-f" << "mpjpeg" << "pipe:1";
 
     // Multipart JPEG gives us an explicit byte length for each indexed frame,
@@ -116,10 +133,31 @@ bool pictures(const QString &path,const VideoOptions &o,QSize size,VideoTrack &t
     QByteArray data;
     QSet<QByteArray> distinct;
     qsizetype total=0;
-    const auto ok=run(parent,"Importing video…",ffmpegPath(),args,180000,error,
+    const auto ok=run(parent,"Importing video…",ffmpegPath(),args,std::max(180000,o.durationMs*3),error,
         [&](const QByteArray &chunk,QProgressDialog *progress) {
             data+=chunk;
             while (true) {
+                if (o.preserveAlpha) {
+                    const int stride=size.width()*4,bytes=stride*size.height();
+                    if (data.size()<bytes) break;
+                    QImage image(reinterpret_cast<const uchar *>(data.constData()),size.width(),size.height(),stride,QImage::Format_RGBA8888);
+                    QBuffer compressed;
+                    if (!compressed.open(QIODevice::WriteOnly) || !image.save(&compressed,"PNG")) {
+                        error="Could not preserve the video alpha channel.";
+                        return false;
+                    }
+                    const auto &picture=compressed.data();
+                    if (!distinct.contains(picture)) total+=picture.size();
+                    if (total>MaxVideoBytes || track.frames.size()>=count) {
+                        error="Video exceeds the available budget. Try a shorter range or smaller size.";
+                        return false;
+                    }
+                    track.frames.append(*distinct.insert(picture));
+                    if (progress && track.frames.size()%10==0)
+                        progress->setLabelText(QString("Importing video… %1 of %2 frames").arg(track.frames.size()).arg(count));
+                    data.remove(0,bytes);
+                    continue;
+                }
                 const auto header=data.first(std::min<qsizetype>(512,data.size()));
                 const auto end=header.indexOf("\r\n\r\n");
                 if (end<0 && data.size()<512) break;
@@ -138,7 +176,7 @@ bool pictures(const QString &path,const VideoOptions &o,QSize size,VideoTrack &t
                 if (found==distinct.cend()) {
                     total+=length;
                     if (total>MaxVideoBytes) {
-                        error="Video exceeds 256 MiB. Choose a shorter range, smaller size or lower frame rate.";
+                        error="Video exceeds 1 GiB. Choose a shorter range, smaller size or lower frame rate.";
                         return false;
                     }
                     found=distinct.insert(picture);
@@ -161,19 +199,19 @@ bool soundtrack(const QString &path,const VideoOptions &o,AudioClip &clip,QStrin
     auto args=decodeArgs(path,o.startMs,false);
     args << "-map" << "0:a:0" << "-af"
          << QString("aresample=%1:async=1:first_pts=0,atrim=end_sample=%2").arg(SampleRate).arg(samples)
-         << "-ac" << "1" << "-ar" << QString::number(SampleRate) << "-f" << "s16le" << "pipe:1";
-    const auto ok=run(parent,"Extracting audio…",ffmpegPath(),args,60000,error,
+         << "-ac" << QString::number(clip.channels) << "-ar" << QString::number(SampleRate) << "-f" << "s16le" << "pipe:1";
+    const auto ok=run(parent,"Extracting audio…",ffmpegPath(),args,120000,error,
         [&](const QByteArray &chunk,QProgressDialog *) {
-            if (clip.pcm.size()+chunk.size()>2*samples) {
+            if (clip.pcm.size()+chunk.size()>2*samples*clip.channels) {
                 error="Audio exceeds the selected duration.";
                 return false;
             }
             clip.pcm+=chunk;
             return true;
         });
-    if (ok && (clip.pcm.isEmpty() || clip.pcm.size()%2))
+    if (ok && (!validPcm(clip.pcm,clip.channels)))
         error="There is no usable sound in this range. Try video only.";
-    clip.count=int(clip.pcm.size()/2);
+    clip.count=int(clip.samples());
     return ok && error.isEmpty();
 }
 
@@ -196,7 +234,7 @@ bool insert(Session &s,const QString &path,const VideoInfo &info,VideoOptions o,
     const int end=o.audioOnly && info.hasAudio ? info.audioDurationMs : info.durationMs;
     if (!o.durationMs && o.startMs>=0) o.durationMs=end-o.startMs;
     if (o.startMs<0 || o.durationMs<1 || o.durationMs>MaxDurationMs || o.startMs>end-o.durationMs)
-        error="Select a range within the movie up to 120 seconds long.";
+        error="Select a range within the movie up to 10 minutes long.";
     else if (!folder.isEmpty() && !doc.assetFolders.contains(folder))
         error="Select an existing asset folder.";
     else if (o.audioOnly) {
@@ -224,12 +262,13 @@ bool insert(Session &s,const QString &path,const VideoInfo &info,VideoOptions o,
     }
 
     VideoTrack track;
-    if (!o.audioOnly && !pictures(path,o,fitted(info.size,o.fit),track,error,parent)) return false;
+    if (!o.audioOnly && !pictures(path,o,fitted(info.size,o.fit),track,error,parent,info.codec)) return false;
     AudioClip audio;
     audio.name=name;
+    audio.channels=info.audioChannels;
     if ((o.audioOnly || o.includeAudio) && info.hasAudio && !soundtrack(path,o,audio,error,parent)) return false;
     if (o.audioOnly) {
-        doc.audioAssets.append({id,name,folder,audio.pcm});
+        doc.audioAssets.append({id,name,folder,audio.pcm,audio.channels});
         if (o.place) {
             audio.start=frameSample(target.frame,doc.fps);
             doc.audio.append(std::move(audio));
@@ -265,7 +304,7 @@ bool insert(Session &s,const QString &path,const VideoInfo &info,VideoOptions o,
 } // namespace
 
 bool isVideoFile(const QString &path) {
-    static const QStringList formats{"mp4","m4v","mov"};
+    static const QStringList formats{"mp4","m4v","mov","webm"};
     return formats.contains(QFileInfo(path).suffix(),Qt::CaseInsensitive);
 }
 
@@ -274,15 +313,15 @@ std::optional<VideoInfo> probeVideo(const QString &path,QString &error,QWidget *
     const QFileInfo file(path);
     const auto probe=probePath();
     if (!isVideoFile(path) || !file.isFile() || !file.isReadable())
-        error="Choose a readable local MP4, M4V or MOV file.";
+        error="Choose a readable local MP4, M4V, MOV or WebM file.";
     else if (ffmpegPath().isEmpty() || probe.isEmpty()) error="Install FFmpeg and ffprobe to import movies.";
     if (!error.isEmpty()) return {};
 
     QStringList args{"-v","error"};
-    args+=inputOptions;
+    args+=inputOptions(path);
     args << "-show_entries"
-         << "format=duration,start_time:stream=codec_type,codec_name,width,height,duration,start_time,sample_aspect_ratio:"
-            "stream_disposition=attached_pic,timed_thumbnails:stream_side_data=rotation"
+         << "format=duration,start_time:stream=codec_type,codec_name,channels,width,height,duration,start_time,sample_aspect_ratio:"
+            "stream_disposition=attached_pic,timed_thumbnails:stream_side_data=rotation:stream_tags=duration,alpha_mode"
          << "-of" << "json" << file.absoluteFilePath();
     QByteArray metadata;
     if (!run(parent,"Reading movie…",probe,args,15000,error,
@@ -301,7 +340,14 @@ std::optional<VideoInfo> probeVideo(const QString &path,QString &error,QWidget *
         double seconds=stream["duration"].toString().toDouble();
         if (seconds>0)
             seconds+=stream["start_time"].toString().toDouble()-format["start_time"].toString().toDouble();
-        else seconds=format["duration"].toString().toDouble();
+        else {
+            // WebM's container duration can include padded Opus samples.
+            // Prefer the end of each stream when the muxer provided it.
+            const auto stamp=stream["tags"].toObject()["DURATION"].toString().split(':');
+            if (webm(path) && stamp.size()==3)
+                seconds=stamp[0].toDouble()*3600+stamp[1].toDouble()*60+stamp[2].toDouble();
+            if (!(seconds>0)) seconds=format["duration"].toString().toDouble();
+        }
         if (!(seconds>0 && seconds<=2147483)) return 0;
         return std::max(1,qRound(seconds*1000));
     };
@@ -310,6 +356,7 @@ std::optional<VideoInfo> probeVideo(const QString &path,QString &error,QWidget *
         const auto flags=stream["disposition"].toObject();
         if (stream["codec_type"]=="audio" && !info.hasAudio) {
             info.hasAudio=true;
+            info.audioChannels=stream["channels"].toInt()>1 ? 2 : 1;
             info.audioDurationMs=endMs(stream);
         }
         if (!info.size.isEmpty() || stream["codec_type"]!="video" ||
@@ -317,6 +364,7 @@ std::optional<VideoInfo> probeVideo(const QString &path,QString &error,QWidget *
         info.size=displaySize(stream);
         info.codec=stream["codec_name"].toString().toUpper();
         info.durationMs=endMs(stream);
+        info.hasAlpha=stream["tags"].toObject()["alpha_mode"].toString()=="1";
     }
     if (info.size.isEmpty() || !info.durationMs)
         error="No readable video track with a known duration. Try an H.264 movie.";
@@ -333,7 +381,7 @@ bool importVideo(Session &s,const QString &path,const VideoOptions &options,QStr
 
 bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool placeByDefault) {
     const QString title="Import video";
-    if (path.isEmpty()) path=QFileDialog::getOpenFileName(parent,title,{},"Movie (*.mp4 *.m4v *.mov)");
+    if (path.isEmpty()) path=QFileDialog::getOpenFileName(parent,title,{},"Movie (*.mp4 *.m4v *.mov *.webm)");
     if (path.isEmpty()) return false;
     QString error;
     const auto info=probeVideo(path,error,parent);
@@ -371,7 +419,7 @@ bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool pla
     summary->addWidget(file);
     summary->addWidget(new QLabel(QString("%1   ·   %2 × %3   ·   %4 s")
         .arg(info->codec).arg(info->size.width()).arg(info->size.height()).arg(info->durationMs/1000.,0,'f',3)));
-    summary->addWidget(new QLabel(info->hasAudio ? "Soundtrack available" : "Silent movie"));
+    summary->addWidget(new QLabel(!info->hasAudio ? "Silent movie" : info->audioChannels==2 ? "Stereo soundtrack" : "Mono soundtrack"));
 
     auto *form=new QFormLayout;
     form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
@@ -390,6 +438,9 @@ bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool pla
         box->setSingleStep(.1);
         box->setSuffix(" s");
         box->setKeyboardTracking(false);
+        box->setAccessibleName(label);
+        box->setProperty("penRate",1./(8*s.project.doc.fps));
+        penValue(box);
         form->addRow(label,box);
         return box;
     };
@@ -403,12 +454,16 @@ bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool pla
     size->addItem("Up to 1920 × 1080",QSize(1920,1080));
     size->addItem("Up to 1280 × 720",QSize(1280,720));
     size->addItem("Up to 960 × 540",QSize(960,540));
+    size->addItem("Proxy · 640 × 360",QSize(640,360));
+    size->addItem("Proxy · 426 × 240",QSize(426,240));
     form->addRow("Picture size",size);
     auto *fps=new QSpinBox;
     fps->setObjectName("videoFps");
     fps->setRange(1,MaxFps);
     fps->setSuffix(" fps");
     fps->setValue(s.project.doc.fps);
+    fps->setAccessibleName("Video frame rate");
+    penValue(fps);
     form->addRow("Clip rate",fps);
     auto *place=new QCheckBox(QString("Place at frame %1").arg(s.target.frame+1));
     place->setObjectName("videoPlace");
@@ -418,13 +473,20 @@ bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool pla
     reference->setObjectName("videoReference");
     reference->setChecked(true);
     form->addRow("",reference);
+    auto *alpha=new QCheckBox("Keep source alpha · lossless PNG cache");
+    alpha->setObjectName("videoKeepAlpha");
+    alpha->setChecked(info->hasAlpha);
+    form->addRow("",alpha);
     auto *opacity=new QSpinBox;
     opacity->setObjectName("videoOpacity");
     opacity->setRange(0,100);
     opacity->setSuffix("%");
     opacity->setValue(45);
+    opacity->setAccessibleName("Video layer opacity");
+    penValue(opacity);
     form->addRow("Layer opacity",opacity);
     auto *details=new QLabel;
+    details->setObjectName("videoSummary");
     details->setWordWrap(true);
     details->setMinimumHeight(48);
     layout->addWidget(details);
@@ -450,18 +512,29 @@ bool videoDialog(QWidget *parent,Session &s,QString path,QString folder,bool pla
         o.fps=fps->value();
         o.place=place->isChecked();
         o.referenceOnly=reference->isChecked();
+        alpha->setEnabled(!o.audioOnly);
+        o.preserveAlpha=alpha->isChecked();
         o.opacity=opacity->value()/100.;
         fps->setEnabled(!o.audioOnly);
         size->setEnabled(!o.audioOnly);
         reference->setEnabled(!o.audioOnly && o.place);
         opacity->setEnabled(!o.audioOnly && o.place);
         const auto target=fitted(info->size,o.fit);
-        details->setText(o.audioOnly
-            ? "Saves a reusable mono sound at 44.1 kHz. Select up to 120 seconds."
-            : QString("Saves a reusable clip with %1 opaque JPEG frames at %2 × %3. "
-                      "Select up to 120 seconds. Projects hold up to 256 MiB of video.")
-                .arg(frameCount(o.durationMs,o.fps)).arg(target.width()).arg(target.height()));
+        const QString channels=info->audioChannels==2?"stereo":"mono";
+        const int frames=frameCount(o.durationMs,o.fps);
+        const auto encoding=o.preserveAlpha?"PNG with alpha":"JPEG";
+        const QString stored=o.audioOnly ? QString("44.1 kHz %1 sound").arg(channels) :
+            QString("%1 × %2 px · %3 %4 frames · %5").arg(target.width()).arg(target.height())
+                .arg(frames).arg(encoding,o.includeAudio?"Linked "+channels+" sound":"No sound");
+        const QString delivery=!o.place ? "Library only · No timeline or export change" :
+            o.audioOnly ? "Timeline · Sound included in exports" :
+            o.referenceOnly ? "Reference · Picture and sound excluded from exports" :
+            QString("Footage · %1% opacity · %2 included in exports").arg(opacity->value())
+                .arg(o.includeAudio ? "Picture and sound":"Picture");
+        details->setText(stored+"\n"+delivery);
+        details->setToolTip("Select up to 10 minutes. Projects hold up to 1 GiB of video. Compressed size depends on the footage.");
     };
+    QObject::connect(alpha,&QCheckBox::toggled,&dialog,refresh);
     QObject::connect(reference,&QCheckBox::toggled,&dialog,[&](bool on) {
         if (opacity->value()==(on ? 100 : 45)) opacity->setValue(on ? 45 : 100);
         refresh();

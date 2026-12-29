@@ -11,6 +11,7 @@ struct FillOptions {
     QString artName;
     int threshold = 12, closeGap = 0, expand = 0, feather = 0;
     Mode mode = Mode::Front;
+    bool smartRecolor=false,antialias=false;
 };
 
 QImage fillReference(const Session &s, const FillOptions &options);

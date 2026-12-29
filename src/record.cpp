@@ -1,4 +1,6 @@
 #include "capture.h"
+#include "pen_text.h"
+#include "pen_value.h"
 #include "ui_theme.h"
 #include "session.h"
 #include "sound.h"
@@ -102,13 +104,15 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
     auto *header = new QHBoxLayout;
     header->addWidget(new QLabel(QString("Insert at frame %1").arg(s.target.frame + 1)));
     header->addStretch();
-    header->addWidget(new QLabel("Mono  ·  44.1 kHz  ·  2 min max"));
+    header->addWidget(new QLabel("Mono  ·  44.1 kHz  ·  10 min max"));
     layout->addLayout(header);
 
     auto *form = new QFormLayout;
     form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
     auto *inputs = new InputList(mic);
     auto *name = new QLineEdit;
+    name->setObjectName("recordTakeName");
+    penText(name);
     name->setMaxLength(96);
     QSet<QString> names;
     for (const auto &clip : doc.audio) names.insert(clip.name.toCaseFolded());
@@ -163,6 +167,53 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
     extend->setChecked(true);
     extend->hide();
     layout->addWidget(extend);
+    auto *transport=new QHBoxLayout;
+    auto *countIn=new QSpinBox;
+    countIn->setObjectName("recordCountIn");
+    countIn->setRange(0,10);
+    countIn->setSuffix(" s");
+    countIn->setSpecialValueText("Off");
+    countIn->setAccessibleName("Count-in before capture");
+    penValue(countIn);
+    auto *review=new QCheckBox("Review with picture");
+    review->setObjectName("reviewPicture");
+    review->setChecked(true);
+    auto *rehearse=new QPushButton("Rehearse");
+    rehearse->setAutoDefault(false);
+    rehearse->setToolTip("Play the shot from the insertion frame without recording.");
+    transport->addWidget(rehearse);
+    transport->addWidget(review);
+    transport->addStretch();
+    transport->addWidget(new QLabel("Count-in"));
+    transport->addWidget(countIn);
+    layout->addLayout(transport);
+    auto *picture=new QLabel;
+    picture->setObjectName("takePicture");
+    picture->setAlignment(Qt::AlignCenter);
+    picture->setFixedHeight(176);
+    picture->setStyleSheet(ui::style("background:@well;border-radius:5px"));
+    layout->insertWidget(1,picture);
+    auto *frameTitle=new QLabel;
+    frameTitle->setAlignment(Qt::AlignCenter);
+    layout->insertWidget(2,frameTitle);
+    int pictured=-1;
+    auto showFrame=[&](qint64 sample){
+        const int frame=std::min(doc.length-1,int(((start+sample+1)*doc.fps-1)/SampleRate));
+        if (pictured==frame) return;
+        pictured=frame;
+        picture->setProperty("frame",frame);
+        frameTitle->setText(QString("Frame %1 / %2").arg(frame+1).arg(doc.length));
+        const auto size=doc.outputSize().scaled({400,176},Qt::KeepAspectRatio).expandedTo({1,1});
+        QPixmap image(size*picture->devicePixelRatioF());
+        image.setDevicePixelRatio(picture->devicePixelRatioF());
+        image.fill(QColor(ui::well));
+        QPainter p(&image);
+        p.scale(double(size.width())/doc.outputSize().width(),double(size.height())/doc.outputSize().height());
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        doc.render(p,frame,true);
+        p.end();
+        picture->setPixmap(image);
+    };
     auto *actions = new QHBoxLayout;
     auto makeButton = [&](const QString &label) {
         auto *button = new QPushButton(label);
@@ -184,6 +235,9 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
     SoundPlayer player;
     QTimer timer;
     QElapsedTimer lastData;
+    QElapsedTimer clock;
+    bool counting=false,rehearsing=false;
+    qint64 transportLength=0;
     int samples = 0, peak = 0, endFrame = 0;
     std::shared_ptr<Take> take;
     QByteArray pcm;
@@ -191,6 +245,16 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
     auto reset = [&] {
         player.stop();
         timer.stop();
+        rehearsing=counting=false;
+        rehearse->setText("Rehearse");
+        rehearse->setEnabled(true);
+        countIn->setEnabled(true);
+        review->setEnabled(true);
+        record->setEnabled(true);
+        preview->setEnabled(true);
+        picture->setVisible(review->isChecked());
+        frameTitle->setVisible(review->isChecked());
+        showFrame(0);
         pcm.clear();
         samples = peak = 0;
         lastData.invalidate();
@@ -224,11 +288,17 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
         counter->setText(timeLabel(samples));
         showPeak(peak);
         record->hide();
+        countIn->setEnabled(true);
+        review->setEnabled(true);
+        rehearse->setEnabled(true);
+        picture->setVisible(review->isChecked());
+        frameTitle->setVisible(review->isChecked());
+        showFrame(0);
         discard->show();
         preview->setText("Play");
         preview->show();
         if (message.isEmpty())
-            message = samples == MaxClipSamples ? "Reached the two-minute limit." : "Take ready.";
+            message = samples == MaxClipSamples ? "Reached the ten-minute limit." : "Take ready.";
         else message += " You can keep the partial take.";
         endFrame = int(((start + samples) * doc.fps + SampleRate - 1) / SampleRate);
         if (endFrame > doc.length) {
@@ -240,23 +310,76 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
         updateAdd();
     };
 
-    QObject::connect(record, &QPushButton::clicked, &window, [&] {
-        if (take) return finish({});
+    auto beginCapture=[&] {
+        counting=false;
         take = std::make_shared<Take>();
         inputs->setEnabled(false);
         record->setText("Stop");
         status->setText("Waiting for microphone access…");
         mic.start(inputs->currentData().toString(), take);
-        timer.start(40);
+        timer.start(25);
+    };
+    auto stopPlayback=[&]{
+        player.stop();
+        timer.stop();
+        rehearsing=false;
+        rehearse->setText("Rehearse");
+        preview->setText("Play");
+        rehearse->setEnabled(true);
+        record->setEnabled(true);
+        preview->setEnabled(true);
+        review->setEnabled(true);
+        picture->setVisible(review->isChecked());
+        frameTitle->setVisible(review->isChecked());
+        counter->setText(timeLabel(samples));
+        showFrame(0);
+    };
+    QObject::connect(review,&QCheckBox::toggled,&window,[&](bool on){
+        picture->setVisible(on);
+        frameTitle->setVisible(on);
+        if (on) showFrame(0);
+    });
+    QObject::connect(rehearse,&QPushButton::clicked,&window,[&]{
+        if (rehearsing) return stopPlayback();
+        transportLength=frameSample(doc.length,doc.fps)-start;
+        if (transportLength<=0) return status->setText("Place the playhead inside the shot to rehearse.");
+        rehearsing=true;
+        record->setEnabled(false);
+        preview->setEnabled(false);
+        review->setEnabled(false);
+        rehearse->setText("Stop rehearsal");
+        picture->show();frameTitle->show();
+        showFrame(0);
+        if (doc.hasSound(true)) player.playRange(doc,doc.fps,start,transportLength,doc.symbols);
+        clock.start();timer.start(25);
+    });
+    QObject::connect(record, &QPushButton::clicked, &window, [&] {
+        if (take) return finish({});
+        if (counting) return reset();
+        rehearse->setEnabled(false);
+        countIn->setEnabled(false);
+        inputs->setEnabled(false);
+        review->setEnabled(false);
+        if (!countIn->value()) return beginCapture();
+        counting=true;
+        record->setText("Stop");
+        status->setText("Count-in · Microphone off");
+        counter->setText(QString::number(countIn->value()));
+        clock.start();timer.start(25);
     });
     QObject::connect(&timer, &QTimer::timeout, &window, [&] {
+        if (counting) {
+            const int remaining=countIn->value()-int(clock.elapsed()/1000);
+            if (remaining<=0) {counter->setText(timeLabel(0));beginCapture();}
+            else counter->setText(QString::number(remaining));
+            return;
+        }
         if (!take) {
-            const auto position = player.positionSamples();
-            if (position < 0) {
-                timer.stop();
-                preview->setText("Play");
-            }
-            counter->setText(timeLabel(position < 0 ? samples : int(position)));
+            const auto audio = player.positionSamples();
+            const auto position=audio>=0 ? audio : clock.elapsed()*SampleRate/1000;
+            if (position>=transportLength) return stopPlayback();
+            counter->setText(timeLabel(int(position)));
+            if (rehearsing || review->isChecked()) showFrame(position);
             return;
         }
         const auto state = take->poll();
@@ -266,21 +389,21 @@ bool dialog(QWidget *parent, Session &s, Microphone &mic) {
         if (!lastData.isValid() || samples != state.samples) lastData.start();
         if (lastData.elapsed() > 4000) return finish("Audio input stopped. Check the microphone connection.");
         samples = state.samples;
+        if (review->isChecked()) showFrame(samples);
         showPeak(state.peak);
         counter->setText(timeLabel(samples));
         status->setText("Recording…");
     });
     QObject::connect(preview, &QPushButton::clicked, &window, [&] {
-        if (timer.isActive()) {
-            player.stop();
-            timer.stop();
-            preview->setText("Play");
-            counter->setText(timeLabel(samples));
-        } else {
-            player.play(pcm);
-            preview->setText("Stop");
-            timer.start(40);
-        }
+        if (timer.isActive()) return stopPlayback();
+        transportLength=samples;
+        if (review->isChecked()) showFrame(0);
+        player.play(pcm);
+        clock.start();
+        rehearse->setEnabled(false);
+        review->setEnabled(false);
+        preview->setText("Stop");
+        timer.start(25);
     });
     QObject::connect(name, &QLineEdit::textChanged, &window, updateAdd);
     QObject::connect(discard, &QPushButton::clicked, &window, reset);

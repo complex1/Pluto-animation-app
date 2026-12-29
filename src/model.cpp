@@ -389,7 +389,7 @@ QImage VideoTrack::image(int frame) const {
         return hit->image;
     QBuffer buffer(&data);
     buffer.open(QIODevice::ReadOnly);
-    QImageReader decoder(&buffer,"JPEG");
+    QImageReader decoder(&buffer,data.startsWith("\x89PNG")?"PNG":"JPEG");
     if (decoder.size()!=size) return {};
     auto image=decoder.read().convertToFormat(QImage::Format_ARGB32_Premultiplied);
     if (image.size()!=size) return {};
@@ -404,14 +404,33 @@ int Scene::extent() const {
     // Keep planning points accessible beyond a shortened playback range.
     for (const auto &path:spacing.paths)
         if (path.last<MaxFrames) last=std::max(last,path.last+1);
-    for (const auto &layer : layers) {
-        if (layer.graphic()) last=std::max(last,layer.reveal.start+std::max(1,layer.reveal.duration));
-        for (const auto &track : layer.morph) if (!track.isEmpty()) last=std::max(last,track.lastKey()+1);
-        auto include=[&](const auto &keys) {if (!keys.isEmpty()) last=std::max(last,keys.lastKey()+1);};
-        for (const auto &effect : layer.effects) {
-            for (const auto &param : effect.params) include(param.keys);
+    const auto include=[&](const auto &keys) {if (!keys.isEmpty()) last=std::max(last,keys.lastKey()+1);};
+    const auto content=[&](const auto &part) {
+        if (part.graphic()) last=std::max(last,part.reveal.start+std::max(1,part.reveal.duration));
+        if (part.title) {
+            include(part.title->trimStart.keys);
+            include(part.title->trimEnd.keys);
+        }
+        if (part.vectorArt) for (const auto &shape:part.vectorArt->shapes) {
+            include(shape.trimStart.keys);
+            include(shape.trimEnd.keys);
+            include(shape.corners.keys);
+        }
+        for (const auto &track:part.morph) include(track);
+        for (const auto &track:part.motion.tracks) include(track.keys);
+        for (const auto &effect:part.effects) {
+            for (const auto &param:effect.params) include(param.keys);
             include(effect.colorKeys);
         }
+        if (!part.instance.source.isEmpty()) {
+            include(part.instance.time);
+            last=std::max(last,part.instance.first()+1);
+            if (part.instance.outFrame<MaxFrames) last=std::max(last,part.instance.outFrame);
+        }
+    };
+    for (const auto &layer : layers) {
+        content(layer);
+        if (layer.clip) last=std::max(last,layer.clip->end);
         if (layer.skeleton) {
             for (const auto &bone : layer.skeleton->bones) {
                 include(bone.rotation.keys);
@@ -423,13 +442,14 @@ int Scene::extent() const {
         if (layer.video) last=std::max(last,int(layer.video->frames.size()));
         if (layer.playback) last=std::max({last,layer.playback->end,layer.playback->until});
         if (!layer.drawings.isEmpty()) last = std::max(last,layer.drawings.last().end);
-        if (!layer.instance.time.isEmpty()) last=std::max(last,layer.instance.time.lastKey()+1);
-        if (!layer.instance.source.isEmpty()) {
-            last=std::max(last,layer.instance.first()+1);
-            if (layer.instance.outFrame<MaxFrames) last=std::max(last,layer.instance.outFrame);
+        for (const auto &pose:layer.drawings) for (const auto &art:pose.artwork) {
+            content(art);
+            if (art.puppet) for (const auto &pin:art.puppet->pins) {
+                include(pin.x.keys);
+                include(pin.y.keys);
+                include(pin.rotation.keys);
+            }
         }
-        for (const auto &track : layer.motion.tracks)
-            if (!track.keys.isEmpty()) last = std::max(last,track.keys.lastKey()+1);
     }
     return last;
 }
@@ -471,7 +491,7 @@ int symbolFrame(const Symbol &source, const Instance &instance, int frame, int h
     if (frame<instance.first() || frame>=instance.outFrame || length<1 || hostFps<1) return -1;
     const int pose=actionFrame(instance,frame);
     if (pose>=0) return std::min(pose,length-1);
-    const int elapsed = frame-instance.start;
+    const int elapsed = frame-instance.origin();
     const int cursor = instance.offset + (instance.matchFrames ? elapsed : elapsed*source.fps/hostFps);
     switch (instance.mode) {
     case Playback::Once: return cursor<length ? cursor : -1;
@@ -526,8 +546,7 @@ bool Document::valid() const {
     QSet<QString> ids;
     for (const auto &asset : audioAssets) {
         if (asset.id.trimmed().isEmpty() || asset.id.size()>64 || ids.contains(asset.id) ||
-            asset.name.trimmed().isEmpty() || !located(asset.folder) || asset.pcm.isEmpty() ||
-            asset.pcm.size()%2 || asset.pcm.size()>MaxClipSamples*2) return false;
+            asset.name.trimmed().isEmpty() || !located(asset.folder) || !validPcm(asset.pcm,asset.channels)) return false;
         ids.insert(asset.id);
     }
     for (const auto &source : symbols) {
@@ -540,16 +559,22 @@ bool Document::valid() const {
     // node can be shared by arbitrarily many placements and scene roots.
     QSet<QString> active,done;
     auto checkLinks=[&](auto &&self,const Scene &scene)->bool {
-        for (const auto &layer : scene.layers) {
-            const auto &instance=layer.instance;
-            if (instance.source.isEmpty()) continue;
+        auto linked=[&](const Instance &instance) {
+            if (instance.source.isEmpty()) return true;
             const auto *source=symbol(instance.source);
             if (!source || instance.offset>=source->scene.length || active.contains(source->id)) return false;
-            if (done.contains(source->id)) continue;
+            if (done.contains(source->id)) return true;
             active.insert(source->id);
             if (!self(self,source->scene)) return false;
             active.remove(source->id);
             done.insert(source->id);
+            return true;
+        };
+        for (const auto &layer : scene.layers) {
+            if (!linked(layer.instance)) return false;
+            for (const auto &d:layer.drawings)
+                for (const auto &art:d.artwork)
+                    if (!linked(art.instance)) return false;
         }
         return true;
     };
@@ -605,9 +630,11 @@ template<class Items> bool validStack(const Items &items) {
     bool hasLayer = false;
     for (const auto &item : items) {
         const auto &s = item.stack;
+        bool container=s.group;
+        if constexpr (std::is_same_v<typename Items::value_type,Layer>) container|=!item.instance.source.isEmpty();
         if (s.depth < 0 || s.depth > maxDepth || s.blend < Blend::Normal ||
             s.blend >= Blend::Count || s.mask < Mask::Show || s.mask > Mask::Invert ||
-            (!s.group && (s.collapsed || s.blend == Blend::PassThrough))) return false;
+            (!s.group && s.collapsed) || (!container && s.blend == Blend::PassThrough)) return false;
         hasLayer |= !s.group;
         maxDepth = s.depth + int(s.group);
     }
@@ -660,7 +687,9 @@ bool validSpacing(const SpacingGuide &guide) {
     for (const auto &path:guide.paths) {
         if (path.first<0 || path.last<path.first || path.last>=MaxFrames ||
             path.line.size()<2 || path.line.size()>MaxSpacingVertices ||
-            path.points.size()>MaxSpacingPoints) return false;
+            path.points.size()>MaxSpacingPoints || path.step<1 || path.step>MaxFrames ||
+            path.ease<SpacingEase::Linear || path.ease>SpacingEase::Custom ||
+            !path.curve.valid() || path.curve.overshoot || path.curve.tuned()) return false;
         double length=0;
         for (int i=0;i<path.line.size();++i) {
             if (!bounded(path.line[i])) return false;
@@ -668,9 +697,9 @@ bool validSpacing(const SpacingGuide &guide) {
         }
         if (length<=.0001) return false;
         // Only frame order is fixed. A pose may travel backwards along the arc.
-        int previous=path.first-1;
+        int previous=path.first;
         for (const auto &point:path.points) {
-            if (point.frame<=previous || point.frame>path.last ||
+            if (point.frame<previous || point.frame>path.last ||
                 !(point.distance>=0 && point.distance<=1) || !bounded(point.offset) ||
                 point.kind<SpacingKind::Key || point.kind>SpacingKind::Inbetween) return false;
             previous=point.frame;
@@ -685,12 +714,12 @@ bool Scene::validScene(QSize size) const {
         layers.isEmpty() ||
         layers.size()>MaxLayers || nextId<2 || nextId>1000000000 || !validStack(layers) || !validHierarchy(*this) || !validRigs(*this)) return false;
     for (const auto &clip : audio) {
-        if (clip.name.trimmed().isEmpty() || clip.pcm.size() % 2 || clip.pcm.size() > 2 * MaxClipSamples ||
+        if (clip.name.trimmed().isEmpty() || !validPcm(clip.pcm,clip.channels) ||
             clip.start < 0 || clip.start > frameSample(MaxFrames,1) || clip.offset < 0 || clip.count < 1 ||
-            qint64(clip.offset) + clip.count > clip.pcm.size()/2 ||
+            qint64(clip.offset) + clip.count > clip.samples() ||
             !(clip.gainDb >= -60 && clip.gainDb <= 12) || clip.gainKeys.size()>MaxFrames) return false;
         for (auto it=clip.gainKeys.cbegin();it!=clip.gainKeys.cend();++it)
-            if (it.key()<0 || it.key()>=clip.pcm.size()/2 || !(it.value()>=-96 && it.value()<=12)) return false;
+            if (it.key()<0 || it.key()>=clip.samples() || !(it.value()>=-96 && it.value()<=12)) return false;
     }
     auto validOpacity=[](double value) {return value>=0 && value<=1;};
     QSet<int> used;
@@ -699,13 +728,12 @@ bool Scene::validScene(QSize size) const {
         used.insert(id); return true;
     };
     bool camera = false, content = false;
-    for (const auto &l:layers) {
-        if (!l.effects.isEmpty() && (stackGuide(l) || !validEffects(l.effects))) return false;
-        if (l.playback) {
-            const auto &g=*l.playback;
-            if (!l.stack.group || g.begin<0 || g.end<=g.begin || g.end>MaxFrames ||
-                (g.until!=0 && (g.until<=g.begin || g.until>MaxFrames)) ||
-                (g.mode!=Playback::Once && g.mode!=Playback::Loop && g.mode!=Playback::PingPong)) return false;
+    auto validSource=[](const Layer &l) {
+        if (l.clip) {
+            const auto &cut=*l.clip;
+            if ((!l.title && !l.video) || cut.begin<0 || cut.end<=cut.begin || cut.end>MaxFrames ||
+                cut.offset<0 || (l.title && cut.offset) ||
+                (l.video && cut.offset>l.video->frames.size()-(cut.end-cut.begin))) return false;
         }
         if (!l.morph.isEmpty() && (!l.vectorArt || !validMorph(*l.vectorArt,l.morph))) return false;
         if (l.graphic()) {
@@ -714,6 +742,24 @@ bool Scene::validScene(QSize size) const {
                 l.reveal.duration>MaxFrames-l.reveal.start || (l.reveal.reverse && l.reveal.duration<2) ||
                 (l.vectorArt && !l.vectorArt->shapes.isEmpty() && !validVector(*l.vectorArt)) || (l.title && !validTitle(*l.title))) return false;
         } else if (l.reveal!=Reveal{}) return false;
+        if (l.instance.source.isEmpty()) {
+            if (l.instance!=Instance{}) return false;
+        } else if (l.instance.inFrame<0 || l.instance.outFrame>MaxFrames ||
+                   l.instance.first()>=l.instance.outFrame || l.instance.start<0 || l.instance.offset<0 ||
+                   l.instance.offset>=MaxFrames || l.instance.preroll<0 || l.instance.preroll>=MaxFrames ||
+                   l.instance.mode<Playback::Once ||
+                   l.instance.mode>Playback::Freeze || !validTime(l.instance)) return false;
+        return true;
+    };
+    for (const auto &l:layers) {
+        if (!l.effects.isEmpty() && (stackGuide(l) || !validEffects(l.effects))) return false;
+        if (l.playback) {
+            const auto &g=*l.playback;
+            if (!l.stack.group || g.begin<0 || g.end<=g.begin || g.end>MaxFrames ||
+                (g.until!=0 && (g.until<=g.begin || g.until>MaxFrames)) ||
+                (g.mode!=Playback::Once && g.mode!=Playback::Loop && g.mode!=Playback::PingPong)) return false;
+        }
+        if (!validSource(l)) return false;
         if (l.video) {
             if (l.transformOnly || l.camera || !l.instance.source.isEmpty() || !Document::supports(l.video->size,1) ||
                 l.video->offset.x()<0 || l.video->offset.y()<0 ||
@@ -725,12 +771,6 @@ bool Scene::validScene(QSize size) const {
         }
         if (l.referenceOnly && !l.video && l.instance.source.isEmpty()) return false;
         if (l.special() && (l.stack.group || !l.drawings.isEmpty() || l.alphaLocked)) return false;
-        if (l.instance.source.isEmpty()) {
-            if (l.instance!=Instance{}) return false;
-        } else if (l.instance.inFrame<0 || l.instance.outFrame>MaxFrames ||
-                   l.instance.first()>=l.instance.outFrame || l.instance.start<0 || l.instance.offset<0 ||
-                   l.instance.offset>=MaxFrames || l.instance.mode<Playback::Once ||
-                   l.instance.mode>Playback::Freeze || !validTime(l.instance)) return false;
         if (l.transformOnly) {
             const auto &opacity=l.motion.tracks[Opacity];
             if (l.camera || !l.instance.source.isEmpty() || l.opacity!=1 || l.stack.clipped ||
@@ -756,6 +796,11 @@ bool Scene::validScene(QSize size) const {
             for (const auto &child:d.artwork) {
                 if (child.name.isEmpty() || !validOpacity(child.opacity) ||
                     child.pixels.size!=size || child.pixels.edge!=TileEdge ||
+                    !child.motion.valid() || !validEffects(child.effects) ||
+                    (child.special() && (child.stack.group || child.alphaLocked || child.puppet ||
+                        !child.pixels.tiles.isEmpty() || !validSource(artworkLayer(child)))) ||
+                    (!child.special() && (child.instance!=Instance{} || !child.morph.isEmpty() || child.reveal!=Reveal{})) ||
+                    (child.puppet && (child.stack.group || !validPuppet(*child.puppet,size))) ||
                     (child.stack.group && !child.pixels.tiles.isEmpty())) return false;
             }
             prev=d.end;
@@ -779,7 +824,7 @@ void Document::render(QPainter &p,int frame,bool includeReferences) const {
     else renderStage(p,frame,includeReferences);
 }
 void Document::renderStage(QPainter &p,int frame,bool includeReferences) const {
-    if (needsTimeline(layers)) {
+    if (needsTimeline(layers,frame)) {
         compositeTimeline(p, *this, frame,{},includeReferences);
         return;
     }
@@ -804,7 +849,7 @@ QImage Document::imageAtSize(int frame,QSize output,bool includeReferences) cons
     if (std::none_of(layers.cbegin(),layers.cend(),[](const Layer &row){return row.graphic() || row.mesh || !row.effects.isEmpty();}) &&
         std::none_of(symbols.cbegin(),symbols.cend(),[](const Symbol &symbol){
             return std::any_of(symbol.scene.layers.cbegin(),symbol.scene.layers.cend(),[](const Layer &row){return row.graphic() || row.mesh || !row.effects.isEmpty();});
-        })) return image(frame,includeReferences).scaled(output,Qt::IgnoreAspectRatio,Qt::SmoothTransformation);
+        })) return image(frame,includeReferences).scaled(output,Qt::IgnoreAspectRatio,nearestRasterExport?Qt::FastTransformation:Qt::SmoothTransformation);
     QImage img(output,QImage::Format_ARGB32_Premultiplied);
     if (img.isNull()) return {};
     img.fill(Qt::transparent);

@@ -100,6 +100,43 @@ void verifyBuffer() {
     CHECK(!invalid.active() && invalid.finish().isEmpty());
 }
 
+void pictureReview() {
+    Session s{Project{Document::create(false,{128,80},24,"Shot",48),{},0},{0,4,0},{},{},{},{}};
+    FakeMic mic;
+    CHECK(exercise(s,mic,[&](QWidget *w){
+        auto *picture=w->findChild<QLabel *>("takePicture");
+        auto *count=w->findChild<QSpinBox *>("recordCountIn");
+        CHECK(picture && !picture->pixmap().isNull() && count && !count->value());
+        button(w,"Rehearse")->click();
+        waitFor([&]{return picture->property("frame").toInt()>4;});
+        button(w,"Stop rehearsal")->click();
+        CHECK(!mic.starts && picture->property("frame").toInt()==4);
+        count->setValue(1);
+        button(w,"Record")->click();
+        CHECK(!mic.starts);
+        button(w,"Stop")->click();
+        CHECK(!mic.starts && !mic.stops);
+        button(w,"Record")->click();
+        waitFor([&]{return mic.starts==1;});
+        const QByteArray silence(SampleRate,0);
+        mic.current->append(silence.constData(),silence.size());
+        button(w,"Stop")->click();
+        button(w,"Discard")->click();
+        CHECK(s.before.isEmpty());
+        count->setValue(0);
+        button(w,"Record")->click();
+        mic.current->append(silence.constData(),silence.size());
+        button(w,"Stop")->click();
+        button(w,"Play")->click();
+        waitFor([&]{return picture->property("frame").toInt()>4;});
+        button(w,"Stop")->click();
+        CHECK(s.project.doc.audio.isEmpty());
+        button(w,"Add take")->click();
+    }));
+    CHECK(mic.starts==2 && mic.stops==2 && s.before.size()==1 && s.project.doc.audio.size()==1);
+    CHECK(s.history(true) && s.project.doc.audio.isEmpty());
+}
+
 void verifyDialog() {
     Session s{Project{Document::create(false, {128,80}, 24, "Sound", 8), {}, 0}, {0,7,0}, {}, {}, {}, {}};
     FakeMic mic;
@@ -180,7 +217,7 @@ void verifyDialog() {
         CHECK(!mic.current->active());
         auto *add = button(w, "Add take");
         waitFor([&] { return add->isEnabled(); });
-        CHECK(w->findChild<QLabel *>("elapsed")->text() == "02:00.00");
+        CHECK(w->findChild<QLabel *>("elapsed")->text() == "10:00.00");
         w->findChild<QCheckBox *>()->setChecked(false);
         add->click();
     }));
@@ -203,6 +240,7 @@ int main(int argc, char **argv) {
         verifyCoreMedia();
 #endif
         verifyBuffer();
+        pictureReview();
         verifyDialog();
         std::cout << "Recording workflow passed with injected audio.\n";
         return 0;

@@ -1,4 +1,8 @@
 #include "live_gradient.h"
+#include "anchor_bar.h"
+#include "pen_value.h"
+#include "color_studio.h"
+#include "color_controls.h"
 #include "ui_theme.h"
 #include "inline_color.h"
 #include "rig.h"
@@ -44,6 +48,8 @@ QDoubleSpinBox *number(QBoxLayout *bar,QString name,QString tip,double lo,double
     n->setRange(lo,hi);
     n->setAlignment(Qt::AlignRight);
     n->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    n->setFixedHeight(36);
+    penValue(n);
     bar->addWidget(n,1);
     return n;
 }
@@ -159,12 +165,18 @@ struct LiveGradient::Panel {
     LiveGradient &ui;
     Session &s;
     QComboBox *layers,*kind,*spread;
+    ColorStudio *library=nullptr;
+    QComboBox *palettes,*presets;
+    QWidget *libraryBox;
+    QPushButton *savePaint,*applyPaint,*erasePaint;
     QPushButton *fill,*stroke,*add,*remove,*eye,*newLayer,*previous,*next;
     QWidget *controls,*gradientBox,*axis,*widthRow,*fillRow;
     QLabel *status,*stopName;
     QSpinBox *path;
     QDoubleSpinBox *position,*width;
     std::array<QDoubleSpinBox *,4> coords{};
+    std::array<QPushButton *,2> axisButtons{};
+    std::array<QWidget *,2> axisRows{};
     InlineColor *color;
     Ramp *ramp;
     int layer=-1,scene=-1,index=-1,stop=0;
@@ -173,6 +185,8 @@ struct LiveGradient::Panel {
     Drag drag=Drag::None;
     QPointF down;
     int originalStop=0;
+    mutable AnchorBar stopBar;
+    bool openingColor=false;
     QPointF stopAnchor;
     double stopOffset=0;
     struct Draft {
@@ -182,13 +196,13 @@ struct LiveGradient::Panel {
     };
     std::optional<Draft> draft;
     const Document &doc() const {return s.project.doc;}
-    const VectorShape &shape() const {return s.row().vectorArt->shapes[index];}
+    const VectorShape &shape() const {return s.graphicRow().vectorArt->shapes[index];}
     const VectorShape &current() const {
         if (!draft) return shape();
         return draft->doc.layers.at(draft->row).vectorArt->shapes[index];
     }
-    int count() const {return s.row().vectorArt ? int(s.row().vectorArt->shapes.size()):0;}
-    bool selected() const {return index>=0 && index<count() && layer==s.row().id && scene==doc().activeScene;}
+    int count() const {return s.graphicRow().vectorArt ? int(s.graphicRow().vectorArt->shapes.size()):0;}
+    bool selected() const {return index>=0 && index<count() && layer==s.graphicRow().id && scene==doc().activeScene;}
     bool valid() const {
         return selected() && (!draft || (draft->version==s.version &&
             draft->frame==s.target.frame && draft->row==s.target.row));
@@ -197,23 +211,27 @@ struct LiveGradient::Panel {
         return s.row().mesh || (s.row().binding.mode!=BindMode::Off && rigOwner(doc(),s.target.row)>=0);
     }
     bool editable() const {
-        return valid() && s.atSource() && !stackLocked(doc().layers,s.target.row) &&
-            stackVisible(doc().layers,s.target.row);
+        return valid() && s.atSource() && !s.targetLocked() &&
+            s.graphicVisible();
     }
     bool handles() const {
-        return eye->isChecked() && editable() && !deformed() && s.row().reveal.at(s.sourceFrame())>0;
+        return eye->isChecked() && editable() && !deformed() && s.graphicRow().reveal.at(s.sourceFrame())>0;
     }
     QTransform matrix(const QTransform &view) const {
-        return worldTransform(doc(),doc().size,s.target.row,s.target.frame)*view;
+        return s.graphicSpace()*view;
     }
     QPainterPath pathAtFrame() const {
         if (s.row().morph.isEmpty()) return shape().path;
         return s.row().vectorAt(s.sourceFrame()).shapes[index].path;
     }
     void repaintCanvas() {
-        if (ui.preview) ui.preview(draft ? &draft->doc : nullptr);
+        if (!ui.preview) return;
+        if (!draft) {ui.preview(nullptr);return;}
+        const auto preview=s.restoreGraphic(draft->doc);
+        ui.preview(&preview);
     }
     bool discard() {
+        openingColor=false;
         bool active=draft || drag!=Drag::None || ramp->dragging || color->dragging();
         if (!active) return false;
         if (drag!=Drag::None) stop=originalStop;
@@ -229,7 +247,7 @@ struct LiveGradient::Panel {
         if (!draft) {
             if (ui.prepare) ui.prepare();
             if (!editable()) return false;
-            draft.emplace(Draft{doc(),s.version,s.target.row,s.target.frame});
+            draft.emplace(Draft{s.graphicDraft(),s.version,s.target.row,s.target.frame});
         }
         return true;
     }
@@ -240,7 +258,7 @@ struct LiveGradient::Panel {
         draft.reset();
         repaintCanvas();
         if (changed && ui.commit) {
-            if (validVector(*nextDoc.layers.at(s.target.row).vectorArt)) ui.commit(std::move(nextDoc));
+            if (validVector(*nextDoc.layers.at(s.target.row).vectorArt)) ui.commit(s.restoreGraphic(std::move(nextDoc)));
             else if (ui.notice) ui.notice("Choose two distinct gradient points.");
         }
         sync();
@@ -252,41 +270,47 @@ struct LiveGradient::Panel {
         if (final) apply();
         else {refresh();repaintCanvas();}
     }
+    template<class T> auto &paintRamp(T &v) const {
+        return stroke->isChecked() ? v.strokeGradient : v.gradient;
+    }
+    template<class T> auto &paintColor(T &v) const {
+        return stroke->isChecked() ? v.stroke : v.fill;
+    }
     void chooseStop(int i) {
-        if (!valid() || !current().gradient) return;
-        stop=std::clamp(i,0,int(current().gradient->stops.size())+1);
+        if (!valid() || !paintRamp(current())) return;
+        stop=std::clamp(i,0,int(paintRamp(current())->stops.size())+1);
         refresh();
         repaintCanvas();
     }
     void changeColor(QColor c,bool final) {
         if (!c.isValid()) return;
         edit([&](VectorShape &v) {
-            if (stroke->isChecked()) v.stroke=c;
-            else if (!v.gradient) v.fill=c;
-            else if (!stop) v.gradient->first=c;
-            else if (stop>v.gradient->stops.size()) v.gradient->last=c;
-            else v.gradient->stops[stop-1].second=c;
+            if (!paintRamp(v)) paintColor(v)=c;
+            else if (!stop) paintRamp(v)->first=c;
+            else if (stop>paintRamp(v)->stops.size()) paintRamp(v)->last=c;
+            else paintRamp(v)->stops[stop-1].second=c;
         },final);
     }
     void chooseMode(int mode) {
         if (updating || mode<0) return;
-        if (mode<=1 || !selected() || !shape().gradient) stop=0;
+        if (mode<=1 || !selected() || !paintRamp(shape())) stop=0;
         edit([&](VectorShape &v) {
+            if (mode>0 && stroke->isChecked() && v.width==0) v.width=4;
             if (mode<=1) {
-                if (v.gradient) v.fill=v.gradient->first;
-                v.gradient.reset();
-                if (!mode) v.fill=Qt::transparent;
-                else if (!v.fill.alpha()) v.fill.setAlpha(255);
+                if (paintRamp(v)) paintColor(v)=paintRamp(v)->first;
+                paintRamp(v).reset();
+                if (!mode) paintColor(v)=Qt::transparent;
+                else if (!paintColor(v).alpha()) paintColor(v).setAlpha(255);
             } else {
-                if (!v.gradient) {
+                if (!paintRamp(v)) {
                     auto g=initial(pathAtFrame(),mode);
-                    g.first=v.fill.alpha()?v.fill:QColor("#9c81ff");
+                    g.first=paintColor(v).alpha()?paintColor(v):QColor("#9c81ff");
                     g.last=defaultEndColor;
-                    v.gradient=g;
+                    paintRamp(v)=g;
                 }
-                v.gradient->radial=mode==3;
-                v.gradient->conical=mode==4;
-                if (mode==4) v.gradient->spread=QGradient::PadSpread;
+                paintRamp(v)->radial=mode==3;
+                paintRamp(v)->conical=mode==4;
+                if (mode==4) paintRamp(v)->spread=QGradient::PadSpread;
             }
         });
     }
@@ -294,17 +318,19 @@ struct LiveGradient::Panel {
         if (!selected()) return;
         const QScopedValueRollback<bool> guard(updating,true);
         const auto &v=current();
-        const auto &g=v.gradient;
+        const auto &g=paintRamp(v);
         const bool outline=stroke->isChecked();
-        const bool gradient=g.has_value() && !outline;
-        fillRow->setVisible(!outline);
+        const bool gradient=g.has_value();
+        fillRow->setVisible(true);
         widthRow->setVisible(outline);
         gradientBox->setVisible(gradient);
+        if (library) paintButtons();
         axis->setVisible(gradient);
-        kind->setCurrentIndex(g ? (g->conical ? 4 : g->radial ? 3 : 2) : int(v.fill.alpha()!=0));
+        kind->setItemText(0,outline ? "No stroke" : "No fill");
+        kind->setCurrentIndex(g ? (g->conical ? 4 : g->radial ? 3 : 2) : int(paintColor(v).alpha()!=0));
         spread->setVisible(gradient && !g->conical);
         width->setValue(v.width);
-        QColor c=outline?v.stroke:v.fill;
+        QColor c=outline?v.stroke:paintColor(v);
         if (gradient) {
             const auto stops=g->colors();
             stop=std::clamp(stop,0,int(stops.size())-1);
@@ -321,27 +347,32 @@ struct LiveGradient::Panel {
             stopName->setText(QString("%1/%2").arg(stop+1).arg(stops.size()));
             const double values[]{g->start.x(),g->start.y(),g->end.x(),g->end.y()};
             for (int i=0;i<4;++i) coords[i]->setValue(values[i]);
+            for (int i=0;i<2;++i) {
+                const bool active=!inside && i==int(stop>0);
+                if (!active) axisButtons[i]->setChecked(false);
+                axisRows[i]->setVisible(active && axisButtons[i]->isChecked());
+            }
         }
         if (!color->dragging()) color->setColor(c);
     }
     void sync(int choose=-1) {
         QScopedValueRollback<bool> guard(updating,true);
         if (!valid()) discard();
-        if (choose>=0 || layer!=s.row().id || scene!=doc().activeScene || index>=count() || index<0) {
+        if (choose>=0 || layer!=s.graphicRow().id || scene!=doc().activeScene || index>=count() || index<0) {
             index=count()-1;
             if (choose>=0 && choose<count()) index=choose;
             else if (count()) {
                 for (int i=count()-1;i>=0;--i)
-                    if (s.row().vectorArt->shapes[i].gradient) {index=i;break;}
+                    if (s.graphicRow().vectorArt->shapes[i].gradient) {index=i;break;}
             }
-            layer=s.row().id;
+            layer=s.graphicRow().id;
             scene=doc().activeScene;
             stop=0;
             fill->setChecked(true);
         }
         int shown=0;
         for (int i=0;i<doc().layers.size();++i) {
-            const auto &row=doc().layers[i];
+            const auto &row=i==s.target.row && s.graphicChild()?s.graphicRow():doc().layers[i];
             if (!row.vectorArt || stackHidden(doc().layers,i)) continue;
             if (shown>=layers->count()) layers->addItem(row.name,i);
             else if (layers->itemData(shown).toInt()!=i || layers->itemText(shown)!=row.name) {
@@ -353,7 +384,8 @@ struct LiveGradient::Panel {
         while (layers->count()>shown) layers->removeItem(layers->count()-1);
         layers->setCurrentIndex(layers->findData(s.target.row));
         layers->setEnabled(shown);
-        newLayer->setEnabled(doc().layers.size()<MaxLayers);
+        newLayer->setEnabled(s.artworkScope?(!s.drawing() || s.drawing()->artwork.size()<MaxLayers)
+                                             :doc().layers.size()<MaxLayers);
         path->setRange(1,std::max(1,count()));
         path->setSuffix(" / "+QString::number(count()));
         path->setValue(index+1);
@@ -365,10 +397,10 @@ struct LiveGradient::Panel {
         QString hint;
         if (!selected()) hint=shown ? "Choose a vector layer or use + to add one." : "Use + to add a gradient layer.";
         else if (!s.atSource()) hint=frameEditWarning(doc(),s.target.row,s.target.frame);
-        else if (stackLocked(doc().layers,s.target.row)) hint="Unlock this layer or its group.";
-        else if (!stackVisible(doc().layers,s.target.row)) hint="Show this layer and its group.";
+        else if (s.targetLocked()) hint="Unlock this layer or its group.";
+        else if (!s.graphicVisible()) hint="Show this layer and its group.";
         else if (deformed()) hint="Edit the original fill here. Canvas handles are hidden for deformed paths.";
-        else if (s.row().reveal.at(s.sourceFrame())<=0) hint="This path is hidden at this frame.";
+        else if (s.graphicRow().reveal.at(s.sourceFrame())<=0) hint="This path is hidden at this frame.";
         status->setText(hint);
         status->setVisible(!hint.isEmpty());
         refresh();
@@ -378,6 +410,91 @@ struct LiveGradient::Panel {
         discard();
         sync(i);
         repaintCanvas();
+    }
+    void paintButtons() {
+        const int index=presets->currentIndex();
+        const auto list=library?library->paints():QVector<ColorStudio::Paint>{};
+        const bool has=index>=0 && index<list.size();
+        savePaint->setEnabled(library && selected() && paintRamp(current()).has_value());
+        applyPaint->setEnabled(has);
+        erasePaint->setEnabled(has && list.at(index).complete);
+    }
+    void reloadLibrary(int pick=-1) {
+        libraryBox->setVisible(library!=nullptr);
+        if (!library) return;
+        const QSignalBlocker a(palettes),b(presets);
+        palettes->clear();
+        palettes->addItems(library->paletteNames());
+        palettes->setCurrentIndex(library->activePalette());
+        palettes->setToolTip(palettes->currentText());
+        presets->clear();
+        for (const auto &paint:library->paints()) {
+            QIcon sample;
+            QString label=paint.color.name(QColor::HexArgb).toUpper();
+            if (paint.gradient) {
+                const auto &g=*paint.gradient;
+                sample=color_controls::gradientSwatchIcon(g.colors());
+                label=paint.complete ? QString("%1 · %2").arg(g.conical?"Conical":g.radial?"Radial":"Linear")
+                    .arg(g.stops.size()+2) : QString("Ink pair");
+            } else sample=color_controls::swatchIcon(paint.color);
+            presets->addItem(sample,label);
+        }
+        if (pick>=0) presets->setCurrentIndex(std::min(pick,presets->count()-1));
+        paintButtons();
+    }
+    bool useGradient(Gradient g,bool pair=false) {
+        if (!editable()) return false;
+        if (pair) {
+            const auto axis=paintRamp(current()).value_or(initial(pathAtFrame(),2));
+            g.start=axis.start;
+            g.end=axis.end;
+        }
+        edit([&](VectorShape &v){
+            if (stroke->isChecked() && !v.width) v.width=4;
+            paintRamp(v)=g;
+            stop=0;
+        });
+        return selected() && paintRamp(current())==g;
+    }
+    void buildLibrary(QVBoxLayout *box) {
+        libraryBox=new QWidget;
+        auto *layout=new QVBoxLayout(libraryBox);
+        layout->setContentsMargins(0,0,0,0);
+        layout->setSpacing(3);
+        auto *top=line(layout);
+        top->addWidget(new QLabel("Palette"));
+        palettes=choices(top,"gradientPalette","Color Studio palette");
+        auto *bar=line(layout);
+        presets=choices(bar,"gradientLibrary","Saved colors, ink pairs and gradients");
+        presets->setIconSize(color_controls::swatchSize);
+        presets->setPlaceholderText("Empty palette");
+        savePaint=action(bar,Glyph::Plus,"gradientSave","Save all stops, opacity, type, spread and handles to this palette");
+        applyPaint=action(bar,Glyph::Check,"gradientUse","Apply a gradient, or use a solid color at the active stop");
+        erasePaint=action(bar,Glyph::Trash,"gradientDelete","Remove the selected gradient from this palette");
+        for (auto *button:{savePaint,applyPaint,erasePaint}) button->setFixedSize(25,27);
+        connect(palettes,&QComboBox::currentIndexChanged,&ui,[this](int i){
+            if (!library || i<0) return;
+            library->selectPalette(i);
+            reloadLibrary();
+        });
+        connect(presets,&QComboBox::currentIndexChanged,&ui,[this]{paintButtons();});
+        connect(savePaint,&QPushButton::clicked,&ui,[this]{
+            if (!library || !selected() || !paintRamp(current())) return;
+            if (library->saveGradient(*paintRamp(current()))) reloadLibrary(library->paints().size()-1);
+            else if (ui.notice) ui.notice("Choose a palette with room for a new gradient.");
+        });
+        connect(erasePaint,&QPushButton::clicked,&ui,[this]{
+            const auto i=presets->currentIndex();
+            if (library && library->removeGradient(i)) reloadLibrary(i);
+        });
+        connect(applyPaint,&QPushButton::clicked,&ui,[this]{
+            if (!library || !editable()) return;
+            const auto paint=library->paints().value(presets->currentIndex());
+            if (paint.gradient) useGradient(*paint.gradient,!paint.complete);
+            else if (paint.color.isValid()) changeColor(paint.color,true);
+        });
+        box->addWidget(libraryBox);
+        libraryBox->hide();
     }
     void buildStops(QVBoxLayout *box) {
         gradientBox=new QWidget;
@@ -408,12 +525,12 @@ struct LiveGradient::Panel {
         ramp->choose=[this](int i){chooseStop(i);};
         ramp->add=[this](double t) {
             edit([&](VectorShape &v){
-                int i=insert(*v.gradient,t);
+                int i=insert(*paintRamp(v),t);
                 if (i>0) stop=i;
             });
         };
         ramp->moveStop=[this](double t,bool final){
-            edit([&](VectorShape &v){reposition(*v.gradient,stop,t);},final);
+            edit([&](VectorShape &v){reposition(*paintRamp(v),stop,t);},final);
         };
         connect(position,&QDoubleSpinBox::valueChanged,&ui,[this](double t){
             if (!updating) ramp->moveStop(t*.01,true);
@@ -426,11 +543,11 @@ struct LiveGradient::Panel {
             ramp->add(stops[best].first+gap(best)*.5);
         });
         connect(remove,&QPushButton::clicked,&ui,[this]{
-            edit([&](VectorShape &v){v.gradient->stops.removeAt(--stop);});
+            edit([&](VectorShape &v){paintRamp(v)->stops.removeAt(--stop);});
         });
         connect(reverse,&QPushButton::clicked,&ui,[this]{
             edit([&](VectorShape &v){
-                auto &g=*v.gradient;
+                auto &g=*paintRamp(v);
                 std::swap(g.first,g.last);
                 std::reverse(g.stops.begin(),g.stops.end());
                 for (auto &point:g.stops) point.first=1.-point.first;
@@ -452,17 +569,26 @@ struct LiveGradient::Panel {
         connect(fit,&QPushButton::clicked,&ui,[this]{
             edit([&](VectorShape &v){
                 auto reset=initial(pathAtFrame(),kind->currentIndex());
-                v.gradient->start=reset.start;
-                v.gradient->end=reset.end;
+                paintRamp(v)->start=reset.start;
+                paintRamp(v)->end=reset.end;
             });
         });
+        auto *choices=line(layout);
         for (int i=0;i<4;++i) {
             const auto label=QString(i<2?"Start":"End");
             if (!(i%2)) {
-                bar=line(layout);
-                auto *l=new QLabel(label);
-                l->setFixedWidth(40);
-                bar->addWidget(l);
+                auto *b=axisButtons[i/2]=new QPushButton(label+" X / Y");
+                b->setObjectName("gradient"+label+"Precision");
+                b->setCheckable(true);
+                b->setFixedHeight(36);
+                choices->addWidget(b,1);
+                auto *r=axisRows[i/2]=new QWidget;
+                layout->addWidget(r);
+                bar=new QHBoxLayout(r);
+                bar->setContentsMargins(0,0,0,0);
+                connect(b,&QPushButton::clicked,&ui,[this,i]{
+                    if (valid() && paintRamp(current())) chooseStop(i?int(paintRamp(current())->stops.size())+1:0);
+                });
             }
             const auto xy=QString(i%2?"Y":"X");
             auto *n=coords[i]=number(bar,"gradient"+label+xy,label+" "+xy,-bound,bound);
@@ -470,7 +596,7 @@ struct LiveGradient::Panel {
             n->setDecimals(1);
             connect(n,&QDoubleSpinBox::valueChanged,&ui,[this,i](double value){
                 edit([&](VectorShape &v) {
-                    auto &point=i<2?v.gradient->start:v.gradient->end;
+                    auto &point=i<2?paintRamp(v)->start:paintRamp(v)->end;
                     if (i%2) point.setY(value); else point.setX(value);
                 });
             });
@@ -516,6 +642,7 @@ struct LiveGradient::Panel {
         path->setKeyboardTracking(false);
         path->setButtonSymbols(QAbstractSpinBox::NoButtons);
         path->setAlignment(Qt::AlignCenter);
+        penValue(path);
         paths->addWidget(path,2);
         next=action(paths,Glyph::Right,"gradientNextPath","Next path");
         layout->addWidget(selector);
@@ -549,7 +676,7 @@ struct LiveGradient::Panel {
         stroke=tab("Stroke",Glyph::Pen);
         fill->setChecked(true);
         connect(stroke,&QPushButton::toggled,&ui,[this]{
-            if (!updating) {refresh();repaintCanvas();}
+            if (!updating) {stop=0;refresh();repaintCanvas();}
         });
         auto row=[&](QWidget *&container){
             container=new QWidget;
@@ -563,7 +690,7 @@ struct LiveGradient::Panel {
         spread=choices(bar,"gradientSpread","Spread",{"Pad","Reflect","Repeat"});
         connect(kind,&QComboBox::currentIndexChanged,&ui,[this](int i){chooseMode(i);});
         connect(spread,&QComboBox::currentIndexChanged,&ui,[this](int i){
-            edit([&](VectorShape &v){v.gradient->spread=QGradient::Spread(i);});
+            edit([&](VectorShape &v){paintRamp(v)->spread=QGradient::Spread(i);});
         });
         bar=row(widthRow);
         bar->addWidget(new QLabel("Width"),1);
@@ -572,6 +699,7 @@ struct LiveGradient::Panel {
         connect(width,&QDoubleSpinBox::valueChanged,&ui,[this](double n){
             edit([&](VectorShape &v){v.width=n;});
         });
+        buildLibrary(box);
         buildStops(box);
         color=new InlineColor;
         color->setObjectName("gradientColor");
@@ -603,6 +731,19 @@ struct LiveGradient::Panel {
         const auto axis=g.end-g.start;
         return QPointF::dotProduct(axis,pt-g.start)/QPointF::dotProduct(axis,axis);
     }
+    QPointF grip(const Gradient &g,const QTransform &transform) const {
+        const QLineF line(transform.map(g.start),transform.map(g.end));
+        const auto normal=line.normalVector().unitVector();
+        const auto delta=(normal.p2()-normal.p1())*36.;
+        const auto bounds=ui.actionViewport?ui.actionViewport().adjusted(18,18,-18,-18):QRect{};
+        auto best=line.center()+delta;
+        for (const auto step:{1.,-1.,2.,-2.}) {
+            const auto pt=line.center()+step*delta;
+            if (bounds.isValid() && !bounds.contains(pt.toPoint())) continue;
+            if (hit(g,pt,transform)<0) return pt;
+        }
+        return best;
+    }
     static QPainterPath axisPath(const Gradient &g) {
         QPainterPath curve;
         if (g.radial || g.conical) {
@@ -614,6 +755,8 @@ struct LiveGradient::Panel {
         return curve;
     }
     void draw(QPainter &p,const QTransform &view) const {
+        stopBar.visible=ui.actionViewport ? ui.actionViewport() : QRect{};
+        stopBar.cells.clear();
         if (!handles()) return;
         const auto transform=matrix(view);
         if (!transform.isInvertible()) return;
@@ -624,20 +767,37 @@ struct LiveGradient::Panel {
         p.setPen(QPen(ui::alpha(QColor(ui::accent),185),1,Qt::DashLine));
         p.drawPath(transform.map(pathAtFrame()));
         const auto &v=current();
-        if (fill->isChecked() && v.gradient) {
-            const auto &g=*v.gradient;
+        if (paintRamp(v)) {
+            const auto &g=*paintRamp(v);
             const auto curve=transform.map(axisPath(g));
             p.setPen(QPen(ui::alpha(ink,195),3));
             p.drawPath(curve);
             p.setPen(QPen(Qt::white,1));
             p.drawPath(curve);
             auto stops=g.colors();
+            QVector<QPointF> points(stops.size());
             auto handle=[&](int i){
                 const auto pt=i==0 ? g.start : i==stops.size()-1 ? g.end : along(g,stops[i].first);
-                marker(p,transform.map(pt),stops[i].second,i==stop,i==0 || i==stops.size()-1?7:5.5);
+                points[i]=transform.map(pt);
+                marker(p,points[i],stops[i].second,i==stop,i==0 || i==stops.size()-1?7:5.5);
             };
             for (int i=0;i<stops.size();++i) if (i!=stop) handle(i);
             handle(stop);
+            const auto move=grip(g,transform);
+            const auto center=transform.map((g.start+g.end)*.5);
+            p.setPen(QPen(ink,2,Qt::DashLine));
+            p.drawLine(center,move);
+            p.setPen(QPen(Qt::white,1.5));
+            p.setBrush(ink);
+            p.drawEllipse(move,14,14);
+            workspaceIcon(Glyph::Move,Qt::white).paint(&p,QRect(move.toPoint()-QPoint(10,10),QSize(20,20)));
+            points.append(move);
+            if (drag==Drag::None) {
+                const auto swatch=stops.at(stop).second;
+                QStringList labels{stroke->isChecked()?"Stroke":"Fill","",QString("Alpha %1%").arg(qRound(100*swatch.alphaF()))};
+                if (stop>0 && stop+1<stops.size()) labels<<"Remove";
+                stopBar.draw(p,points.at(stop),labels,points,0,swatch);
+            }
         }
         p.restore();
     }
@@ -674,6 +834,30 @@ struct LiveGradient::Panel {
         }
         return -1;
     }
+    void editStopColor() {
+        if (!handles() || !paintRamp(shape())) return;
+        auto *menu=new QMenu(&ui);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        auto *action=new QWidgetAction(menu);
+        auto *editor=new InlineColor;
+        editor->setObjectName("stopColor");
+        editor->setContentsMargins(8,8,8,8);
+        editor->setFixedWidth(220);
+        editor->setColor(color->color());
+        editor->changed=[this,id=layer,i=index,j=stop,pen=stroke->isChecked(),version=s.version](QColor c,bool final) mutable {
+            if (!editable() || id!=layer || i!=index || j!=stop || stroke->isChecked()!=pen ||
+                version!=s.version || !paintRamp(shape())) return;
+            changeColor(c,final);
+            version=s.version;
+        };
+        editor->pickRequested=[this,menu]{menu->close();if (color->pickRequested) color->pickRequested();};
+        connect(menu,&QMenu::aboutToHide,&ui,[this,editor]{
+            if (editor->dragging()) {discard();sync();}
+        });
+        action->setDefaultWidget(editor);
+        menu->addAction(action);
+        menu->popup(QCursor::pos());
+    }
     bool start(QPointF pt,const QTransform &view,Qt::KeyboardModifiers mods) {
         if (!handles() || draft) return false;
         const auto transform=matrix(view);
@@ -681,9 +865,20 @@ struct LiveGradient::Panel {
         const auto at=transform.inverted().map(pt);
         down=at;
         originalStop=stop;
-        if (shape().gradient && fill->isChecked()) {
-            const auto g=*shape().gradient;
+        if (paintRamp(shape())) {
+            const auto g=*paintRamp(shape());
             const int i=hit(g,pt,transform);
+            if (i<0 && QLineF(grip(g,transform),pt).length()<=17) {
+                if (!begin()) return false;
+                drag=Drag::Translate;
+                return true;
+            }
+            const int action=stopBar.hit(pt);
+            if (i<0 && action>=0) {
+                if (action==3) remove->click();
+                else openingColor=true;
+                return true;
+            }
             if (i>=0) {
                 if (!begin()) return false;
                 drag=mods.testFlag(Qt::AltModifier) ? Drag::Translate : i==0 ? Drag::First :
@@ -700,7 +895,7 @@ struct LiveGradient::Panel {
                 if (!begin()) return false;
                 drag=Drag::Translate;
                 if (!mods.testFlag(Qt::AltModifier)) edit([&](VectorShape &v){
-                    const auto n=insert(*v.gradient,t);
+                    const auto n=insert(*paintRamp(v),t);
                     if (n>0) {stop=n;drag=Drag::Stop;stopOffset=t;stopAnchor=along(g,t);}
                 },false);
                 return true;
@@ -709,13 +904,14 @@ struct LiveGradient::Panel {
         int i=pathHit(pt,transform);
         if (i<0) return false;
         if (index!=i) selectPath(i);
-        if (!fill->isChecked()) return true;
+        if (!fill->isChecked() && !shape().strokeGradient) return true;
         if (!begin()) return false;
         originalStop=stop;
         drag=Drag::Create;
         return true;
     }
     void moveTo(QPointF pt,const QTransform &view,Qt::KeyboardModifiers mods,bool final) {
+        if (openingColor && final) {openingColor=false;editStopColor();return;}
         if (drag==Drag::None) return;
         if (!editable()) {discard();sync();return;}
         const auto transform=matrix(view);
@@ -729,16 +925,16 @@ struct LiveGradient::Panel {
         if (final) drag=Drag::None;
         edit([&](VectorShape &v){
             if (action==Drag::Stop) {
-                auto &g=*v.gradient;
+                auto &g=*paintRamp(v);
                 const double t=moved<.5 ? stopOffset : parameter(g,stopAnchor+delta);
                 reposition(g,stop,t);
                 return;
             }
             const auto &original=shape();
             Gradient g;
-            if (original.gradient) g=*original.gradient;
+            if (paintRamp(original)) g=*paintRamp(original);
             else {
-                g.first=original.fill.alpha()?original.fill:QColor("#9c81ff");
+                g.first=paintColor(original).alpha()?paintColor(original):QColor("#9c81ff");
                 g.last=defaultEndColor;
             }
             if (action==Drag::Translate) {g.start+=delta;g.end+=delta;}
@@ -754,7 +950,7 @@ struct LiveGradient::Panel {
                 }
             }
             auto bounded=[](QPointF point){return std::abs(point.x())<=bound && std::abs(point.y())<=bound;};
-            if (bounded(g.start) && bounded(g.end) && g.start!=g.end) v.gradient=g;
+            if (bounded(g.start) && bounded(g.end) && g.start!=g.end) paintRamp(v)=g;
         },final);
     }
 };
@@ -762,11 +958,17 @@ struct LiveGradient::Panel {
 LiveGradient::LiveGradient(Session &s,QWidget *parent)
     : CanvasInspector(parent),panel(std::make_unique<Panel>(*this,s)) {}
 LiveGradient::~LiveGradient()=default;
+void LiveGradient::setLibrary(ColorStudio *library) {
+    panel->library=library;
+    panel->reloadLibrary();
+}
+bool LiveGradient::useGradient(const Gradient &gradient,bool pair) {return panel->useGradient(gradient,pair);}
 void LiveGradient::open(int shape) {
     panel->discard();
     panel->layer=-1;
     panel->eye->setChecked(true);
     panel->sync(shape);
+    panel->reloadLibrary();
     panel->repaintCanvas();
 }
 void LiveGradient::sync() {panel->sync();}
@@ -784,8 +986,11 @@ bool LiveGradient::cancel() {
 }
 Qt::CursorShape LiveGradient::cursorAt(QPointF pt,const QTransform &view) const {
     if (!panel->handles()) return Qt::ArrowCursor;
-    auto &g=panel->current().gradient;
-    if (g && panel->fill->isChecked() && panel->hit(*g,pt,panel->matrix(view))>=0)
+    if (panel->stopBar.hit(pt)>=0) return Qt::PointingHandCursor;
+    const auto &g=panel->paintRamp(panel->current());
+    if (g && QLineF(panel->grip(*g,panel->matrix(view)),pt).length()<=17)
+        return Qt::OpenHandCursor;
+    if (g && panel->hit(*g,pt,panel->matrix(view))>=0)
         return Qt::SizeAllCursor;
     return Qt::CrossCursor;
 }

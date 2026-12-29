@@ -311,6 +311,12 @@ int gifCentiseconds(const GifOptions &o,int projectRate) {
     const auto length=sourceCount(o,projectRate);
     return length?int((length*100+projectRate/2)/projectRate):0;
 }
+int gifBoundary(const GifOptions &o,int projectRate,int i) {
+    const int frames=gifFrames(o,projectRate);
+    if (!frames || i<0 || i>frames) return 0;
+    const qint64 denominator=qint64(frames)*projectRate;
+    return int((qint64(i)*(o.last-o.first+1)*100+denominator/2)/denominator);
+}
 int gifSourceFrame(const GifOptions &o,int projectRate,int index) {
     const int frames=gifFrames(o,projectRate);
     if (index<0 || index>=frames) return 0;
@@ -345,10 +351,6 @@ SequenceResult writeGif(Document snapshot,GifOptions o,const std::function<bool(
 
     // Round cumulative boundaries against the source duration, even if the
     // requested frame rate does not divide 100 or we resample across scenes.
-    const qint64 denominator=qint64(frames)*snapshot.fps;
-    auto boundary=[&](int i) {
-        return (qint64(i)*(o.last-o.first+1)*100+denominator/2)/denominator;
-    };
     int previous=0,sceneStart=1;
     QByteArray data;
     for (int i=0;i<frames;++i) {
@@ -360,7 +362,7 @@ SequenceResult writeGif(Document snapshot,GifOptions o,const std::function<bool(
             }
             if (!snapshot.switchScene(scene)) return fail("Cannot render the selected scene.");
             if (o.omitBackground) snapshot.background=QColor();
-            const auto image=indexed(snapshot.imageAtSize(source-sceneStart,o.size),o);
+            const auto image=indexed(exportFrame(snapshot,source-sceneStart,o.size,o.sampling),o);
             if (image.isNull()) return fail(QString("Cannot render GIF frame %1.").arg(source));
             if (!i) {
                 const auto bytes=header(image,o);
@@ -369,7 +371,7 @@ SequenceResult writeGif(Document snapshot,GifOptions o,const std::function<bool(
             data=frameData(image,o,!i);
             previous=source;
         }
-        const int delay=int(boundary(i+1)-boundary(i));
+        const int delay=gifBoundary(o,snapshot.fps,i+1)-gifBoundary(o,snapshot.fps,i);
         data[4]=char(delay & 255);
         data[5]=char(delay>>8);
         if (output.write(data)!=data.size()) return fail(output.errorString());

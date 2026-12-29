@@ -1,3 +1,4 @@
+#include "pen_value.h"
 #include "live_sheet.h"
 #include "ui_theme.h"
 #include "canvas.h"
@@ -68,6 +69,8 @@ LiveSheet::LiveSheet(Session &session,Canvas &surface):s(session),canvas(surface
     auto *timing=bar();
     timing->addWidget(new QLabel("Hold"));
     hold=new QSpinBox;
+    hold->setProperty("penRate",.125);
+    penValue(hold);
     hold->setObjectName("sheetHold");hold->setSuffix(" f");hold->setRange(1,MaxFrames);
     hold->setKeyboardTracking(false);hold->setFocusPolicy(Qt::StrongFocus);
     hold->setMinimumWidth(78);hold->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
@@ -101,7 +104,6 @@ LiveSheet::LiveSheet(Session &session,Canvas &surface):s(session),canvas(surface
     grid->installEventFilter(this);
     column->addWidget(grid,1);
     grid->choose=[this](int r,int f,bool extend){selectCell(r,f,extend);};
-    grid->pin=[this](int f){if (pinFrame) pinFrame(f);grid->setFocus();};
     grid->split=[this](int r,int f) {
         selectCell(r,f,false);
         if (s.target.row==r && s.target.frame==f) run(s.drawing()?Act::Split:Act::Add);
@@ -114,6 +116,25 @@ LiveSheet::LiveSheet(Session &session,Canvas &surface):s(session),canvas(surface
     details->addWidget(readout,1);
     span=new QLabel;span->setStyleSheet(ui::style("color:@muted;font-size:11px;"));
     details->addWidget(span);
+    auto *range=button(details,"Range","Range","Sweep to select drawings without resizing holds",[]{});
+    range->setCheckable(true);
+    connect(range,&QPushButton::toggled,this,[this](bool on){
+        grid->cancel();
+        grid->selectingRange=on;
+    });
+    auto *pin=tool(details,"Pin",Glyph::Pin,"Tap a frame to pin or unpin it. Tap the current frame to clear pins.",[]{});
+    pin->setCheckable(true);
+    connect(pin,&QPushButton::toggled,this,[this,range](bool on){
+        if (on) range->setChecked(false);
+        grid->cancel();
+        grid->pickingPin=on;
+    });
+    connect(range,&QPushButton::toggled,this,[pin](bool on){if (on) pin->setChecked(false);});
+    grid->pin=[this,pin](int f){
+        pin->setChecked(false);
+        if (pinFrame) pinFrame(f);
+        grid->setFocus();
+    };
     auto *tools=bar();
     prev=tool(tools,"Previous",Glyph::Previous,"Previous drawing",[this]{
         selectCell(row,s.adjacent(-1),false);
@@ -245,6 +266,28 @@ void LiveSheet::run(Act action,int value) {
         sync();return;
     }
     auto result=editSheet(s.project.doc,{action,row,frame,anchor,value,ripple->isChecked(),pathIndex});
+    if (result.next && action==Act::MatchSpacing) {
+        const auto rev=version;
+        const int at=frame,target=row,from=anchor;
+        const auto &before=s.row().drawings;
+        const auto &after=result.next->layers.at(row).drawings;
+        QMenu menu;
+        menu.setObjectName("sheetTimingPreview");
+        int count=0;
+        for(int i=0;i<std::min(before.size(),after.size());++i) {
+            const auto &a=before.at(i),&b=after.at(i);
+            if (a.begin==b.begin && a.end==b.end) continue;
+            if (++count<=6) menu.addAction(QString("F%1–%2  →  F%3–%4").arg(a.begin+1).arg(a.end)
+                                    .arg(b.begin+1).arg(b.end))->setEnabled(false);
+        }
+        menu.addSeparator();
+        auto *ok=menu.addAction(QString("Match timing · %1 drawings").arg(count));
+        menu.setDefaultAction(menu.addAction("Cancel"));
+        if (preview) preview(&*result.next);
+        auto *selection=menu.exec(match->mapToGlobal(QPoint(0,match->height())));
+        if (preview) preview(nullptr);
+        if (selection!=ok || rev!=s.version || target!=s.target.row || at!=s.target.frame || from!=anchor) {sync();return;}
+    }
     if (result.next && publish) {
         QScopedValueRollback routing(internal,true);
         const auto oldAnchor=anchor;
@@ -263,6 +306,11 @@ void LiveSheet::resizeHold(int r,int f,int n,bool final) {
     }
     auto result=editSheet(s.project.doc,{Act::Duration,r,f,f,n,ripple->isChecked()});
     grid->setResizeValid(result.error.isEmpty());
+    const auto *drawing=s.row().at(f);
+    const int delta=drawing && ripple->isChecked() && drawing->end<s.row().drawings.last().end ?
+        n-(drawing->end-drawing->begin) : 0;
+    grid->showShift(delta);
+    ripple->setText(delta ? QString("Ripple %1%2f").arg(delta>0?"+":"").arg(delta):"Ripple");
     if (!result.next) {clearDraft();return;}
     draftFrame=f+n-1;
     if (preview) preview(&*result.next);
@@ -273,6 +321,8 @@ void LiveSheet::resizeHold(int r,int f,int n,bool final) {
 }
 
 void LiveSheet::clearDraft() {
+    grid->showShift(0);
+    ripple->setText("Ripple");
     if (draftFrame<0) return;
     draftFrame=-1;
     if (preview) preview(nullptr);

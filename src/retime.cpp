@@ -1,8 +1,117 @@
 #include "retime.h"
+#include "puppet_timing.h"
 #include <algorithm>
 #include <utility>
 
 namespace cel {
+std::optional<TimelineClip> timelineClip(const Document &doc,int row) {
+    if (row<0 || row>=doc.layers.size()) return {};
+    const auto &layer=doc.layers[row];
+    if (layer.title) {
+        const int begin=layer.reveal.reverse ? 0 : layer.reveal.start;
+        return TimelineClip{layer.clip.value_or(ClipSpan{begin,std::max(begin+1,doc.length)}),0,MaxFrames};
+    }
+    if (layer.video) {
+        const int length=int(layer.video->frames.size());
+        const auto cut=layer.clip.value_or(ClipSpan{0,length});
+        const int origin=cut.begin-cut.offset;
+        return TimelineClip{cut,std::max(0,origin),std::min(MaxFrames,origin+length)};
+    }
+    const auto &ref=layer.instance;
+    if (ref.source.isEmpty() || !ref.time.isEmpty()) return {};
+    const auto *source=doc.symbol(ref.source);
+    if (!source || !source->video) return {};
+    const int begin=ref.first(),origin=ref.origin();
+    int limit=MaxFrames;
+    if (ref.mode==Playback::Once) {
+        const int count=source->scene.length-ref.offset;
+        if (count<=0 || source->fps<1 || doc.fps<1) return {};
+        const int frames=ref.matchFrames ? count : (count*doc.fps+source->fps-1)/source->fps;
+        limit=std::min(MaxFrames,origin+frames);
+    }
+    const int end=std::min({limit,ref.outFrame,ref.mode==Playback::Once || ref.outFrame<MaxFrames
+        ? MaxFrames : std::max(doc.length,begin+1)});
+    if (end<=begin) return {};
+    return TimelineClip{{begin,end,begin-origin},ref.start,limit};
+}
+
+QString clipSplitWarning(const Document &doc,int row,int frame) {
+    const auto timing=timelineClip(doc,row);
+    if (!timing) return "Select a text or video clip without custom Time cues.";
+    if (stackLocked(doc.layers,row)) return "Unlock this layer and its parent groups first.";
+    if (frame<=timing->span.begin || frame>=timing->span.end) return "Place the playhead inside the clip after its first frame.";
+    if (doc.layers.size()>=MaxLayers) return "Remove a layer to make room for the second half.";
+    const auto &source=doc.layers.at(row);
+    if (source.stack.mask!=Mask::Show || source.stack.clipped || stackInsertionPoint(doc.layers,row)!=row)
+        return "Remove this layer from its clipping or mask chain before splitting.";
+    return frameEditWarning(doc,row,frame);
+}
+
+TimingResult retimeClip(const Document &doc,int row,ClipEdit edit,int frame) {
+    auto reject=[](QString error){return TimingResult{{},{},0,0,std::move(error)};};
+    const auto timing=timelineClip(doc,row);
+    if (!timing) return reject("Select a text or video clip without custom Time cues.");
+    const auto &source=doc.layers.at(row);
+    if (stackLocked(doc.layers,row)) return reject("Unlock this layer and its parent groups first.");
+    const auto span=timing->span;
+    if (frame<0 || frame>MaxFrames) return reject("Keep the clip inside the timeline.");
+    auto next=doc;
+    auto &layer=next.layers[row];
+    // The visible interval is independent of the source clock. Trimming
+    // preserves every surviving picture and sample, including after a split.
+    const auto assign=[&](Layer &target,int first,int end,int delta) {
+        if (target.title) {
+            target.clip=ClipSpan{first,end};
+            if (target.reveal.duration<2 && source.reveal.start==span.begin)
+                target.reveal.start=first;
+        } else if (target.video) {
+            target.clip=ClipSpan{first,end,span.offset+first-span.begin-delta};
+        } else {
+            auto &ref=target.instance;
+            const int origin=ref.origin()+delta;
+            ref.start=std::max(0,origin);
+            ref.preroll=std::max(0,-origin);
+            ref.inFrame=first;
+            ref.outFrame=end;
+        }
+    };
+    if (edit==ClipEdit::Split) {
+        if (auto warning=clipSplitWarning(doc,row,frame);!warning.isEmpty()) return reject(warning);
+        auto right=source;
+        right.id=next.nextId++;
+        right.name+=" · "+QString::number(frame+1);
+        assign(layer,span.begin,frame,0);
+        assign(right,frame,span.end,0);
+        next.layers.insert(row+1,std::move(right));
+        return {std::move(next),{},row+1,frame,{}};
+    }
+    const int delta=edit==ClipEdit::Move ? frame-span.begin : 0;
+    const int begin=edit==ClipEdit::LeftEdge ? frame : span.begin+delta;
+    const int end=edit==ClipEdit::RightEdge ? frame : span.end+delta;
+    if (begin==span.begin && end==span.end) return {};
+    if (end<=begin || end>MaxFrames || (edit!=ClipEdit::Move && (begin<timing->earliest || end>timing->latest)))
+        return reject("Keep at least one frame and stay within the source footage.");
+    if (delta) {
+        // The clip owns these tracks. Carry even interpolation keys outside
+        // the visible cut, preserving the pose at each translated frame.
+        Drawing shifted{1,begin,end};
+        auto &part=shifted.artwork.first();
+        part.motion=source.motion;
+        part.effects=source.effects;
+        part.title=source.title;
+        part.reveal=source.reveal;
+        if (!relocatePuppetKeys(shifted,span.begin,span.end))
+            return reject("A key or reveal would leave the timeline. Move the clip a shorter distance.");
+        layer.motion=std::move(part.motion);
+        layer.effects=std::move(part.effects);
+        layer.title=std::move(part.title);
+        layer.reveal=part.reveal;
+    }
+    assign(layer,begin,end,delta);
+    next.length=std::max(next.length,end);
+    return {std::move(next),{},row,edit==ClipEdit::RightEdge ? end-1 : begin,{}};
+}
+
 QVector<int> drawingTracks(const Scene &scene) {
     QVector<int> tracks;
     for (int i = 0; i < scene.layers.size(); ++i)
@@ -46,19 +155,25 @@ class DrawingKeys {
     };
     QHash<int,Origin> origins;
     QSet<int> rows;
+    bool moveMotion;
+    static bool hasArtworkTracks(const Drawing &pose) {
+        return std::any_of(pose.artwork.cbegin(),pose.artwork.cend(),
+                           [](const Artwork &art){return art.puppet.has_value() || art.animated() || art.special();});
+    }
 public:
+    explicit DrawingKeys(bool move):moveMotion(move) {}
     void include(const Document &doc,int row) {
         if (row<0 || rows.contains(row)) return;
         rows.insert(row);
         const auto &layer=doc.layers[row];
-        if (!layer.motion.keyed()) return;
+        const auto *motion=moveMotion && layer.motion.keyed() ? &layer.motion : nullptr;
         for (const auto &pose : layer.drawings)
-            origins.insert(pose.id,{&layer.motion,row,pose.begin,pose.end});
+            if (motion || hasArtworkTracks(pose)) origins.insert(pose.id,{motion,row,pose.begin,pose.end});
     }
     void copied(const DrawingBlock &block,int track,const Drawing &copy) {
         const auto motion=block.motions.constFind(track);
-        if (motion!=block.motions.cend())
-            origins.insert(copy.id,{&motion.value(),-1,copy.begin,copy.end});
+        const auto *source=moveMotion && motion!=block.motions.cend() ? &motion.value() : nullptr;
+        if (source || hasArtworkTracks(copy)) origins.insert(copy.id,{source,-1,copy.begin,copy.end});
     }
     void split(int id,int tailId,int offset) {
         // Magnetic insertion may cut a previously displaced hold several
@@ -78,11 +193,14 @@ public:
         };
         QVector<Transfer> changes;
         for (int row : rows) {
-            for (const auto &pose : std::as_const(next.layers)[row].drawings) {
+            for (auto &pose : next.layers[row].drawings) {
                 const auto source=origins.constFind(pose.id);
                 if (source==origins.cend()) continue;
                 const int delta=pose.begin-source->first;
                 if (source->row==row && !delta && pose.end==source->end) continue;
+                if (!relocatePuppetKeys(pose,source->first,source->end,stretch))
+                    return "Artwork keys would overlap or leave the timeline. Allow more frames.";
+                if (!source->motion) continue;
                 const int before=source->end-source->first, after=pose.end-pose.begin;
                 for (int c=0;c<ChannelCount;++c) {
                     const auto &keys=source->motion->tracks[c].keys;
@@ -197,7 +315,7 @@ TimingResult separate(Document next, int row, const Drawing &pose) {
     if (art.size() < 2) return fail("Choose a drawing with multiple artwork layers.");
     auto &parent = next.layers[row];
     if (next.layers.size() + art.size() + (parent.drawings.size() > 1) > MaxLayers)
-        return fail("Separating this drawing would exceed the 32-layer limit.");
+        return fail("Separating this drawing would exceed the 128-layer limit.");
     parent.drawings.removeAt(parent.indexAt(pose.begin));
     const int depth = parent.stack.depth + 1;
     parent.stack.group = true;
@@ -207,11 +325,24 @@ TimingResult separate(Document next, int row, const Drawing &pose) {
         Layer child{next.nextId++, piece.name, piece.visible, piece.locked, {},
                     piece.opacity, piece.alphaLocked || (protect && !piece.stack.group), piece.stack};
         child.stack.depth += depth;
-        if (!child.stack.group) {
+        if (child.stack.group) {
+            child.motion=piece.motion;
+            child.effects=piece.effects;
+        } else {
             Drawing exposed = next.blankDrawing(pose.begin, pose.end);
             auto &pixels = exposed.artwork.first();
-            pixels.name = piece.name;
-            pixels.pixels = piece.pixels;
+            // The drawing keeps its exact visible interval, including for
+            // a symbol or graphic whose source may play beyond this hold.
+            pixels=piece;
+            pixels.stack={};
+            pixels.visible=true;
+            pixels.locked=false;
+            pixels.opacity=1;
+            pixels.alphaLocked=false;
+            if (!piece.special()) {
+                child.motion=std::exchange(pixels.motion,Motion{});
+                child.effects=std::exchange(pixels.effects,Effects{});
+            }
             child.drawings.append(std::move(exposed));
         }
         children.append(std::move(child));
@@ -300,8 +431,8 @@ TimingResult retime(const Document &doc, const QSet<int> &ids, TimingEdit edit,
         return first + qRound(double(f - block.first) * (end - first) / block.span());
     };
 
-    DrawingKeys keys;
-    if (edit.moveKeys && kind!=E::Clear) {
+    DrawingKeys keys(edit.moveKeys);
+    if (kind!=E::Clear) {
         for (const auto &part : std::as_const(block.parts)) {
             if (!copies) keys.include(doc,tracks[part.track]);
             keys.include(doc,tracks.value(part.track+step,-1));
@@ -340,7 +471,7 @@ TimingResult retime(const Document &doc, const QSet<int> &ids, TimingEdit edit,
             if (stackLocked(doc.layers, row)) return fail(locked);
             if (copies && kind != E::Insert) {
                 pose.id = next.nextId++;
-                if (edit.moveKeys) keys.copied(block,track,pose);
+                keys.copied(block,track,pose);
             }
             const int oldBegin = pose.begin, oldEnd = pose.end;
             if (kind == E::Reverse) {
@@ -351,8 +482,7 @@ TimingResult retime(const Document &doc, const QSet<int> &ids, TimingEdit edit,
                 pose.end = scale(oldEnd);
             } else if (kind == E::Clear) {
                 for (auto &art : pose.artwork) {
-                    changed |= !art.pixels.tiles.isEmpty();
-                    art.pixels.tiles.clear();
+                    changed |= clearArtworkContent(art);
                 }
             } else {
                 pose.begin += shift;

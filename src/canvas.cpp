@@ -1,3 +1,4 @@
+#include "artwork_space.h"
 #include "canvas.h"
 #include "figure_paint.h"
 #include "brush_tip.h"
@@ -7,12 +8,13 @@
 #include "rig.h"
 #include "effect_preview.h"
 #include "path_erase.h"
+#include "vector_fill.h"
 #include <QtWidgets>
 #include <algorithm>
 #include <cmath>
 
 namespace cel {
-static Document unposed(Document doc);
+static Document unposed(Document doc,bool keepPuppet=false);
 namespace {
 QSpinBox *integerField(QFormLayout &form, const QString &label, int value, int maximum) {
     auto *box = new QSpinBox;
@@ -66,12 +68,65 @@ void Canvas::setMotionMode(bool enabled) {
     update();
 }
 
-void Canvas::cancelMotion() {
-    if (!handles.dragging()) return;
+bool Canvas::cancelMotion() {
+    if (!handles.dragging()) return false;
     handles.cancel();
     if (previewChanged) previewChanged();
     updateCursor();
     update();
+    return true;
+}
+
+bool Canvas::canRetryFill() const {
+    if (!lastFill || tool!=Tool::Fill || filling || playing || cameraPreview || motionInput() ||
+        !traceImage.isNull() || s.before.isEmpty() || !s.after.isEmpty() || !s.dirty()) return false;
+    const auto &f=*lastFill;
+    return s.version==f.revision && s.sequence==f.revision && s.before.constLast().version==f.previous &&
+        f.project==s.project.id && f.scene==s.project.doc.activeScene &&
+        f.target.row==s.target.row && f.target.art==s.target.art && f.target.frame==s.target.frame &&
+        f.mask==selection.mask.cacheKey() && s.blocked().isEmpty();
+}
+
+QPoint Canvas::lastFillPoint() const {
+    return lastFill ? artworkTransform().map(lastFill->seed) : QPoint{};
+}
+
+bool Canvas::previewFillRetry(const FillOptions &options) {
+    if (!canRetryFill()) {cancelFillRetry();return false;}
+    // Sample the pre-fill drawing even when the fill itself added a new cel.
+    // Each preview replaces the last one without stacking paint or history.
+    const auto &f=*lastFill;
+    auto original=s;
+    original.project.doc=s.before.constLast().doc;
+    auto sampling=original;
+    if (bypassEffects) sampling.project.doc=withoutEffects(sampling.project.doc);
+    if (restArtwork) sampling.project.doc=unposed(sampling.project.doc);
+    retryOptions=options;
+    fillPreview=previewFill(original,fillReference(sampling,options),f.seed,options,f.paint,selection.mask,f.linear);
+    update();
+    if (previewChanged) previewChanged();
+    return fillPreview.has_value();
+}
+
+bool Canvas::applyFillRetry() {
+    if (!canRetryFill() || !retryOptions || !fillPreview) return false;
+    const bool ok=s.commit(std::move(*fillPreview),s.target,{},lastFill->revision);
+    if (ok) {
+        fillOptions=*retryOptions;
+        lastFill->revision=s.version;
+    }
+    cancelFillRetry();
+    if (changed) changed();
+    return ok;
+}
+
+bool Canvas::cancelFillRetry() {
+    if (!retryOptions) return false;
+    retryOptions.reset();
+    fillPreview.reset();
+    update();
+    if (previewChanged) previewChanged();
+    return true;
 }
 
 bool Canvas::configureFill() {
@@ -109,9 +164,18 @@ bool Canvas::configureFill() {
     }
     form.addRow("Boundaries", source);
     auto *mode = new QComboBox;
-    mode->addItems({"Paint over", "Paint behind", "Erase"});
+    mode->addItems({"Paint over", "Paint behind", "Erase", "Automatic"});
     mode->setCurrentIndex(int(fillOptions.mode));
     form.addRow("Apply", mode);
+    auto *smart=new QCheckBox("Smart recolor");
+    auto *smooth=new QCheckBox("Anti-alias edges");
+    smart->setChecked(fillOptions.smartRecolor);
+    smooth->setChecked(fillOptions.antialias);
+    form.addRow(smart);form.addRow(smooth);
+    connect(mode,&QComboBox::currentIndexChanged,smart,[smart](int i){
+        smart->setEnabled(i==int(PaintMode::Front) || i==int(PaintMode::Automatic));
+    });
+    smart->setEnabled(fillOptions.mode==PaintMode::Front || fillOptions.mode==PaintMode::Automatic);
     auto *threshold = integerField(form, "Threshold", fillOptions.threshold, 255);
     threshold->setObjectName("fillSettingsThreshold");
     auto *gap = integerField(form, "Close gaps up to", fillOptions.closeGap, 16);
@@ -121,6 +185,8 @@ bool Canvas::configureFill() {
                         "Release to fill the active artwork. Esc cancels.")) return false;
     fillOptions = choices.at(source->currentIndex());
     fillOptions.mode = FillOptions::Mode(mode->currentIndex());
+    fillOptions.smartRecolor=smart->isChecked();
+    fillOptions.antialias=smooth->isChecked();
     fillOptions.threshold = threshold->value();
     fillOptions.closeGap = gap->value();
     fillOptions.expand = expand->value();
@@ -168,12 +234,14 @@ bool Canvas::configureSelection() {
 
 void Canvas::clearSelection() {
     finish();
+    lastRegion.reset();
     selection = {};
     update();
 }
 
 void Canvas::invertSelection() {
     finish();
+    lastRegion.reset();
     selection.invert(s.project.doc.size);
     update();
 }
@@ -198,6 +266,7 @@ bool Canvas::copyPixels(bool cut) {
 
 bool Canvas::clearSelectedPixels() {
     if (!hasSelection() || selectingPixels() || cameraPreview || playing || motion) return false;
+    if (s.graphicRow().vectorArt) return editVectorSelection({},true);
     // Reuse Cut's exact fractional coverage and history semantics without
     // replacing an existing clipboard item.
     const QScopedValueRollback<std::optional<PixelClip>> preserve(pixelClipboard);
@@ -214,8 +283,8 @@ bool Canvas::pastePixels(bool merge) {
     return false;
 }
 
-bool Canvas::commitPixelTransform(Document next, PixelSelection mapped) {
-    if (!s.commit(std::move(next),s.target,selection)) return false;
+bool Canvas::commitPixelTransform(Document next, PixelSelection mapped, std::optional<Selection> destination) {
+    if (!s.commit(std::move(next),destination.value_or(s.target),selection)) return false;
     selection=std::move(mapped);
     return true;
 }
@@ -270,11 +339,24 @@ QTransform Canvas::sceneTransform() const {
 }
 
 QTransform Canvas::artworkTransform() const {
-    const auto &doc = s.project.doc;
-    if (s.target.row>=0 && s.target.row<doc.layers.size() && s.row().camera)
-        return doc.cameraFrame(s.target.frame)*sceneTransform();
-    if (bypassEffects) return worldTransform(withoutEffects(doc),doc.size,s.target.row,s.target.frame)*sceneTransform();
-    return worldTransform(doc, doc.size, s.target.row, s.target.frame) * sceneTransform();
+    return artworkTransform(s.project.doc,s.target);
+}
+
+QTransform Canvas::artworkTransform(const Document &doc,Selection destination) const {
+    const auto [row,frame,art]=destination;
+    if (row<0 || row>=doc.layers.size()) return sceneTransform();
+    if (doc.layers.at(row).camera) return doc.cameraFrame(frame)*sceneTransform();
+    auto view=worldTransform(bypassEffects ? withoutEffects(doc) : doc,doc.size,row,frame)*sceneTransform();
+    const auto *d=layerFrame(doc,row,frame)==frame ? doc.layers.at(row).at(frame) : nullptr;
+    if (d && art>=0 && art<d->artwork.size()) {
+        if (bypassEffects) {
+            QTransform local;
+            for (int i=art;i>=0;i=stackParent(d->artwork,i))
+                local*=d->artwork[i].motion.matrix(doc.size,frame);
+            view=local*view;
+        } else view=artworkSpace(doc,row,*d,art,frame,frame)*view;
+    }
+    return view;
 }
 
 static double timelineOpacity(const Document &doc, int row, int frame) {
@@ -289,8 +371,151 @@ static double timelineOpacity(const Document &doc, int row, int frame) {
     return opacity;
 }
 
-bool Canvas::canEditPixels(QPointF point) const {
+namespace {
+bool visibleArtwork(const Drawing &drawing,int art,int frame) {
+    const auto &stack=drawing.artwork;
+    if (stack.at(art).stack.group || !stackVisible(stack,art)) return false;
+    for (int i=art;i>=0;i=stackParent(stack,i)) {
+        const auto &part=stack.at(i);
+        if (part.opacity<=0 || part.motion.value(Opacity,frame)<=0) return false;
+    }
+    return true;
+}
+}
+
+// Collect targets only on a magnet-enabled move press. Keep ordinary
+// translated paint on MotionHandles' cached, sparse tile path. If a stack
+// changes the silhouette, sample it through the same compositor as playback.
+QVector<QRectF> Canvas::alignmentTargets() const {
+    const auto doc=bypassEffects ? withoutEffects(s.project.doc) : s.project.doc;
+    QVector<QRectF> targets{QRectF({},doc.size)};
+    if (doc.expanded()) targets.append(doc.aperture());
+    const int frame=s.target.frame,selected=s.target.row;
+    const auto &rows=doc.layers;
+    const auto append=[&](QRectF bounds) {
+        if (!bounds.isEmpty()) targets.append(bounds);
+    };
+    const auto filtered=[](const Layer &row) {
+        return row.stack.clipped || row.mesh || row.skeleton || !row.effects.isEmpty();
+    };
+    for (int i=0;i<rows.size();++i) {
+        const auto &row=rows.at(i);
+        const int end=stackEnd(rows,i);
+        if ((i==selected && row.stack.group) || row.stack.mask!=Mask::Show ||
+            !stackVisible(rows,i) || timelineOpacity(doc,i,frame)<=0) {
+            i=end-1;
+            continue;
+        }
+        if (row.camera || row.transformOnly) continue;
+        if (row.stack.group) {
+            // Filters and masks on a group can create or remove edges across
+            // several children. Do not retain their original, invisible edges.
+            if (!(i<selected && selected<end) && (filtered(row) || row.stack.collapsed)) {
+                append(renderedLayerBounds(doc,i,frame));
+                i=end-1;
+            }
+            continue;
+        }
+        const auto local=layerFrame(doc,i,frame);
+        if (local<0) continue;
+        const auto world=worldTransform(doc,doc.size,i,frame);
+        if (!world.isInvertible()) continue;
+        bool render=world.type()>QTransform::TxTranslate || std::floor(world.dx())!=world.dx() ||
+            std::floor(world.dy())!=world.dy() || rigOwner(doc,i)>=0;
+        for (int a=i;a>=0;a=stackParent(rows,a)) render|=filtered(rows.at(a));
+        const auto *drawing=row.at(local);
+        if (!drawing || (render && i!=selected)) {
+            if (i!=selected) append(renderedLayerBounds(doc,i,frame));
+            continue;
+        }
+        const auto &art=drawing->artwork;
+        for (int j=0;j<art.size();++j) {
+            const auto &part=art.at(j);
+            const int artEnd=stackEnd(art,j);
+            if ((i==selected && j==s.target.art) || part.stack.mask!=Mask::Show || !stackVisible(art,j)) {
+                j=artEnd-1;
+                continue;
+            }
+            const bool selectedInside=i==selected && j<s.target.art && s.target.art<artEnd;
+            if (part.stack.group && !selectedInside && (part.stack.collapsed || part.animated() || part.stack.clipped)) {
+                append(renderedLayerBounds(doc,i,frame,j));
+                j=artEnd-1;
+                continue;
+            }
+            if (!visibleArtwork(*drawing,j,local)) continue;
+            bool sample=render || part.special() || part.puppet.has_value();
+            for (int a=j;a>=0;a=stackParent(art,a))
+                sample|=art.at(a).animated() || art.at(a).stack.clipped;
+            if (sample) append(renderedLayerBounds(doc,i,frame,j));
+            else append(world.mapRect(QRectF(handles.ink(part.pixels))).intersected(QRectF({},doc.size)));
+        }
+    }
+    return targets;
+}
+
+// Use the actual alpha under the cursor so holes in a large foreground
+// drawing still expose a smaller sibling below it. A nested group needs
+// one more double-click to descend into the group's children.
+int Canvas::motionChildAt(QPointF screen) const {
+    if (!s.row().stack.group || !sceneTransform().isInvertible()) return -1;
+    const auto doc=bypassEffects ? withoutEffects(s.project.doc) : s.project.doc;
+    const int parent=s.target.row,frame=s.target.frame;
+    const auto &rows=doc.layers;
+    const auto stage=sceneTransform().inverted().map(screen);
+    for (int i=parent+1,end=stackEnd(rows,parent);i<end;++i) {
+        const auto &row=rows.at(i);
+        if (row.stack.group || row.camera || row.transformOnly || !stackVisible(rows,i) ||
+            timelineOpacity(doc,i,frame)<=0) continue;
+        const int local=layerFrame(doc,i,frame);
+        if (local<0 || (row.clip && !row.clip->contains(local))) continue;
+        if (const auto *source=doc.symbol(row.instance.source);
+            source && source->video && symbolFrame(*source,row.instance,local,doc.fps)<0) continue;
+        const auto world=worldTransform(doc,doc.size,i,frame);
+        if (!world.isInvertible()) continue;
+        const auto at=world.inverted().map(stage);
+        bool hit=false;
+        if (const auto *drawing=row.at(local)) {
+            for (int j=0;j<drawing->artwork.size();++j) {
+                if (!visibleArtwork(*drawing,j,local)) continue;
+                const auto &art=drawing->artwork.at(j);
+                const auto transform=art.transform(doc.size,local,doc.fps);
+                if (!transform.isInvertible()) continue;
+                const auto p=transform.inverted().map(at);
+                const auto &surface=art.pixels;
+                if (!QRectF({},surface.size).contains(p) || surface.edge<=0) continue;
+                const QPoint pixel(qFloor(p.x()),qFloor(p.y()));
+                const int key=pixel.x()/surface.edge+pixel.y()/surface.edge*
+                    ((surface.size.width()+surface.edge-1)/surface.edge);
+                const auto tile=surface.tiles.constFind(key);
+                if (tile==surface.tiles.cend()) continue;
+                const auto offset=pixel-surface.tileRect(key).topLeft();
+                if (tile->rect().contains(offset) && qAlpha(tile->pixel(offset))) {hit=true;break;}
+            }
+        } else if (row.graphic()) {
+            QImage sample(1,1,QImage::Format_ARGB32_Premultiplied);
+            sample.fill(0);
+            QPainter p(&sample);p.translate(.5-at.x(),.5-at.y());
+            if (row.vectorArt) drawVector(p,row.vectorAt(local),row.reveal.at(local),local);
+            else drawTitle(p,*row.title,row.reveal.at(local),local);
+            p.end();
+            hit=qAlpha(sample.pixel(0,0))>0;
+        } else if (!row.instance.source.isEmpty()) hit=symbolBounds(doc,i,frame).contains(at);
+        if (hit) {
+            int child=i;
+            while (child>parent && rows.at(child).stack.depth>rows.at(parent).stack.depth+1) --child;
+            return child>parent ? child : -1;
+        }
+    }
+    return -1;
+}
+
+bool Canvas::canEditPixels(QPointF point,bool editingPuppet) const {
     if (readOnlyPreview()) return false;
+    if (!editingPuppet && !restArtwork && s.artwork() && s.artwork()->puppet) {
+        QToolTip::showText(mapToGlobal(point.toPoint()),
+                           "Use Puppet Warp to pose the pins or Rig → Edit rest artwork to paint the source.");
+        return false;
+    }
     if (!restArtwork && (s.row().mesh ||
         (s.row().binding.mode!=BindMode::Off && rigOwner(s.project.doc,s.target.row)>=0))) {
         QToolTip::showText(mapToGlobal(point.toPoint()),
@@ -330,6 +555,7 @@ void Canvas::restoreView(const View &view) {
 
 void Canvas::notifyView() {
     if (adjustment) positionShapeBar();
+    if (editingSelection() || polygonActive()) positionSelectionBar();
     updateCursor();
     update();
     if (viewChanged) viewChanged();
@@ -342,6 +568,7 @@ void Canvas::resizeEvent(QResizeEvent *event) {
 
 bool Canvas::acceptsNavigation() const {
     return !playing && !cameraPreview && onions.flipFrame<0 && traceImage.isNull() &&
+           (!selectionEdit || selectionEdit->handle<0) &&
            !panning && !pendingStroke && !figureActive() && !selecting && !filling && !picker.active() &&
            !inspecting && !effectDrag && !rulerDrag && !handles.dragging() &&
            (adjustment ? !adjustment->dragging() : !tracing);
@@ -433,6 +660,7 @@ void Canvas::wheelEvent(QWheelEvent *event) {
 
 void Canvas::updateCursor() {
     if (readOnlyPreview()) {setCursor(Qt::ArrowCursor);return;}
+    if (navigationHand) {setCursor(panning?Qt::ClosedHandCursor:Qt::OpenHandCursor);return;}
     if (sampleReceiver && !panning) {setCursor(Qt::CrossCursor);return;}
     if (!drawingWithDrawer && inspector && !inspector->allowsDrawing() && !panning) {
         setCursor(inspector->cursorAt(mapFromGlobal(QCursor::pos()),sceneTransform()));
@@ -459,7 +687,7 @@ void Canvas::updateCursor() {
     const auto map = artworkTransform();
     const QTransform linear(map.m11(),map.m12(),map.m21(),map.m22(),0.,0.);
     QPainterPath tip;
-    const bool flat=brush.tip==rectangleTip() && !s.project.doc.layers.isEmpty() && !s.row().vectorArt;
+    const bool flat=brush.tip==rectangleTip() && !s.project.doc.layers.isEmpty() && !s.graphicRow().vectorArt;
     if (flat) {
         const auto extent=tipExtent(brushSize(),double(brush.tip.width())/brush.tip.height(),brush.dynamics);
         tip.addRect(-extent.width()/2.,-extent.height()/2.,extent.width(),extent.height());
@@ -490,9 +718,12 @@ void Canvas::updateCursor() {
 // per stroke. Zoom, viewport flips and parent transforms stay out of the trace.
 QVector<QTransform> Canvas::drawingCopies() const {
     const auto doc=bypassEffects ? withoutEffects(s.project.doc) : s.project.doc;
+    if (symmetryPaused) return {QTransform{}};
     auto copies=symmetryTransforms(symmetry,doc.size);
     if (copies.size()>1) {
-        const auto world=worldTransform(doc,doc.size,s.target.row,s.target.frame);
+        auto world=worldTransform(doc,doc.size,s.target.row,s.target.frame);
+        if (const auto *drawing=doc.layers.at(s.target.row).at(s.target.frame))
+            world=artworkSpace(doc,s.target.row,*drawing,s.target.art,s.target.frame,s.target.frame)*world;
         bool ok=false;
         const auto local=world.inverted(&ok);
         if (!ok) return {QTransform{}};
@@ -530,7 +761,8 @@ QRect stampCopies(Surface &surface,const Stroke &stroke,const QVector<QTransform
 }
 namespace {
 EraseResult eraseLayer(Layer &layer,const Stroke &stroke,bool whole,int frame,QString &error) {
-    if (layer.morph.isEmpty()) return erasePaths(*layer.vectorArt,stroke,whole);
+    if (layer.morph.isEmpty() && std::none_of(layer.vectorArt->shapes.cbegin(),layer.vectorArt->shapes.cend(),
+        [](const VectorShape &s){return !s.hiddenSegments.isEmpty();})) return erasePaths(*layer.vectorArt,stroke,whole);
     // Work on the displayed pose for hit testing. A cut on a static path
     // may renumber its neighbors, so carry their tracks to the new indices.
     const auto posed=layer.vectorAt(frame);
@@ -540,12 +772,24 @@ EraseResult eraseLayer(Layer &layer,const Stroke &stroke,bool whole,int frame,QS
     for (int i=0;i<posed.shapes.size();++i) {
         auto it=layer.morph.lowerBound({i,0});
         const bool animated=it!=layer.morph.end() && it.key().first==i;
+        auto original=layer.vectorArt->shapes.at(i);
+        const bool masked=!whole && (animated || !original.hiddenSegments.isEmpty()) &&
+            original.width>0 && (original.strokeGradient || original.stroke.alpha());
+        if (masked) {
+            const auto result=cutAnimatedStroke(original,posed.shapes.at(i).path,stroke);
+            if (result==EraseResult::TooComplex) return result;
+            changed|=result==EraseResult::Changed;
+            for (;it!=layer.morph.end() && it.key().first==i;++it)
+                keys.insert({int(output.shapes.size()),it.key().second},it.value());
+            output.shapes.append(std::move(original));
+            continue;
+        }
         VectorArt single{{posed.shapes[i]}};
         const auto result=erasePaths(single,stroke,whole);
         if (result==EraseResult::TooComplex) return result;
         if (result==EraseResult::Changed) {
             if (animated && !whole) {
-                error="This path has point keys. Use Morph → Freeze at this frame before cutting it.";
+                error="This animated fill has no outline. Choose a stroked path to make a reversible cut.";
                 return EraseResult::Unchanged;
             }
             output.shapes+=single.shapes;
@@ -573,36 +817,132 @@ static VectorShape assistedVector(const Stroke &stroke,bool pressure,const QTran
     return shape;
 }
 
+bool Canvas::vectorPressure() const {
+    return s.trace.brush.target==InkTarget::VectorShape ||
+        (s.trace.brush.target==InkTarget::Automatic && pressureShape && tablet);
+}
+// A live preview must keep the owning drawing intact so that sibling
+// artwork, group effects and masks still render while a path is moving.
+template<class Edit>
+static bool editDraftPaths(const Session &s,Document &draft,Edit edit) {
+    if (!s.graphicChild()) return edit(draft.layers[s.target.row]);
+    auto &art=s.propertyArt(draft);
+    auto projected=artworkLayer(art);
+    if (!edit(projected)) return false;
+    setGraphic(art,projected);
+    return true;
+}
+
+static bool movePaths(const Session &s,Document &draft,const QPainterPath &outline,QPointF delta,bool pointsOnly,bool remove) {
+    return editDraftPaths(s,draft,[&](Layer &row){
+        if (row.morph.isEmpty()) return shiftRegion(*row.vectorArt,outline,delta,pointsOnly,remove);
+        return pointsOnly && !remove && moveAnimatedPoints(row,outline,delta,s.sourceFrame(),s.graphicChild()?s.drawing()->begin:0);
+    });
+}
+
+void Canvas::previewPush(const Stroke &stroke,bool reset) {
+    if (reset || !shapePreview) shapePreview=s.project.doc;
+    Stroke segment=stroke;
+    if (!reset && segment.points.size()>2) segment.points=stroke.points.last(2);
+    editDraftPaths(s,*shapePreview,[&](Layer &row){
+        bool moved=false;
+        for (const auto &matrix:std::as_const(copies))
+            moved|=pushAnimatedPoints(row,mappedStroke(segment,matrix),s.sourceFrame(),
+                                      s.graphicChild()?s.drawing()->begin:0,selection.mask);
+        return moved;
+    });
+}
+
+bool Canvas::restoreVectorCuts(int index) {
+    if (!acceptsExternalEdit() || !s.graphicRow().vectorArt || !s.atSource() ||
+        s.targetLocked() || !s.graphicVisible() || !canEditPixels(rect().center())) return false;
+    auto draft=s.project.doc;
+    if (!editDraftPaths(s,draft,[&](Layer &layer){
+            auto &shapes=layer.vectorArt->shapes;
+            if (index<0 || index>=shapes.size() || shapes.at(index).hiddenSegments.isEmpty()) return false;
+            shapes[index].hiddenSegments.clear();
+            return true;
+        }) || !s.commit(std::move(draft),s.target)) return false;
+    update();
+    if (changed) changed();
+    return true;
+}
+
+bool Canvas::previewVectorCut() {
+    if (!s.graphicRow().vectorArt || !s.graphicRow().morph.isEmpty() || selection.outline.isEmpty() ||
+        !s.atSource() || s.targetLocked() || !s.graphicVisible()) return false;
+    auto doc=s.project.doc;
+    if (!movePaths(s,doc,selection.outline,{},false,true)) return false;
+    previewInspector(&doc);
+    return true;
+}
+
+bool Canvas::editVectorSelection(QPointF delta,bool remove) {
+    if (!s.graphicRow().vectorArt || selection.outline.isEmpty() || !s.atSource() ||
+        s.targetLocked() || !s.graphicVisible() || !canEditPixels(rect().center())) return false;
+    auto doc=s.project.doc;
+    if (!movePaths(s,doc,selection.outline,delta,selectVectorPoints,remove)) return false;
+    QString error;
+    if (!fitsStorage(doc,error)) {QToolTip::showText(mapToGlobal(rect().center()),error,this);return false;}
+    PixelSelection mapped;
+    if (!remove) mapped.apply(doc.size,selection.outline.translated(delta),SelectionOptions::Operation::Replace,0);
+    return commitPixelTransform(std::move(doc),std::move(mapped));
+}
+
 void Canvas::finishVector(const QPainterPath &exact) {
     if (!vectorDrawing) return;
     vectorDrawing=tracing=false;
-    auto next=s.project.doc;
+    auto next=s.graphicDraft();
     auto &row=next.layers[s.target.row];
     if (!row.vectorArt || s.trace.points.isEmpty()) return;
     QString error;
     bool edited=false;
+    if (tool==Tool::Smudge && !s.trace.erase) {
+        if (!shapePreview) previewPush(s.trace,true);
+        const auto &preview=s.graphicChild()?artworkLayer(s.propertyArt(*shapePreview)):shapePreview->layers.at(s.target.row);
+        if (preview.vectorArt && (preview.vectorArt!=row.vectorArt || preview.morph!=row.morph) &&
+            validVector(*preview.vectorArt) && validMorph(*preview.vectorArt,preview.morph)) {
+            if (fitsStorage(*shapePreview,error)) s.commit(std::move(*shapePreview),s.target);
+        }
+        shapePreview.reset();
+        if (!error.isEmpty()) QToolTip::showText(mapToGlobal(rect().center()),error,this);
+        update();changed();return;
+    }
     const int before=row.vectorArt->shapes.size();
     for (const auto &matrix : std::as_const(copies)) {
         const auto stroke=mappedStroke(s.trace,matrix);
         if (s.trace.erase) {
-            const auto result=eraseLayer(row,stroke,wholePathEraser,s.sourceFrame(),error);
+            // Keep the original segment indices for Restore cuts, even if
+            // the artist has not added the first morph key yet.
+            const auto result=trimEraser ? trimAnimatedPaths(row,stroke,s.sourceFrame()) :
+                eraseLayer(row,stroke,wholePathEraser,s.sourceFrame(),error);
             if (result==EraseResult::TooComplex) error="The cut would create too many points. Try a shorter stroke.";
             if (!error.isEmpty()) break;
             edited |= result==EraseResult::Changed;
         } else {
-            auto path=assistedVector(s.trace,pressureShape && tablet,matrix,exact);
+            auto path=assistedVector(s.trace,vectorPressure(),matrix,exact);
+            if (brush.autoFill && path.width>0 && !path.path.isEmpty() &&
+                QLineF(path.path.elementAt(0),path.path.currentPosition()).length()<=std::max(2.,path.width)) {
+                path.path.closeSubpath();
+                path.fill=stroke.color;
+            }
             auto &shapes=row.vectorArt->shapes;
             if (std::find(shapes.cbegin()+before,shapes.cend(),path)==shapes.cend())
                 shapes.append(std::move(path));
             edited=true;
         }
     }
+    if (edited && !s.trace.erase && s.trace.brush.behind && before>0 && row.morph.isEmpty()) {
+        auto &shapes=row.vectorArt->shapes;
+        std::rotate(shapes.begin(),shapes.begin()+before,shapes.end());
+    }
     if (!edited && error.isEmpty()) {update();return;}
     if (!row.vectorArt->shapes.isEmpty() && !validVector(*row.vectorArt)) {
         error="This stroke exceeds the path limit. Draw a shorter stroke or add another layer.";
     }
-    if (error.isEmpty() && fitsStorage(next,error)) {
-        if (!s.commit(std::move(next),s.target)) error="Cannot apply this stroke.";
+    if (error.isEmpty()) {
+        auto doc=s.restoreGraphic(std::move(next));
+        if (fitsStorage(doc,error) && !s.commit(std::move(doc),s.target)) error="Cannot apply this stroke.";
     }
     if (!error.isEmpty()) QToolTip::showText(mapToGlobal(rect().center()),error,this);
     update();
@@ -610,7 +950,7 @@ void Canvas::finishVector(const QPainterPath &exact) {
 }
 
 void Canvas::armShape(QPointF screen,bool start,bool stop) {
-    if (stop || !shapeAssist || strokeRuler || curvedGuideStroke() || s.trace.erase) {
+    if (stop || !shapeAssist || strokeRuler || curvedGuideStroke()) {
         shapeTimer.stop();
         priorInk.reset();
         return;
@@ -625,7 +965,8 @@ void Canvas::armShape(QPointF screen,bool start,bool stop) {
 }
 bool Canvas::recognizeNow() {
     shapeTimer.stop();
-    if (!shapeAssist || strokeRuler || curvedGuideStroke() || !tracing || adjustment || s.trace.erase || tool!=Tool::Pen ||
+    if (!shapeAssist || strokeRuler || curvedGuideStroke() || !tracing || adjustment ||
+        (tool!=Tool::Pen && tool!=Tool::Eraser && tool!=Tool::Smudge) ||
         (!vectorDrawing && !priorInk) || s.trace.points.size()<2) return false;
     QPolygonF input;
     input.reserve(s.trace.points.size());
@@ -646,6 +987,7 @@ bool Canvas::recognizeNow() {
 void Canvas::updateShape() {
     fitted=adjustment->trace(s.trace);
     shapePreview.reset();
+    if (vectorDrawing && tool==Tool::Smudge && !s.trace.erase) previewPush(fitted,true);
     if (!vectorDrawing) {
         // The original stroke and its checkpoint stay untouched throughout
         // the adjustment. Rebuild from the pre-stroke ink, with the same
@@ -666,6 +1008,12 @@ void Canvas::updateShape() {
             stampCopies(surface,stroke,copies,selection.mask,locked,distance,states);
             if (stroke.points.size()>1)
                 distance+=QLineF(stroke.points.at(stroke.points.size()-2).position,point.position).length();
+        }
+        if (stroke.brush.autoFill && !stroke.erase && stroke.points.size()>=4 &&
+            QLineF(stroke.points.first().position,stroke.points.last().position).length()<=std::max(2.,stroke.width)) {
+            VectorShape shape;
+            shape.path=adjustment->path();shape.path.closeSubpath();shape.fill=stroke.color;shape.width=0;
+            paintFigure(surface,shape,stroke,copies,selection.mask,locked);
         }
         shapePreview=s.project.doc;
         auto &row=shapePreview->layers[s.target.row];
@@ -717,7 +1065,7 @@ void Canvas::restoreFreehand() {endShape(false);}
 void Canvas::endShape(bool apply) {
     if (!adjustment) return;
     auto exact=apply ? adjustment->path() : QPainterPath{};
-    if (apply && shapePreview) {
+    if (apply && shapePreview && !vectorDrawing) {
         const auto &row=shapePreview->layers.at(s.target.row);
         const auto &surface=row.at(s.target.frame)->artwork.at(s.target.art).pixels;
         // An adjustment entirely outside a selection must not erase a
@@ -817,11 +1165,14 @@ bool Canvas::inspectPointer(bool start,bool end,bool pen,QPointF point,Qt::Keybo
 }
 
 void Canvas::finish() {
+    if (visiblePickOffer) visiblePickOffer->hide();
+    cancelFillRetry();
     cancelFigure();
     if (inspecting || sampleReceiver) cancelInspectorGesture();
     cancelEffectDrag();
     cancelRulerDrag();
     strokeRuler.reset();
+    freeStroke=false;
     shapeTimer.stop();
     if (adjustment) applyShape();
     priorInk.reset();
@@ -847,6 +1198,10 @@ void Canvas::finish() {
 }
 
 bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::KeyboardModifiers modifiers) {
+    if (editingSelection()) {
+        regionGesture(start,stop,pen,point,modifiers);
+        return true;
+    }
     if (tool==Tool::Figure) {
         figureEvent(start,stop,pen,point,modifiers);
         return true;
@@ -854,6 +1209,35 @@ bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::Keyboar
     if (tool != Tool::Select && tool != Tool::Fill) return false;
     if (start && !canEditPixels(point)) return true;
     if (tool==Tool::Select) {
+        if (start && s.graphicRow().vectorArt && hasSelection() && !polygonActive() && !modifiers &&
+            selection.outline.contains(artworkTransform().inverted().map(point))) {
+            prepare();
+            if (!selectVectorPoints && !s.graphicRow().morph.isEmpty()) {
+                QToolTip::showText(mapToGlobal(point.toPoint()),"Choose Lasso vector points to move this pose and keep the animation.",this);
+                return true;
+            }
+            if (!s.atSource() || s.targetLocked() || !s.graphicVisible()) {
+                QToolTip::showText(mapToGlobal(point.toPoint()),"Choose a visible, unlocked vector source.",this);
+                return true;
+            }
+            tablet=pen;
+            movingVectors=selecting=true;
+            dragStart=artworkTransform().inverted().map(point);
+            return true;
+        }
+        if (movingVectors && tablet==pen) {
+            const auto delta=artworkTransform().inverted().map(point)-dragStart;
+            if (stop) {
+                cancelSelectionGesture();
+                editVectorSelection(delta);
+                changed();
+            } else {
+                shapePreview=s.project.doc;
+                movePaths(s,*shapePreview,selection.outline,delta,selectVectorPoints,false);
+            }
+            update();
+            return true;
+        }
         if (selectionOptions.shape==SelectionOptions::Shape::Polygon) {
             if (start) polygonPoint(point,false,modifiers);
             else if (polygonActive()) {polygonHover=point; update();}
@@ -863,28 +1247,56 @@ bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::Keyboar
         }
         return true;
     }
-    if (s.row().vectorArt) {
-        if (!start || !s.atSource() || stackLocked(s.project.doc.layers,s.target.row) ||
-            !stackVisible(s.project.doc.layers,s.target.row) || s.row().reveal.at(s.sourceFrame())<=0) return true;
+    if (s.graphicRow().vectorArt) {
+        if (!start || !s.atSource() || s.targetLocked() ||
+            !s.graphicVisible() || s.graphicRow().reveal.at(s.sourceFrame())<=0) return true;
         prepare();
-        auto next=s.project.doc;
+        auto next=s.graphicDraft();
         auto &layer=next.layers[s.target.row];
         auto art=layer.vectorAt(s.sourceFrame());
         auto fill=color;
         fill.setAlphaF(fill.alphaF()*strength/100.);
-        if (fillPathAt(art,artworkTransform().inverted().map(point),fill)) {
-            for (int i=0;i<art.shapes.size();++i) {
-                auto &shape=layer.vectorArt->shapes[i];
-                shape.fill=art.shapes.at(i).fill;
-                shape.gradient=art.shapes.at(i).gradient;
-            }
-            if (s.commit(std::move(next),s.target)) changed();
+        const auto at=artworkTransform().inverted().map(point);
+        vectorGaps.clear();
+        ++vectorGapGeneration;
+        update();
+        const bool connected=layer.morph.isEmpty() && recolorConnected && cel::recolorConnected(art,at,fill);
+        // A line on another layer can divide a closed shape on this one.
+        // In multi-layer mode prefer that smaller face over the entire path.
+        const bool regions=!connected && layer.morph.isEmpty() && vectorRegions;
+        const auto network=[&] {
+            return fillVectorNetwork(s,art,at,fill,mergeRegions,vectorAllLayers,vectorCloseGap,vectorGaps);
+        };
+        const bool closed=!connected && !(regions && vectorAllLayers) && fillPathAt(art,at,fill);
+        if (connected || closed || (regions && network())) {
+            if (!layer.morph.isEmpty()) {
+                // Keep base geometry and keys when recoloring a posed path.
+                for (int i=0;i<art.shapes.size();++i) {
+                    auto &shape=layer.vectorArt->shapes[i];
+                    shape.fill=art.shapes.at(i).fill;
+                    shape.gradient=art.shapes.at(i).gradient;
+                }
+            } else layer.vectorArt=std::move(art);
+            QString error;
+            auto doc=s.restoreGraphic(std::move(next));
+            if (fitsStorage(doc,error) && s.commit(std::move(doc),s.target)) changed();
+            else if (!error.isEmpty()) QToolTip::showText(mapToGlobal(point.toPoint()),error,this);
+        } else if (!vectorGaps.isEmpty()) {
+            setProperty("openPathFrame",s.target.frame+1);
+            setProperty("openPathLayer",s.row().id);
+            setProperty("openPathGraphic",s.graphicRow().id);
+            QTimer::singleShot(2500,this,[this,generation=vectorGapGeneration]{
+                if (generation==vectorGapGeneration) {vectorGaps.clear();update();}
+            });
+            update();
         }
         return true;
     }
     const auto scene = artworkTransform().inverted().map(point);
     if (start) {
         if (filling) return true;
+        cancelFillRetry();
+        lastFill.reset();
         const QRectF paper({}, s.project.doc.size);
         if (!paper.contains(scene) || !paper.contains(sceneTransform().inverted().map(point))) return true;
         seed = {qFloor(scene.x()), qFloor(scene.y())};
@@ -916,7 +1328,12 @@ bool Canvas::gesture(bool start, bool stop, bool pen, QPointF point, Qt::Keyboar
         }
         if (stop) {
             fillOptions.threshold = previewThreshold;
-            if (fillPreview) s.commit(std::move(*fillPreview), s.target);
+            const auto prior=s.version;
+            auto paint=color;
+            paint.setAlphaF(paint.alphaF()*strength/100.);
+            if (fillPreview && s.commit(std::move(*fillPreview), s.target))
+                lastFill=FillStamp{s.project.id,s.project.doc.activeScene,s.target,s.version,prior,
+                                   selection.mask.cacheKey(),seed,paint,linearBlend};
         }
     } else return true;
     if (stop) finish();
@@ -974,14 +1391,24 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         // A constrained stroke may start outside the selection and enter it
         // later. Delay its checkpoint until the first actual pixel change.
         guideAxis=-1;
-        vectorDrawing=s.row().vectorArt.has_value();
-        if (vectorDrawing && (!s.atSource() || stackLocked(s.project.doc.layers,s.target.row) ||
-            !stackVisible(s.project.doc.layers,s.target.row) || s.row().reveal.at(s.sourceFrame())<=0)) {
+        vectorDrawing=s.graphicRow().vectorArt.has_value();
+        if (vectorDrawing && (!s.atSource() || s.targetLocked() ||
+            !s.graphicVisible() || s.graphicRow().reveal.at(s.sourceFrame())<=0)) {
             vectorDrawing=false;
             QToolTip::showText(mapToGlobal(pt.toPoint()),"Choose a visible, unlocked source frame to draw paths.",this);
             return;
         }
-        pendingStroke = !vectorDrawing && (hasSelection() || brush.active() || (locked && !erase));
+        const bool smearing=tool==Tool::Smudge && !erase;
+        const bool overrideOutput=tool==Tool::Pen && !erase && nextStroke.has_value();
+        const auto &output=overrideOutput ? *nextStroke : brush;
+        if (tool==Tool::Pen && !erase && output.target!=InkTarget::Automatic &&
+            (output.target==InkTarget::Pixel)==vectorDrawing) {
+            vectorDrawing=false;
+            QToolTip::showText(mapToGlobal(pt.toPoint()),output.target==InkTarget::Pixel ?
+                "Choose pixel artwork for this brush." : "Choose a vector layer for this brush.",this);
+            return;
+        }
+        pendingStroke = !vectorDrawing && (smearing || hasSelection() || output.active() || (locked && !erase));
         if (!vectorDrawing && (!s.blocked().isEmpty() || (!pendingStroke && !s.startStroke()))) {
             pendingStroke = false;
             changed();
@@ -991,29 +1418,37 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         snapOrigin=view.inverted().map(pt);
         const double tolerance=12./std::max(.00001,std::hypot(view.m11(),view.m12()));
         const auto &rulers=s.project.doc.rulers;
-        const int snap=snapRuler(rulers,snapOrigin,tolerance);
+        freeStroke=std::exchange(freehandOnce,false);
+        if (!freeStroke && curvedGuideStroke() && lensLock>=0 && lensLock<3) {
+            const auto size=s.project.doc.size;
+            const auto center=QPointF(guide.origin.x()*size.width(),guide.origin.y()*size.height());
+            if (lensLock!=2 || QLineF(center,snapOrigin).length()>.001) guideAxis=lensLock;
+        }
+        const int snap=freeStroke?-1:snapRuler(rulers,snapOrigin,tolerance);
         strokeRuler.reset();
         if (snap>=0) strokeRuler=rulers.at(snap);
         priorInk.reset();
-        if (shapeAssist && !strokeRuler && !curvedGuideStroke() && !erase && !vectorDrawing)
+        if (shapeAssist && !strokeRuler && !curvedGuideStroke() && !vectorDrawing)
             priorInk=s.artwork() ? s.artwork()->pixels : Surface{TileEdge,{},s.project.doc.size};
         copies=drawingCopies();
         tracing = !pendingStroke;
         tablet = pen;
-        QColor paint = color;
+        QColor paint = smearing ? QColor(Qt::white) : color;
         paint.setAlphaF(paint.alphaF()*strength / 100.);
         s.trace = Stroke{{}, paint, double(erase ? eraserSize : penSize), erase,
                          pen ? (eraser ? "eraser" : "pen") : "mouse"};
         brushDistance=0;
         wetUnderlay.reset();
         dabStates.clear();
-        if (!vectorDrawing && brush.active()) {
-            s.trace.brush=brush;
+        if (vectorDrawing) s.trace.brush=output;
+        if (!vectorDrawing && (output.active() || smearing)) {
+            auto &active=s.trace.brush;
+            active=smearing ? output.smudger() : output;
             // Mirrored wet trails carry independent pigment from the same
             // original layer. Dry and dual stamps share stroke coverage
             // across symmetry arms, including where the copies overlap.
-            dabStates.resize(brush.wetActive() && !erase ? std::max<qsizetype>(1,copies.size()) : 1);
-            if (brush.wetActive() && !erase && s.artwork()) {
+            dabStates.resize(active.wetActive() && !erase ? std::max<qsizetype>(1,copies.size()) : 1);
+            if (active.wetActive() && !erase && s.artwork()) {
                 wetUnderlay=s.artwork()->pixels;
                 for (auto &state:dabStates) state.pickup=wetUnderlay->tiles;
             }
@@ -1021,6 +1456,7 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
             s.trace.secondary.setAlphaF(secondary.alphaF()*strength/100.);
             s.trace.variant=brushSequence++;
         }
+        if (overrideOutput) nextStroke.reset();
         s.trace.linearBlend = linearBlend;
         s.trace.pressureExponent = pen ? pressureExponent : 1;
     }
@@ -1032,11 +1468,12 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
             // Reduce smoothing on fast moves and always meet the pen-up position.
             const double ms = std::max(1., double(time - points.constLast().timeMs));
             const double speed = QLineF(pos, points.constLast().position).length() / ms;
-            const double factor = (smoothing / 100.) / (1 + .12 * speed);
+            double factor = (smoothing / 100.) / (1 + brush.catchUp*.01 * speed);
+            if (brush.gap>0 && speed>0) factor=std::min(factor,brush.gap/(ms*speed));
             pos = pos * (1 - factor) + points.constLast().position * factor;
         }
     }
-    const bool constrained=strokeRuler || (guide.assist && !points.isEmpty());
+    const bool constrained=!freeStroke && (strokeRuler || (guide.assist && !points.isEmpty()));
     const auto stage=constrained?transform*sceneTransform().inverted():QTransform{};
     auto project=[&](QPointF local) {
         const auto raw=stage.map(local);
@@ -1045,10 +1482,12 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         return stage.inverted().map(projected);
     };
     if (constrained) pos=project(pos);
+    if (constraintCue && (strokeRuler || guide.assist || freeStroke) && points.size()<16 && !stop)
+        constraintCue(pt);
     pos.setX(std::clamp(pos.x(), -3. * MaxCanvasDimension, 3. * MaxCanvasDimension));
     pos.setY(std::clamp(pos.y(), -3. * MaxCanvasDimension, 3. * MaxCanvasDimension));
     const Sample last{time,pos,std::clamp(pressure,0.,1.),tx,ty,rotation};
-    const bool curved=strokeRuler ? strokeRuler->kind==RulerKind::Ellipse || strokeRuler->kind==RulerKind::Curve :
+    const bool curved=strokeRuler ? strokeRuler->kind==RulerKind::Rectangle || strokeRuler->kind==RulerKind::Ellipse || strokeRuler->kind==RulerKind::Curve :
         curvedGuideStroke() && (guideAxis==0 || guideAxis==1);
     // Sparse events must still paint an arc on both raster and vector rows.
     // Subdivide only where a chord would deviate visibly from the guide.
@@ -1072,8 +1511,12 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
         arc(arc,points.constLast(),last,6);
     }
     if (vectorDrawing) {
-        points+=between;
+        for (const auto &sample:std::as_const(between)) {
+            points.append(sample);
+            if (tool==Tool::Smudge && !s.trace.erase) previewPush(s.trace,false);
+        }
         points.append(last);
+        if (tool==Tool::Smudge && !s.trace.erase) previewPush(s.trace,start);
         armShape(pt,start,stop || points.size()>=limit);
         if (stop || points.size()>=limit) finishVector();
         else {update();monitor();}
@@ -1100,6 +1543,14 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
     for (const auto &sample:std::as_const(between)) paintSample(sample);
     paintSample(last);
     armShape(pt,start,stop || points.size()>=limit);
+    if ((stop || points.size()>=100000) && tracing && s.trace.brush.autoFill && !s.trace.erase &&
+        points.size()>=4 && QLineF(points.first().position,points.last().position).length()<=std::max(2.,s.trace.width)) {
+        auto shape=vectorStroke(s.trace,false);
+        shape.path.closeSubpath();
+        shape.width=0;
+        shape.fill=s.trace.color;
+        if (paintFigure(s.pixels(),shape,s.trace,copies,selection.mask,locked)) dirty=QRect({},s.project.doc.size);
+    }
     if (stop || points.size() >= 100000) {
         tracing = pendingStroke = false;
         dabStates.clear();
@@ -1115,7 +1566,7 @@ void Canvas::sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, d
                                      !onions.after.registration.isIdentity());
         if (pixelsChanged && existing && !wasPlaying && !shifted && !fx.active &&
             !motion && !inspector && !shapePreview && !adjustment && !restArtwork &&
-            (!needsTimeline(s.project.doc.layers) || filteredBackdrop(s.project.doc,s.target.row))) {
+            (!needsTimeline(s.project.doc.layers,s.target.frame) || filteredBackdrop(s.project.doc,s.target.row))) {
             if (previousVersion!=s.version) previews.advanceStroke(previousVersion,s.version,s.target.row);
             pixelsChanged();
         } else changed();
@@ -1131,6 +1582,7 @@ QImage Canvas::sampleLayer(const FillOptions &options) const {
 }
 
 void Canvas::beginPick(QPointF point, bool pen, Qt::KeyboardModifiers modifiers) {
+    if (visiblePickOffer) visiblePickOffer->hide();
     if (tracing || pendingStroke || selecting || filling || picker.active()) return;
     const bool replaying=!traceImage.isNull();
     prepare();
@@ -1163,6 +1615,7 @@ void Canvas::movePick(QPointF point, bool pen, bool release) {
     if (release) {
         const auto sampled=picker.value();
         const bool second=picker.secondary();
+        const bool transparent=!pickerVisible && !sampleReceiver && picker.inside() && !sampled.isValid();
         picker.cancel();
         if (sampleReceiver) {
             auto receiver=std::exchange(sampleReceiver,{});
@@ -1172,6 +1625,35 @@ void Canvas::movePick(QPointF point, bool pen, bool release) {
             auto &callback=second ? pickedSecondary : picked;
             if (callback) callback(sampled);
             else (second ? secondary : color)=sampled;
+        } else if (transparent) {
+            if (visiblePickOffer) visiblePickOffer->deleteLater();
+            auto *offer=new QPushButton("Transparent  ·  Switch to visible",this);
+            visiblePickOffer=offer;
+            offer->setObjectName("pickerUseVisible");
+            offer->setFocusPolicy(Qt::NoFocus);
+            offer->setCursor(Qt::PointingHandCursor);
+            offer->adjustSize();
+            offer->move(std::clamp(qRound(point.x())-offer->width()/2,4,std::max(4,width()-offer->width()-4)),
+                        std::clamp(qRound(point.y())+18,4,std::max(4,height()-offer->height()-4)));
+            const auto local=sceneTransform().inverted().map(point);
+            connect(offer,&QPushButton::clicked,this,[this,offer,local,second,target=s.target,revision=s.version]{
+                offer->hide();
+                if (revision!=s.version || s.target.frame!=target.frame || s.target.row!=target.row ||
+                    s.target.art!=target.art) return;
+                ColorPicker retry;
+                pickerVisible=true;
+                if (retry.begin(s.project.doc.stageImage(s.target.frame,true),{},local,{},second,pickerRadius) &&
+                    retry.value().isValid()) {
+                    auto &callback=second ? pickedSecondary : picked;
+                    if (callback) callback(retry.value());
+                    else (second ? secondary : color)=retry.value();
+                }
+                update();
+                if (changed) changed();
+            });
+            offer->show();
+            offer->raise();
+            QTimer::singleShot(5500,offer,&QWidget::hide);
         }
     }
     update();
@@ -1191,7 +1673,7 @@ void Canvas::motionEvent(bool start, bool stop, bool pen, QPointF point, Qt::Key
     } else if (!handles.dragging()) {
         setCursor(handles.cursor(s, sceneTransform(), point));
     } else if (tablet == pen) {
-        handles.move(s, point, modifiers.testFlag(Qt::ShiftModifier), autoKey, anchorFirst);
+        handles.move(s,point,motionSnap || modifiers.testFlag(Qt::ShiftModifier),autoKey,anchorFirst,motionAxis);
         if (stop) {
             const int property = handles.channel();
             QString error;
@@ -1225,7 +1707,7 @@ void Canvas::panEvent(bool start, bool stop, bool pen, QPointF point) {
 void Canvas::mousePressEvent(QMouseEvent *event) {
     if (readOnlyPreview()) { event->accept(); return; }
     if (event->source()!=Qt::MouseEventNotSynthesized || panning) return;
-    if (event->button()==Qt::MiddleButton) {
+    if (event->button()==Qt::MiddleButton || (navigationHand && event->button()==Qt::LeftButton)) {
         panEvent(true,false,false,event->position());
         return;
     }
@@ -1256,6 +1738,7 @@ void Canvas::mouseMoveEvent(QMouseEvent *event) {
     if (readOnlyPreview()) { event->accept(); return; }
     if (event->source() != Qt::MouseEventNotSynthesized) return;
     if (panning) return panEvent(false,false,false,event->position());
+    if (navigationHand) return;
     if (adjustment && shapePointer(false,false,false,event->position(),event->modifiers(),event->timestamp(),1)) return;
     if (inspectPointer(false,false,false,event->position(),event->modifiers())) return;
     if (picker.active()) {
@@ -1279,6 +1762,7 @@ void Canvas::mouseReleaseEvent(QMouseEvent *event) {
     if (readOnlyPreview()) { event->accept(); return; }
     if (event->source() != Qt::MouseEventNotSynthesized) return;
     if (panning) return panEvent(false,true,false,event->position());
+    if (navigationHand) return;
     if (adjustment && event->button()==Qt::LeftButton &&
         shapePointer(false,true,false,event->position(),event->modifiers(),event->timestamp(),1)) return;
     if (event->button() == Qt::LeftButton) {
@@ -1297,7 +1781,7 @@ void Canvas::tabletEvent(QTabletEvent *event) {
     event->accept();
     const bool start = event->type() == QEvent::TabletPress;
     const bool stop = event->type() == QEvent::TabletRelease;
-    if (panning) return panEvent(start,stop,true,event->position());
+    if (panning || navigationHand) return panEvent(start,stop,true,event->position());
     std::optional<double> rotation;
     if (event->pointingDevice()->hasCapability(QInputDevice::Capability::Rotation)) rotation = event->rotation();
     if (adjustment && shapePointer(start,stop,true,event->position(),event->modifiers(),event->timestamp(),
@@ -1330,13 +1814,29 @@ void Canvas::tabletEvent(QTabletEvent *event) {
            event->pointerType() == QPointingDevice::PointerType::Eraser);
 }
 
-void Canvas::focusOutEvent(QFocusEvent *) {
+void Canvas::focusOutEvent(QFocusEvent *event) {
+    if (retryingFill() && event->reason()==Qt::PopupFocusReason) return;
     const bool interrupted=selectingPixels() || filling;
     finish();
     if (interrupted && changed) changed();
 }
 
 void Canvas::keyPressEvent(QKeyEvent *event) {
+    if (editingSelection()) {
+        if (event->key()==Qt::Key_Escape || event->matches(QKeySequence::Undo)) {
+            if (selectionEdit->handle>=0) {
+                selectionEdit->source.bounds=selectionEdit->initial;
+                selectionEdit->handle=-1;
+                positionSelectionBar();
+                update();
+            } else {
+                cancelSelectionGesture();
+                if (changed) changed();
+            }
+            return;
+        }
+        if (event->key()==Qt::Key_Enter || event->key()==Qt::Key_Return) {acceptRegion();return;}
+    }
     if (figureActive()) {
         if (event->key()==Qt::Key_Escape || event->key()==Qt::Key_Backspace ||
             event->key()==Qt::Key_Delete || event->matches(QKeySequence::Undo)) {
@@ -1390,6 +1890,7 @@ void Canvas::keyPressEvent(QKeyEvent *event) {
     }
     if (vectorDrawing && event->key()==Qt::Key_Escape) {
         vectorDrawing=tracing=false;
+        shapePreview.reset();
         update();
         changed();
     } else if (handles.dragging() && event->key() == Qt::Key_Escape) cancelMotion();
@@ -1400,7 +1901,7 @@ static QString droppedImage(const QMimeData *data) {
     const auto urls = data->urls();
     if (urls.size() != 1 || !urls.first().isLocalFile()) return {};
     const auto path = urls.first().toLocalFile();
-    static const QStringList formats{"png", "jpg", "jpeg", "mp4", "mov", "m4v", "svg", "psd"};
+    static const QStringList formats{"png", "jpg", "jpeg", "tiff", "tif", "heif", "heic", "webp", "bmp", "gif", "mp4", "mov", "m4v", "svg", "psd"};
     return formats.contains(QFileInfo(path).suffix().toLower()) ? path : QString{};
 }
 void Canvas::dragEnterEvent(QDragEnterEvent *event) {
@@ -1551,14 +2052,16 @@ struct Reference {
 // drawing is nearest. A pin replaces that side's first sample, then any
 // additional references continue away from it.
 QVector<Reference> references(const Document &doc,int row,int playhead,int direction,
-                              int count,bool frameMode,int pin) {
+                              int count,bool frameMode,int pin,const OnionState &view) {
     QVector<Reference> result;
     count=std::min(count,8);
     if (count<=0 || row<0 || (direction!=1 && direction!=-1)) return result;
     const auto &layer=doc.layers.at(row);
     if (layer.drawings.isEmpty()) return result;
     const int extent=doc.extent();
-    const bool pinned=pin>=0 && pin<extent && (pin-playhead)*direction>0;
+    const bool wrap=view.cycles(playhead,doc.length);
+    const int low=wrap ? view.first : 0,high=wrap ? view.end(doc.length) : extent-1;
+    const bool pinned=pin>=0 && pin<extent && view.validSide(pin,playhead,doc.length,direction);
     const Drawing *last=layer.at(layerFrame(doc,row,playhead));
     auto previousMatrix=worldTransform(doc,doc.size,row,playhead);
     double previousOpacity=timelineOpacity(doc,row,playhead);
@@ -1589,7 +2092,15 @@ QVector<Reference> references(const Document &doc,int row,int playhead,int direc
     };
     const int start=pinned ? pin : advance(playhead);
     int sampled=0;
-    for (int f=start;f>=0 && f<extent && sampled<count;f=advance(f)) {
+    bool wrapped=pinned && (start-playhead)*direction<0;
+    for (int f=start;sampled<count;f=advance(f)) {
+        if (f<low || f>high) {
+            if (!wrap || wrapped) break;
+            wrapped=true;
+            f=direction<0 ? high : low;
+        }
+        // Never wrap twice or ghost the current frame on short loops.
+        if (wrapped && (f-playhead)*direction>=0) break;
         if (frameMode) ++sampled; // A gap still consumes a neighboring frame.
         const int local=layerFrame(doc,row,f);
         const auto *pose=layer.at(local);
@@ -1631,7 +2142,7 @@ QVector<int> Canvas::onionFrames(int direction) const {
     const auto doc=bypassEffects ? withoutEffects(s.project.doc) : s.project.doc;
     const auto &settings=direction<0?previous:next;
     const auto refs=references(doc,onionRow(),s.target.frame,direction,settings.count,
-                               frameMode,onions.side(direction).pinned);
+                               frameMode,onions.side(direction).pinned,onions);
     QVector<int> frames;
     for (const auto &ref:refs) frames.append(ref.frame);
     return frames;
@@ -1641,7 +2152,8 @@ void Canvas::paintGhosts(QPainter &painter,const Document &doc,int row,int direc
     const auto &settings=direction<0?previous:next;
     if (settings.opacity<=0) return;
     const auto &side=onions.side(direction);
-    const auto refs=references(doc,row,s.target.frame,direction,settings.count,frameMode,side.pinned);
+    const bool primary=row==onionRow();
+    const auto refs=references(doc,row,s.target.frame,direction,settings.count,frameMode,primary ? side.pinned : -1,onions);
     if (refs.isEmpty()) return;
     // Isolate the selected track. Its parents move the ink but their own
     // pixels must never be included in the reference.
@@ -1666,10 +2178,10 @@ void Canvas::paintGhosts(QPainter &painter,const Document &doc,int row,int direc
     // Farthest first ensures the nearest guide stays legible on overlaps.
     for (int i=int(refs.size())-1;i>=0;--i) {
         const auto &ref=refs.at(i);
-        const auto matrix=i==0 ? ref.matrix*side.registration : ref.matrix;
+        const auto matrix=i==0 && primary ? ref.matrix*side.registration : ref.matrix;
         if (!matrix.isInvertible()) continue;
         QRect region=visible;
-        if (ghostLayer.effects.isEmpty() && !ghostLayer.mesh) {
+        if (ghostLayer.effects.isEmpty() && !ghostLayer.mesh && !needsArtworkSampling(ghostLayer.at(ref.local))) {
             // Work only on occupied tiles inside the viewport. A small
             // stroke on an expanded stage needs no stage-sized scratch pad.
             QRect ink;
@@ -1700,8 +2212,13 @@ void Canvas::paintGhosts(QPainter &painter,const Document &doc,int row,int direc
     painter.restore();
 }
 
-static Document unposed(Document doc) {
-    for (auto &row : doc.layers) {row.skeleton.reset();row.mesh.reset();row.binding={};}
+static Document unposed(Document doc,bool keepPuppet) {
+    for (auto &row : doc.layers) {
+        row.skeleton.reset();row.mesh.reset();row.binding={};
+        if (!keepPuppet) for (auto &drawing:row.drawings) {
+            if (needsArtworkSampling(&drawing)) for (auto &art:drawing.artwork) art.puppet.reset();
+        }
+    }
     return doc;
 }
 static void showSkeleton(QPainter &p,const Document &doc,int row,int frame,bool setup) {
@@ -1746,7 +2263,8 @@ const Document *Canvas::activePreview() const {
 
 Document Canvas::previewDocument(const Document *preview) const {
     const auto &base = preview ? *preview : figure && figure->preview ? *figure->preview :
-                       shapePreview ? *shapePreview : fillPreview ? *fillPreview : s.project.doc;
+                       shapePreview ? *shapePreview : fillPreview && (!retryOptions || canRetryFill()) ?
+                       *fillPreview : s.project.doc;
     auto doc=bypassEffects ? withoutEffects(base) : base;
     if (inspector && !playing && !cameraPreview) {
         const int rig=inspector->restRig();
@@ -1762,11 +2280,51 @@ Document Canvas::previewDocument(const Document *preview) const {
 }
 
 void Canvas::paintVectorDraft(QPainter &p,const Document &doc) const {
-    if (vectorDrawing && !s.trace.points.isEmpty()) {
+    // Never write the warning into the rendered document or its navigator.
+    // Evaluate in the displayed pose and include reflected strokes.
+    const bool previewPen=vectorDrawing && s.trace.erase && !s.trace.points.isEmpty();
+    const bool hovering=eraseHover && tool==Tool::Eraser && acceptsExternalEdit();
+    if (wholePathEraser && !trimEraser && (previewPen || hovering) && s.graphicRow().vectorArt &&
+        s.atSource() && !s.targetLocked() && s.graphicVisible()) {
+        Stroke sweep;
+        if (previewPen) sweep=adjustment ? fitted : s.trace;
+        else {
+            sweep.width=eraserSize;
+            sweep.points.append(Sample{0,artworkTransform().inverted().map(*eraseHover),1,0,0,{}});
+        }
+        const auto transforms=previewPen ? copies : drawingCopies();
+        const auto pose=s.graphicRow().vectorAt(s.sourceFrame());
+        QSet<int> marked;
         p.save();
-        p.setTransform(worldTransform(doc,doc.size,s.target.row,s.target.frame),true);
+        p.setTransform(artworkTransform());
+        const QColor tint(255,92,76,207);
+        for (const auto &matrix:transforms) {
+            const auto mask=wholePathSweep(mappedStroke(sweep,matrix));
+            for (int i=0;i<pose.shapes.size();++i) {
+                const auto &path=pose.shapes.at(i);
+                if (marked.contains(i) || !wholePathHit(mask,path)) continue;
+                marked.insert(i);
+                if (path.fill.alpha() || path.gradient)
+                    p.fillPath(path.path,QColor(255,92,76,125));
+                if (path.width && (path.stroke.alpha() || path.strokeGradient))
+                    p.strokePath(visibleStroke(path),QPen(tint,path.width,Qt::SolidLine,path.cap,path.join));
+                QPen border(QColor(122,31,23),1,Qt::DashLine);
+                border.setCosmetic(true);
+                p.strokePath(path.path,border);
+            }
+        }
+        p.restore();
+    }
+    if (vectorDrawing && !s.trace.points.isEmpty() && (tool!=Tool::Smudge || s.trace.erase)) {
+        p.save();
+        auto world=worldTransform(doc,doc.size,s.target.row,s.target.frame);
+        if (s.graphicChild()) {
+            const auto *drawing=doc.layers.at(s.target.row).at(s.target.frame);
+            if (drawing) world=artworkSpace(doc,s.target.row,*drawing,s.target.art,s.target.frame,s.target.frame)*world;
+        }
+        p.setTransform(world,true);
         for (const auto &matrix : std::as_const(copies)) {
-            auto shape=assistedVector(adjustment ? fitted : s.trace,pressureShape && tablet && !s.trace.erase,
+            auto shape=assistedVector(adjustment ? fitted : s.trace,vectorPressure() && !s.trace.erase,
                                         matrix,adjustment ? adjustment->path() : QPainterPath{});
             if (s.trace.erase) {
                 shape.stroke=QColor(251,115,112,170);
@@ -1778,7 +2336,29 @@ void Canvas::paintVectorDraft(QPainter &p,const Document &doc) const {
     }
 }
 
+void Canvas::renderDraft(QPainter &p,const Document &doc,bool through,bool references,int divisor) const {
+    const QSize size=through ? doc.outputSize() : doc.size;
+    const QSize reduced(std::max(1,size.width()/divisor),std::max(1,size.height()/divisor));
+    const auto scale=QTransform::fromScale(double(reduced.width())/size.width(),double(reduced.height())/size.height());
+    const auto view=through ? doc.cameraFrame(s.target.frame).inverted()*scale : scale;
+    p.save();
+    p.setTransform(scale.inverted(),true);
+    compositeTimeline(p,doc,s.target.frame,view,references,reduced,through);
+    p.restore();
+}
+
 void Canvas::renderScene(QPainter &p,const Document &doc,bool through,bool references) const {
+    if (effectDivisor>1 && !bypassEffects && !fx.picking) {
+        for (const auto &row:doc.layers) {
+            if (!row.visible) continue;
+            const auto *drawing=row.at(s.target.frame);
+            if (!row.effects.isEmpty() || (drawing && std::any_of(drawing->artwork.cbegin(),drawing->artwork.cend(),
+                  [](const Artwork &a){return !a.effects.isEmpty();}))) {
+                renderDraft(p,doc,through,references,effectDivisor);
+                return;
+            }
+        }
+    }
     // Draft documents and transient tool states may change many times inside
     // one undo step. Never let their pixels become a reusable scene frame.
     // Prime the lower filters on the first view. Use the same partial
@@ -1800,6 +2380,21 @@ void Canvas::renderScene(QPainter &p,const Document &doc,bool through,bool refer
 
 // Render directly into the thumbnail in stage coordinates. The workspace
 // transform and all overlays (including the camera matte) stay on the canvas.
+QImage Canvas::framingPreview(QSize box) const {
+    if (!s.row().camera || box.isEmpty()) return {};
+    const auto doc=previewDocument(activePreview());
+    const auto full=doc.outputSize();
+    const auto size=full.scaled(box,Qt::KeepAspectRatio).expandedTo({1,1});
+    QImage frame(size,QImage::Format_ARGB32_Premultiplied);
+    frame.fill(Qt::white);
+    QPainter p(&frame);
+    p.setRenderHint(QPainter::SmoothPixmapTransform);
+    p.scale(double(size.width())/full.width(),double(size.height())/full.height());
+    doc.render(p,s.target.frame,true);
+    p.end();
+    return frame;
+}
+
 QImage Canvas::navigatorPreview(QSize pixels) const {
     const auto &scene=s.project.doc;
     const bool through=(playing || cameraPreview) && traceImage.isNull();
@@ -1821,7 +2416,7 @@ QImage Canvas::navigatorPreview(QSize pixels) const {
         else if (inspector && inspectorDraft && inspector->previewFrame()>=0)
             doc.renderStage(p,inspector->previewFrame());
         else {
-            if (restArtwork && !(fx.active && !bypassEffects)) doc=unposed(std::move(doc));
+            if (restArtwork && !(fx.active && !bypassEffects)) doc=unposed(std::move(doc),inspector && inspector->editsPuppet());
             renderScene(p,doc,false,false);
             if (!s.trace.erase) paintVectorDraft(p,doc);
         }
@@ -1832,11 +2427,27 @@ QImage Canvas::navigatorPreview(QSize pixels) const {
 
 void Canvas::paintEvent(QPaintEvent *) {
     QPainter p(this);
-    p.fillRect(rect(), QColor("#121418"));
+    p.fillRect(rect(), lightSurround ? QColor("#BCC1C8") : QColor("#121418"));
     p.setTransform(sceneTransform());
     const QRect paper({},navigationSize());
     p.setClipRect(paper);
-    p.fillRect(paper, Qt::white);
+    if (previewBackdrop==0) {
+        // Anchor checks in viewport coordinates at all zoom levels. This
+        // matte never enters the document, eyedropper or exported images.
+        static const QBrush checker=[]{
+            QPixmap cells(20,20);
+            cells.fill(QColor("#dadce0"));
+            QPainter pattern(&cells);
+            pattern.fillRect(0,0,10,10,QColor("#a8abb2"));
+            pattern.fillRect(10,10,10,10,QColor("#a8abb2"));
+            pattern.end();
+            return QBrush(cells);
+        }();
+        p.save();
+        p.resetTransform();
+        p.fillRect(rect(),checker);
+        p.restore();
+    } else p.fillRect(paper,previewBackdrop==2 ? Qt::black : Qt::white);
     p.setRenderHint(QPainter::SmoothPixmapTransform);
     if (onions.flipFrame>=0 && onions.flipFrame<s.project.doc.extent() && !playing && !cameraPreview) {
         s.project.doc.renderStage(p,onions.flipFrame,true);
@@ -1867,25 +2478,45 @@ void Canvas::paintEvent(QPaintEvent *) {
     if (showContext && !context.isNull()) {
         p.save();
         p.setClipping(false);
-        p.setOpacity(.34);
+        p.setOpacity(contextOpacity/100.);
         p.setTransform(contextToStage,true);
         p.drawImage(0,0,context);
         p.restore();
     }
-    if (fx.active && !bypassEffects) paintEffectView(p,doc,false);
-    else if (restArtwork) unposed(doc).renderStage(p,s.target.frame,true);
+    // A transform draft may change a held drawing or the motion of an entire
+    // track. Keep the neighboring poses fixed until the edit is committed.
+    const bool showOnions=onion && (!preview || preview==handles.preview(s) ||
+                                    (inspectorDraft && inspector && inspector->transformsPixels()));
+    const auto drawReferences=[&](const Document &source) {
+        const int primary=onionRow();
+        for (int row=int(source.layers.size())-1;row>=0;--row) {
+            const auto &layer=source.layers.at(row);
+            if (row!=primary && (!onions.extraLayers.contains(layer.id) || layer.stack.group ||
+                                  layer.special() || !stackVisible(source.layers,row))) continue;
+            paintGhosts(p,source,row,-1);
+            paintGhosts(p,source,row,1);
+        }
+    };
+    const auto drawOnions=[&] {
+        if (preview && bypassEffects) drawReferences(withoutEffects(s.project.doc));
+        else drawReferences(preview ? s.project.doc : doc);
+    };
+    const bool behind=showOnions && onions.behind;
+    auto foreground=doc;
+    if (behind) {
+        if (doc.background.isValid()) p.fillRect(paper,doc.background);
+        drawOnions();
+        foreground.background=QColor{};
+    }
+    if (fx.active && !bypassEffects) paintEffectView(p,foreground,false);
+    else if (restArtwork) unposed(foreground,inspector && inspector->editsPuppet()).renderStage(p,s.target.frame,true);
+    else if (behind) foreground.renderStage(p,s.target.frame,true);
     else renderScene(p,doc,false,true);
     if (showBones && !motion && (!inspector || !inspector->drawsSkeleton())) showSkeleton(p,doc,s.target.row,s.target.frame,restArtwork);
     if (doc.guide.visible) drawGuide(p,doc.guide,doc.size);
     if (!motion) drawSymmetry(p,doc.symmetry,doc.size);
     paintVectorDraft(p,doc);
-    if (onion && !preview) {
-        const int row=onionRow();
-        if (row>=0) {
-            paintGhosts(p,doc,row,-1);
-            paintGhosts(p,doc,row,1);
-        }
-    }
+    if (showOnions && !behind) drawOnions();
     const bool guideVisible = camera<0 ? doc.expanded() : doc.layers[camera].visible;
     const bool cameraHandles = motion && camera>=0 && s.target.row==camera && !doc.layers[camera].locked;
     if (guideVisible && !cameraHandles) {
@@ -1895,7 +2526,8 @@ void Canvas::paintEvent(QPaintEvent *) {
         aperture.addRect(QRectF({},doc.outputSize()));
         aperture=doc.cameraFrame(s.target.frame).map(aperture);
         p.save();
-        p.fillPath(window.subtracted(aperture),QColor(10,12,25,doc.expanded()?82:125));
+        if (alwaysShade && cameraDarkness>0)
+            p.fillPath(window.subtracted(aperture),QColor(10,12,25,qRound(cameraDarkness*2.55)));
         p.setBrush(Qt::NoBrush);
         if (doc.expanded()) {
             // Keep the frame legible where an animated shot crosses a stage edge.
@@ -1928,6 +2560,24 @@ void Canvas::paintEvent(QPaintEvent *) {
         p.restore();
     }
     p.setTransform(artworkTransform());
+    if (tool==Tool::Fill && s.graphicRow().vectorArt && property("openPathFrame").toInt()==s.target.frame+1 &&
+        property("openPathLayer").toInt()==s.row().id && property("openPathGraphic").toInt()==s.graphicRow().id) {
+        const auto view=artworkTransform();
+        p.save();
+        p.resetTransform();
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(QColor("#ea944f"),2));
+        for (const auto &gap:std::as_const(vectorGaps)) {
+            const auto line=view.map(gap);
+            p.setPen(QPen(QColor("#382a1e"),5,Qt::SolidLine,Qt::RoundCap));
+            p.drawLine(line);
+            p.setPen(QPen(QColor("#ffae57"),2,Qt::DashLine,Qt::RoundCap));
+            p.drawLine(line);
+            p.setPen(QPen(QColor("#ffae57"),2));
+            for (auto pt:{line.p1(),line.p2()}) p.drawEllipse(pt,4.,4.);
+        }
+        p.restore();
+    }
     auto boundary = [&](const QPainterPath &path, QColor color) {
         p.setPen(QPen(Qt::white, 0));
         p.drawPath(path);
@@ -1935,7 +2585,8 @@ void Canvas::paintEvent(QPaintEvent *) {
         p.drawPath(path);
     };
     const bool wand=selecting && selectionOptions.shape==SelectionOptions::Shape::Wand;
-    if (wand) wandPreview.paintOverlay(p,QColor("#1269b9"));
+    if (editingSelection()) paintRegion(p);
+    else if (wand) wandPreview.paintOverlay(p,QColor("#1269b9"));
     else if (hasSelection() && !(inspector && inspector->transformsPixels())) selection.paintOverlay(p);
     if (adjustment) adjustment->paint(p,artworkTransform());
     if (figureActive()) paintFigureGuides(p);
@@ -1949,12 +2600,21 @@ void Canvas::paintEvent(QPaintEvent *) {
     if (picker.active()) {
         p.resetTransform();
         p.setClipping(false);
-        picker.paint(p,size());
+        picker.paint(p,size(),pickerVisible || bool(sampleReceiver));
     }
     if (filling || wand) {
         p.resetTransform();
         p.setClipping(false);
-        const auto text = QString(wand ? "Tolerance %1 / 255" : "Threshold %1 / 255").arg(previewThreshold);
+        auto text = QString(wand ? "Tolerance %1 / 255" : "Threshold %1 / 255").arg(previewThreshold);
+        if (!wand) {
+            using Ref=FillOptions::Reference;
+            QString boundary=fillOptions.reference==Ref::Selected?"Artwork":"All visible";
+            if (fillOptions.reference==Ref::Artwork) boundary=fillOptions.artName;
+            if (fillOptions.reference==Ref::Row)
+                for (const auto &row:doc.layers) if (row.id==fillOptions.rowId) boundary=row.name;
+            text=QString("Threshold %1  ·  Gap %2 px  ·  %3").arg(previewThreshold).arg(fillOptions.closeGap).arg(boundary);
+            text=p.fontMetrics().elidedText(text,Qt::ElideRight,width()-48);
+        }
         QRect badge(12, 12, p.fontMetrics().horizontalAdvance(text) + 24, p.fontMetrics().height() + 14);
         p.fillRect(badge, QColor("#303236"));
         p.setPen(Qt::white);

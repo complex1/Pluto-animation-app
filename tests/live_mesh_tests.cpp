@@ -177,6 +177,60 @@ void animation() {
     a.click("Setup");a.click("Insert");
     a.start({80,50});a.drag({80,50});
     CHECK(a.mesh().offsets.value(9).keys()==QList<int>({0,21}));
+    const auto before=a.mesh();
+    a.get<QSpinBox>("Columns")->setValue(3);
+    a.get<QSpinBox>("Rows")->setValue(3);
+    a.click("Generate");
+    CHECK(a.mesh().vertices.size()>16 && meshFrames(a.mesh())==meshFrames(before));
+    for (auto it=before.offsets.cbegin();it!=before.offsets.cend();++it) {
+        const int i=a.mesh().vertices.indexOf(before.vertices.at(it.key()));
+        CHECK(i>=0 && a.mesh().offsets.value(i)==*it);
+    }
+    a.history();
+    CHECK(a.mesh()==before);
+}
+
+void boxSelection() {
+    Studio a;
+    a.grid();
+    a.click("Animate");
+    a.click("Box");
+    const auto version=a.s.version;
+    auto *label=a.get<QLabel>("Selection");
+    // At low zoom several vertices are within the same pen target.
+    const auto originalView=a.view;
+    a.view=QTransform().translate(200,120).scale(-.05,.05);
+    a.select({160,100});
+    a.select({0,0});
+    CHECK(label->text().contains("2 selected") && a.s.version==version && !a.preview);
+    a.select({0,0});
+    CHECK(label->text().contains("1 selected") && a.get<QDoubleSpinBox>("X")->value()==160.);
+    a.select({160,100});
+    CHECK(label->text().contains("0 selected") && a.mesh().offsets.isEmpty());
+    a.view=originalView;
+    const auto p=a.screen({160,100});
+    const auto q=a.screen({160,0});
+    const auto box=QRectF(p,q).normalized().adjusted(-10,-10,10,10);
+    CHECK(a.ui.press(box.bottomRight(),a.view,{}));
+    a.ui.move(box.topLeft(),a.view,{},false);
+    CHECK(label->text().contains("2 selected") && a.s.version==version && !a.preview);
+    CHECK(a.ui.cancel() && label->text().contains("0 selected"));
+    CHECK(a.ui.press(box.topLeft(),a.view,{}));
+    a.ui.move(box.bottomRight(),a.view,{},true);
+    a.click("Pin");
+    CHECK(label->text().contains("2 pinned") && a.s.version==version);
+    a.click("Key");
+    CHECK(a.mesh().offsets.size()==2 && a.mesh().offsets.contains(4) && a.mesh().offsets.contains(1));
+    a.select({40,50});
+    CHECK(label->text().contains("0 selected") && label->text().contains("2 pinned"));
+    CHECK(!a.get<QPushButton>("Pin")->isEnabled() && !a.get<QPushButton>("Key")->isEnabled());
+    const auto keyed=a.s.version;
+    a.ui.toggleKey();
+    CHECK(a.s.version==keyed && label->text().contains("2 pinned"));
+    a.click("ClearPins");
+    CHECK(!label->text().contains("pinned") && a.s.version==keyed);
+    a.click("KeyAll");
+    CHECK(a.mesh().offsets.size()==9);
 }
 
 void guards() {
@@ -248,7 +302,7 @@ void bones() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
-        setup();animation();guards();bones();
+        setup();animation();boxSelection();guards();bones();
         return 0;
     } catch (const std::exception &e) {
         std::cerr<<e.what()<<std::endl;

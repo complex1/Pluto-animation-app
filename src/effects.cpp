@@ -75,7 +75,7 @@ QColor Effect::colorAt(int frame) const {
     if (right==colorKeys.begin()) return right->color;
     auto left=std::prev(right);
     if (right==colorKeys.end() || frame==left.key()) return left->color;
-    const auto t=keyProgress(Key{0,left->ease},frame-left.key(),right.key()-left.key());
+    const auto t=keyProgress(Key{0,left->ease,1,{},{},left->curve},frame-left.key(),right.key()-left.key());
     auto mix=[&](int a,int b){return std::clamp(qRound(a+t*(b-a)),0,255);};
     const auto &a=left->color,&b=right->color;
     return {mix(a.red(),b.red()),mix(a.green(),b.green()),mix(a.blue(),b.blue()),mix(a.alpha(),b.alpha())};
@@ -112,11 +112,12 @@ bool validEffects(const Effects &list) {
     qsizetype count=0;
     for (const auto &fx : list) {
         const auto &specs=fxParams(fx.type);
+        if (fx.stageSpace && fx.type!=Fx::Perspective) return false;
         if (specs.isEmpty() || fx.params.size()!=specs.size() || fx.name.trimmed().isEmpty() ||
             fx.name.size()>96 || colored(fx.type)!=fx.color.isValid()) return false;
         if ((!colored(fx.type) && !fx.colorKeys.isEmpty()) || (count+=fx.colorKeys.size())>MaxPointKeys) return false;
         for (auto it=fx.colorKeys.cbegin();it!=fx.colorKeys.cend();++it)
-            if (it.key()<0 || it.key()>=MaxFrames || !it->color.isValid() || it->ease<Ease::Linear || it->ease>=Ease::Custom)
+            if (it.key()<0 || it.key()>=MaxFrames || !it->color.isValid() || it->ease<Ease::Linear || it->ease>=Ease::Count || !it->curve.valid())
                 return false;
         for (int i=0;i<specs.size();++i) {
             const auto &p=fx.params[i];
@@ -141,18 +142,24 @@ QJsonArray encodeEffects(const Effects &list) {
                 QJsonArray key{it.key(),it->value,int(it->ease),it->step};
                 if (it->curve!=EaseCurve{}) {
                     const auto &c=it->curve;
-                    key.append(QJsonArray{c.x1,c.y1,c.x2,c.y2,c.overshoot});
+                    key.append(c.encode());
                 }
                 track.append(key);
             }
             params.append(track);
         }
         QJsonObject entry{{"type",int(fx.type)},{"name",fx.name},{"enabled",fx.enabled},{"params",params}};
+        if (fx.stageSpace) entry["stageSpace"]=true;
         if (fx.color.isValid()) entry["color"]=fx.color.name(QColor::HexArgb);
         if (!fx.colorKeys.isEmpty()) {
             QJsonArray colors;
             for (auto it=fx.colorKeys.cbegin();it!=fx.colorKeys.cend();++it)
-                colors.append(QJsonArray{it.key(),it->color.name(QColor::HexArgb),int(it->ease)});
+            {
+                QJsonArray data{it.key(),it->color.name(QColor::HexArgb),int(it->ease)};
+                const auto &c=it->curve;
+                if (it->ease==Ease::Custom || c!=EaseCurve{}) data.append(c.encode());
+                colors.append(data);
+            }
             entry["colorKeys"]=colors;
         }
         data.append(entry);
@@ -171,6 +178,10 @@ std::optional<Effects> decodeEffects(const QJsonArray &data,int schema) {
         auto effect=makeEffect(type);
         effect.name=entry["name"].toString();
         effect.enabled=entry["enabled"].toBool();
+        if (entry.contains("stageSpace")) {
+            if (schema<24 || !entry["stageSpace"].isBool()) return {};
+            effect.stageSpace=entry["stageSpace"].toBool();
+        }
         if (colored(type)) {
             const auto hex=entry["color"].toString();
             if (hex.size()!=9 || !hex.startsWith('#')) return {};
@@ -183,12 +194,16 @@ std::optional<Effects> decodeEffects(const QJsonArray &data,int schema) {
             total+=colors.size();
             for (const auto &key:colors) {
                 const auto pair=key.toArray();
-                if (pair.size()!=3) return {};
+                if (pair.size()!=3 && pair.size()!=4) return {};
                 const int f=pair[0].toInt(-1);
                 const auto text=pair[1].toString();
                 if (f<0 || f>=MaxFrames || (!effect.colorKeys.isEmpty() && f<=effect.colorKeys.lastKey()) ||
                     text.size()!=9 || !text.startsWith('#')) return {};
-                effect.colorKeys.insert(f,{QColor(text),Ease(pair[2].toInt(-1))});
+                QJsonArray tuple{f,0.,0.,pair[2]};
+                if (pair.size()==4) tuple.append(pair[3]);
+                const auto parsed=readPointTuple(tuple);
+                if (!parsed || (schema<23 && parsed->curve.tuned())) return {};
+                effect.colorKeys.insert(f,{QColor(text),parsed->ease,parsed->curve});
             }
         }
         const auto params=entry["params"].toArray();
@@ -222,10 +237,9 @@ std::optional<Effects> decodeEffects(const QJsonArray &data,int schema) {
                 if (frame<0 || (!track.keys.isEmpty() && track.keys.lastKey()>=frame)) return {};
                 Key key{v[1].toDouble(),Ease(v[2].toInt(-1)),v[3].toInt(-1)};
                 if (v.size()==5) {
-                    const auto c=v[4].toArray();
-                    if (c.size()!=5 || !c[4].isBool()) return {};
-                    for (int n=0;n<4;++n) if (!c[n].isDouble()) return {};
-                    key.curve={c[0].toDouble(),c[1].toDouble(),c[2].toDouble(),c[3].toDouble(),c[4].toBool()};
+                    const auto c=EaseCurve::decode(v[4].toArray(),schema);
+                    if (!c) return {};
+                    key.curve=*c;
                 }
                 track.keys.insert(frame,key);
             }

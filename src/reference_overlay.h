@@ -14,7 +14,9 @@ public:
     void sync(const ReferenceBoards &,int selected,bool edit,bool sample,bool hidden);
     bool cancel();
     bool dragging() const;
+    bool panInside=false;
 
+    std::function<QRect()> actionViewport;
     std::function<void(int)> select;
     std::function<void(int,const ReferenceImage &,bool)> change;
     std::function<void(QColor)> picked;
@@ -26,7 +28,7 @@ protected:
     void paintEvent(QPaintEvent *) override;
 
 private:
-    enum class Action { None, Move, Scale, Rotate, Pan, Sample, Zoom };
+    enum class Action { None, Move, Scale, Rotate, Pan, Sample, Zoom, Lock, Opacity };
     struct Gesture {
         Action action=Action::None;
         int index=-1;
@@ -46,6 +48,7 @@ private:
     bool begin(QPointF,Qt::KeyboardModifiers,bool tablet);
     bool move(QPointF,Qt::KeyboardModifiers,bool tablet,bool final);
     bool wheel(QWheelEvent *);
+    QRectF edgeBar() const;
     void apply(ReferenceImage,bool final);
 };
 } // namespace cel

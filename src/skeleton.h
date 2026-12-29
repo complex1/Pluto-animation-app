@@ -15,6 +15,8 @@ struct Bone {
     bool independent=false; // inherit the pivot but keep the rest direction
     Track rotation{};
     PointTrack translation{};
+    bool ignoreIK=false;
+    double maxStretch=MaxIKStretch;
     bool operator==(const Bone &) const = default;
 };
 struct IK {
@@ -23,6 +25,7 @@ struct IK {
     PointTrack keys{}; // absolute positions in rig space
     bool flip=false;   // invert the bend chosen from the rest pose
     double stretch=1;  // maximum ratio of posed to rest length
+    int targetBone=0; // any non-cyclic bone tip in the rig, zero uses target keys
     bool operator==(const IK &) const = default;
 };
 struct Skeleton {
@@ -48,6 +51,10 @@ QTransform skinTransform(const Skeleton &,const Pose &,QPointF,const QVector<int
 QPointF skinPoint(const Skeleton &,const Pose &,QPointF,const QVector<int> &allowed={});
 QTransform rigidTransform(const Skeleton &,const Pose &,QPointF,const QVector<int> &allowed={});
 bool validSkeleton(const Skeleton &);
+// Chain order is constraint priority at a fork. A pinned ancestor always
+// owns its joint. A dependent tip can drive another acyclic chain.
+bool usesSharedIK(const Skeleton &);
+QSet<int> availableIKDrivers(const Skeleton &,int chain);
 QJsonObject encodeSkeleton(const Skeleton &);
 std::optional<Skeleton> decodeSkeleton(const QJsonObject &);
 QVector<int> skeletonFrames(const Skeleton &);

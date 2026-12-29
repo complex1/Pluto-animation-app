@@ -85,7 +85,14 @@ void interactions(bool motion) {
     CHECK(sample(marks,center(t,7,23))==before);
     CHECK(sample(marks,center(t,24,23))==after);
     CHECK(sample(marks,center(t,8,20))==Qt::white);
-    CHECK(marks.copy(0,0,marks.width(),int(20*ratio))==empty.copy(0,0,marks.width(),int(20*ratio)));
+    // A pinned frame now gets a number above its tick. Only this caption
+    // may cover the original ruler numbers.
+    const int left=qRound((center(t,8).x()-48)*ratio);
+    const int right=qRound((center(t,8).x()+6)*ratio);
+    const int height=int(20*ratio);
+    CHECK(marks.copy(left,0,right-left,height)!=empty.copy(left,0,right-left,height));
+    CHECK(marks.copy(0,0,left,height)==empty.copy(0,0,left,height));
+    CHECK(marks.copy(right,0,marks.width()-right,height)==empty.copy(right,0,marks.width()-right,height));
     const auto lower=marks.rect().adjusted(0,int(25*ratio),0,0);
     CHECK(marks.copy(lower)==empty.copy(lower));
     t.setOnionFrames({8,7,6},{24,25},before,after,false,true);

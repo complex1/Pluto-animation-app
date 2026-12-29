@@ -1,4 +1,5 @@
 #include "title_editor.h"
+#include "live_title.h"
 #include "store.h"
 #include <QtWidgets>
 #include <future>
@@ -36,9 +37,137 @@ QRect bounds(const QImage &img) {
     return result;
 }
 
+void live() {
+    Session s;
+    auto doc=Document::create(false,{580,240},24,"Cinema",36);
+    Layer row{doc.nextId++,"Title",true,false,{}};
+    row.title=sample();
+    row.clip=ClipSpan{4,12};
+    row.reveal={0,16,false,true};
+    doc.layers.prepend(row);
+    s.project.doc=doc;
+    s.select({0,8,0});
+    LiveTitle ui(s);
+    ui.commit=[&](Document next){return s.commit(std::move(next),s.target);};
+    ui.open();
+    auto *input=ui.findChild<QPlainTextEdit *>("titleText");
+    auto carets=titleCarets(*row.title);
+    CHECK(ui.press(carets[8].center(),{},{}));
+    ui.move(carets.last().center(),{},{},true);
+    CHECK(input->textCursor().selectedText()=="train");
+    input->insertPlainText("plane");
+    CHECK(s.row().title->text=="Evening plane" && s.row().title->box==row.title->box);
+    ui.open(true);
+    auto *fit=ui.findChild<QPushButton *>("fitReveal");
+    CHECK(fit && !fit->isHidden());
+    fit->click();
+    CHECK(s.row().reveal.start==4 && s.row().reveal.duration==8 && s.row().clip==row.clip);
+    CHECK(s.history(true) && s.row().reveal==row.reveal);
+}
+
+void penTitle() {
+    Session s;
+    auto doc=Document::create(false,{580,240},24,"Bilingual",36);
+    Layer row{doc.nextId++,"Caption",true,false,{}};
+    row.title=sample();
+    row.clip=ClipSpan{4,22};
+    row.reveal={0,16,false,true};
+    doc.layers.prepend(row);
+    s.project.doc=doc;
+    s.select({0,8,0});
+    LiveTitle ui(s);
+    std::optional<Document> preview;
+    ui.preview=[&](const Document *d){if (d) preview=*d;else preview.reset();};
+    ui.commit=[&](Document next){return s.commit(std::move(next),s.target);};
+    ui.resize(280,640);
+    ui.open(false,true);
+    ui.show();
+    QApplication::processEvents();
+    auto tap=[&](QString name){
+        auto *b=ui.findChild<QPushButton *>(name);
+        CHECK(b && b->isVisible() && b->isEnabled());
+        b->click();
+        QApplication::processEvents();
+    };
+    tap("penKeyboard");
+    auto *pad=QApplication::activePopupWidget();
+    CHECK(pad && pad->objectName()=="penTextPad");
+    auto key=[&](QString name) {
+        auto *b=pad->findChild<QPushButton *>("penText"+name);
+        CHECK(b && b->isEnabled() && b->isVisible());
+        b->click();
+    };
+    auto type=[&](QString word) {
+        for (const auto c:word) {
+            bool found=false;
+            for (auto *b:pad->findChildren<QPushButton *>()) {
+                if (b->isVisible() && b->property("insert").toString()==QString(c)) {
+                    b->click();found=true;break;
+                }
+            }
+            CHECK(found);
+        }
+    };
+    key("Select");type("hi");key("Space");key("Language");
+    type("नमस्त");key("Shift");type("े");
+    CHECK(s.before.isEmpty());
+    key("Apply");
+    CHECK(s.row().title->text=="hi नमस्ते" && s.before.size()==1);
+    CHECK(!ui.findChild<QSpinBox *>("inlineRed")->isVisible());
+    CHECK(ui.findChild<QPushButton *>("titleSwatchFFFFFF")->iconSize()==QSize(10,10));
+    tap("titleSwatchFFFFFF");
+    CHECK(s.row().title->fill==Qt::white);
+    tap("titleStroke");tap("titleSwatch57BFBC");
+    CHECK(s.row().title->stroke==QColor("#57BFBC") && s.row().title->fill==Qt::white);
+    tap("titleChannels");
+    CHECK(ui.findChild<QSpinBox *>("inlineRed")->isVisible());
+    tap("titleChannels");
+    tap("titleAxisX");
+    QImage surface(doc.size,QImage::Format_ARGB32_Premultiplied);
+    {QPainter p(&surface);ui.overlay(p,{});}
+    const auto handle=ui.moveGrip().center();
+    CHECK(ui.press(handle,{},{}));
+    ui.move(handle+QPointF(22,13),{},{},false);
+    CHECK(preview && s.row().title->box==row.title->box);
+    ui.move(handle+QPointF(22,13),{},{},true);
+    CHECK(!preview && s.row().title->box==row.title->box.translated(22,0));
+    tap("titleReveal");
+    auto *range=ui.findChild<QWidget *>("revealRange");
+    CHECK(range && range->isVisible() && !ui.findChild<QSpinBox *>("revealStart")->isVisible());
+    auto drag=[&](QEvent::Type type,int x) {
+        const QPointF p(x,49);
+        QMouseEvent e(type,p,p,p,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+            type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(range,&e);
+    };
+    const auto n=s.before.size();
+    drag(QEvent::MouseButtonPress,14);
+    drag(QEvent::MouseMove,54);
+    CHECK(preview && s.row().reveal==row.reveal && ui.cancel());
+    drag(QEvent::MouseButtonRelease,54);
+    CHECK(!preview && s.before.size()==n);
+    drag(QEvent::MouseButtonPress,14);
+    drag(QEvent::MouseMove,44);
+    drag(QEvent::MouseButtonRelease,54);
+    const auto r=s.row().reveal;
+    CHECK(r.start>0 && r.start+r.duration==16 && s.row().clip==row.clip && s.before.size()==n+1);
+    CHECK(s.history(true) && s.row().reveal==row.reveal);
+    ui.sync();
+    tap("revealDetails");
+    CHECK(ui.findChild<QSpinBox *>("revealStart")->isVisible());
+}
+
 void layout() {
     auto t=sample();
     const auto middle=bounds(render(t));
+    {
+        auto trimmed=t;
+        trimmed.trimStart.keys={{0,Key{50}},{8,Key{100}}};
+        CHECK(decodeTitle(encodeTitle(trimmed))==trimmed);
+        CHECK(bounds(render(trimmed)).left()>middle.left());
+        trimmed.trimEnd.base=25;
+        CHECK(bounds(render(trimmed)).isEmpty());
+    }
     CHECK(!middle.isEmpty() && !titleClipped(t));
     t.alignment=Qt::AlignLeft;
     const auto left=bounds(render(t));
@@ -168,6 +297,8 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
         layout();
+        live();
+        penTitle();
         store();
         edit();
         std::cout<<"Shaped text, reveal, project roundtrip, IME and placement passed.\n";

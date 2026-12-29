@@ -5,6 +5,7 @@
 class QWidget;
 
 namespace cel {
+QImage exportFrame(const Document &,int frame,QSize size,int sampling);
 struct SequenceOptions {
     QString directory;
     QString prefix;

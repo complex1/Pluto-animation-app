@@ -1,9 +1,14 @@
 #include "project_home.h"
+#include "project_import.h"
 #include "workspace_icons.h"
+#include "pen_text.h"
 #include <QtWidgets>
+#include <memory>
 
 namespace cel {
 namespace {
+constexpr auto locationRole=Qt::UserRole+1;
+
 QString displayPath(QString path) {
     const auto home=QDir::homePath();
     if (path.startsWith(home+"/")) path.replace(0,home.size(),"~");
@@ -27,7 +32,26 @@ QString details(const ProjectEntry &entry) {
     return text.isEmpty() ? "Pluto project" : text.join("  ·  ");
 }
 
-// The view only decodes the small previews stored in the recent-project index.
+bool hasMenu(const ProjectEntry &item) {
+    return !item.recovery;
+}
+
+bool editable(const ProjectEntry &item,const QString &activePath) {
+    if (item.folder) return item.available && !item.folderId.isEmpty();
+    return hasMenu(item) && item.available && !item.manifestHash.isEmpty() &&
+        item.path.endsWith(".celproj",Qt::CaseInsensitive) &&
+        (activePath.isEmpty() || QFileInfo(item.path)!=QFileInfo(activePath));
+}
+
+QRect tileBounds(QRect bounds,bool grid) {
+    return bounds.adjusted(0,0,grid?-16:-2,grid?-18:-6);
+}
+
+QRect menuButton(QRect tile,bool grid) {
+    return {tile.right()-41,grid?tile.bottom()-64:tile.center().y()-17,34,34};
+}
+
+// Resolve virtual locations while refreshing Home, never while painting a tile.
 class ProjectTile final : public QStyledItemDelegate {
     const QVector<ProjectEntry> &entries;
     QListWidget *view;
@@ -42,7 +66,7 @@ public:
         const bool grid=view->viewMode()==QListView::IconMode;
         const bool hovered=opt.state & QStyle::State_MouseOver;
         const bool selected=opt.state & QStyle::State_Selected;
-        const QRect rect=opt.rect.adjusted(0,0,grid?-16:-2,grid?-18:-6);
+        const QRect rect=tileBounds(opt.rect,grid);
         p->save();
         p->setRenderHints(QPainter::Antialiasing|QPainter::SmoothPixmapTransform);
         p->setPen(Qt::NoPen);
@@ -78,18 +102,25 @@ public:
         const int x=grid?rect.x()+14:picture.right()+16;
         const int y=grid?picture.bottom()+10:rect.top()+11;
         const int room=rect.right()-x-13;
+        const int actions=hasMenu(item)?34:0;
         if (grid) {
-            label({x,y,room,22},item.name,15,ui::text,true);
+            label({x,y,room-actions,22},item.name,15,ui::text,true);
             const auto date=dateLabel(item.modified);
             const int right=item.folder?24:(room>=200?73:0);
             label({x,y+25,room-right,18},details(item),12,item.available?ui::muted:ui::danger);
             if (item.folder) workspaceIcon(Glyph::Right).paint(p,{rect.right()-31,y+25,18,18});
             else if (right) label({rect.right()-right-13,y+25,right,18},date,11,ui::muted,false,Qt::AlignRight);
         } else {
-            label({x,y,room-277,22},item.name,15,ui::text,true);
-            label({x,y+25,room-277,18},displayPath(QFileInfo(item.path).absolutePath()),12,ui::muted);
-            label({x+room-264,y,160,48},details(item),12,item.available?ui::muted:ui::danger);
-            label({x+room-107,y,107,48},dateLabel(item.modified),12,ui::muted,false,Qt::AlignRight);
+            const int width=room-actions;
+            label({x,y,width-277,22},item.name,15,ui::text,true);
+            label({x,y+25,width-277,18},index.data(locationRole).toString(),12,ui::muted);
+            label({x+width-264,y,160,48},details(item),12,item.available?ui::muted:ui::danger);
+            label({x+width-107,y,107,48},dateLabel(item.modified),12,ui::muted,false,Qt::AlignRight);
+        }
+        if (actions) {
+            const auto button=menuButton(rect,grid);
+            p->setOpacity(1);
+            workspaceIcon(Glyph::More,QColor(hovered || selected?ui::text:ui::muted)).paint(p,button.adjusted(6,6,-6,-6));
         }
         p->setBrush(Qt::NoBrush);
         p->setPen(QPen(QColor(selected?ui::accent:hovered?ui::dim:ui::bar),selected?2:1));
@@ -116,6 +147,53 @@ QLabel *textLabel(const QString &text,const QString &id={}) {
     label->setObjectName(id);
     return label;
 }
+
+// Keep Home modal until the worker leaves the current package. Cancelling
+// never abandons a live writer or lets a second import race the first.
+class ImportProgress final : public QDialog {
+    QLabel *label;
+    QProgressBar *bar;
+    QPushButton *cancel;
+    std::unique_ptr<QThread> worker;
+    void reject() override {
+        worker->requestInterruption();
+        cancel->setEnabled(false);
+        label->setText(bar->maximum()?"Stopping after this project…":"Stopping scan…");
+    }
+public:
+    explicit ImportProgress(QWidget *parent,const QString &message):QDialog(parent) {
+        setObjectName("homeImportProgress");
+        setWindowTitle("Import folder");
+        setMinimumWidth(420);
+        auto *layout=new QVBoxLayout(this);
+        layout->setSpacing(12);
+        label=textLabel(message);
+        layout->addWidget(label);
+        bar=new QProgressBar;
+        bar->setRange(0,0);
+        layout->addWidget(bar);
+        cancel=new QPushButton("Cancel");
+        cancel->setMinimumHeight(36);
+        cancel->setObjectName("homeImportCancel");
+        connect(cancel,&QPushButton::clicked,this,&ImportProgress::reject);
+        layout->addWidget(cancel,0,Qt::AlignRight);
+    }
+    bool run(std::function<void()> work) {
+        worker.reset(QThread::create(std::move(work)));
+        connect(worker.get(),&QThread::finished,this,&QDialog::accept,Qt::QueuedConnection);
+        worker->start();
+        exec();
+        worker->wait();
+        return cancel->isEnabled();
+    }
+    void updateProgress(int done,int total,const QString &name) {
+        if (!cancel->isEnabled()) return;
+        label->setText(label->fontMetrics().elidedText(
+            QString("%1 of %2   ·   %3").arg(done+1).arg(total).arg(name),Qt::ElideMiddle,380));
+        bar->setRange(0,total);
+        bar->setValue(done);
+    }
+};
 
 QPixmap illustration() {
     QPixmap art(440,280);
@@ -157,7 +235,7 @@ QPixmap illustration() {
 }
 
 ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget *parent)
-    :QWidget(parent),library(library),folders(folders),current(folders.root()) {
+    :QWidget(parent),library(library),folders(folders),current(folders.top()) {
     setObjectName("projectHome");
     setAttribute(Qt::WA_StyledBackground);
     setFocusPolicy(Qt::StrongFocus);
@@ -222,7 +300,12 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     add=sidebar(button("homeNew","  New project",Glyph::Plus),false);
     add->setIcon(workspaceIcon(Glyph::Plus,QColor(ui::well)));
     auto *file=sidebar(button("homeOpen","  Open project…",Glyph::Open),false);
-    connect(add,&QPushButton::clicked,this,[this]{create();});
+    connect(add,&QPushButton::clicked,this,[this]{
+        if (this->folders.configured() && this->folders.accessible(destination())) create();
+        else if (page!=Settings) select(Settings);
+        else changeFolder();
+    });
+    file->setToolTip("Open an existing project in place");
     connect(file,&QPushButton::clicked,this,[this]{browse();});
     nav->addSpacing(24);
     pages[Recent]=sidebar(button("homeRecent","  Recent",Glyph::Back));
@@ -261,6 +344,7 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     top->addWidget(count,0,Qt::AlignVCenter);
     top->addStretch();
     search=new QLineEdit;
+    penText(search);
     search->setObjectName("homeSearch");
     search->setPlaceholderText("Search by name");
     search->setClearButtonEnabled(true);
@@ -280,28 +364,6 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     connect(list,&QPushButton::clicked,this,[this]{setGrid(false);});
     connect(reload,&QPushButton::clicked,this,&ProjectHome::refresh);
     main->addLayout(top);
-    auto *strip=new QWidget;
-    strip->setObjectName("location");
-    auto *location=new QHBoxLayout(strip);
-    location->setContentsMargins(16,9,10,9);
-    location->setSpacing(10);
-    auto *folderIcon=new QLabel;
-    folderIcon->setPixmap(workspaceIcon(Glyph::Open,QColor(ui::accent)).pixmap(20,20));
-    location->addWidget(folderIcon);
-    location->addWidget(textLabel("Project folder"));
-    pathLabel=textLabel({},"muted");
-    pathLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
-    pathLabel->installEventFilter(this);
-    location->addWidget(pathLabel,1);
-    auto *change=button("homeChange","Change folder…",Glyph::Edit);
-    change->setFlat(true);
-    location->addWidget(change);
-    connect(change,&QPushButton::clicked,this,&ProjectHome::changeFolder);
-    auto *stripRow=new QHBoxLayout;
-    stripRow->setContentsMargins(0,0,16,0);
-    stripRow->addWidget(strip);
-    main->addLayout(stripRow);
-
     trail=new QWidget;
     auto *pathRow=new QHBoxLayout(trail);
     pathRow->setContentsMargins(0,0,16,0);
@@ -309,6 +371,16 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     crumbs->setSpacing(3);
     pathRow->addLayout(crumbs);
     pathRow->addStretch();
+    importCopy=button("homeImport","Import copy…",Glyph::Import,"Copy an existing .celproj into this folder");
+    pathRow->addWidget(importCopy);
+    connect(importCopy,&QPushButton::clicked,this,[this]{
+        if (importProject) importProject();
+        if (isVisible()) refresh();
+    });
+    importTree=button("homeImportFolder","Import folder…",Glyph::Open,
+                      "Copy projects and their subfolders into this folder");
+    pathRow->addWidget(importTree);
+    connect(importTree,&QPushButton::clicked,this,&ProjectHome::importFolder);
     addFolder=button("homeNewFolder","New folder",Glyph::Plus);
     pathRow->addWidget(addFolder);
     connect(addFolder,&QPushButton::clicked,this,&ProjectHome::newFolder);
@@ -346,15 +418,18 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     center->addWidget(art,0,Qt::AlignHCenter);
     emptyTitle=textLabel({},"subhead");
     emptyHint=textLabel({},"muted");
+    emptyHint->setWordWrap(true);
+    emptyHint->setAlignment(Qt::AlignCenter);
     center->addWidget(emptyTitle,0,Qt::AlignHCenter);
-    center->addWidget(emptyHint,0,Qt::AlignHCenter);
+    center->addWidget(emptyHint);
     emptyAction=new QPushButton;
     emptyAction->setCursor(Qt::PointingHandCursor);
     center->addWidget(emptyAction,0,Qt::AlignHCenter);
     connect(emptyAction,&QPushButton::clicked,this,[this]{
         if (!search->text().trimmed().isEmpty()) search->clear();
-        else if (page==Projects && this->folders.accessible(current)) create();
-        else if (page==Recent) select(Projects);
+        else if (page==Projects && !this->folders.configured()) select(Settings);
+        else if (page==Projects && libraryError.isEmpty() && this->folders.accessible(current)) create();
+        else if (page==Recent && libraryError.isEmpty()) select(Projects);
         else refresh();
     });
     center->addStretch();
@@ -364,14 +439,35 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     auto *options=new QVBoxLayout(settings);
     options->setContentsMargins(0,10,16,0);
     options->setSpacing(12);
-    options->addWidget(textLabel("Where projects are saved","subhead"));
-    options->addWidget(textLabel("New projects go in the project folder above. Open a subfolder in Projects to save there instead.","muted"));
-    options->addWidget(textLabel("Changing this folder leaves existing projects in place. Recent projects can be on any drive.","muted"));
+    options->addWidget(textLabel("Project library","subhead"));
+    auto explain=[&](QString text) {
+        auto *label=textLabel(text,"muted");
+        label->setWordWrap(true);
+        options->addWidget(label);
+    };
+    explain("Choose one folder on your computer or an external drive. Pluto keeps your catalog and projects together there.");
+    auto *strip=new QWidget;
+    strip->setObjectName("location");
+    auto *location=new QHBoxLayout(strip);
+    location->setContentsMargins(16,9,10,9);
+    location->setSpacing(10);
+    auto *folderIcon=new QLabel;
+    folderIcon->setPixmap(workspaceIcon(Glyph::Open,QColor(ui::accent)).pixmap(20,20));
+    location->addWidget(folderIcon);
+    pathLabel=textLabel({},"muted");
+    pathLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    pathLabel->installEventFilter(this);
+    location->addWidget(pathLabel,1);
+    change=button("homeChange","Choose folder…",Glyph::Open);
+    location->addWidget(change);
+    connect(change,&QPushButton::clicked,this,&ProjectHome::changeFolder);
+    options->addWidget(strip);
+    explain("Folders you create in Projects live only in Pluto. Switching libraries leaves existing projects in place.");
     auto *reset=button("homeDefault","Use Documents",Glyph::Reset);
     options->addWidget(reset,0,Qt::AlignLeft);
     connect(reset,&QPushButton::clicked,this,[this]{
         QString error;
-        if (!changeRoot(ProjectFolders::defaultRoot(),error)) QMessageBox::warning(this,"Project folder",error);
+        if (!changeRoot(ProjectFolders::defaultRoot(),error)) QMessageBox::warning(this,"Project library",error);
     });
     options->addStretch();
     options->addWidget(textLabel("Pluto "+QCoreApplication::applicationVersion(),"muted"));
@@ -380,10 +476,11 @@ ProjectHome::ProjectHome(ProjectLibrary &library,ProjectFolders &folders,QWidget
     setGrid(prefs.value("grid",true).toBool());
 }
 
-void ProjectHome::present(const QString &activeName) {
+void ProjectHome::present(const QString &activeName,const QString &path) {
+    activePath=path;
     back->setVisible(!activeName.isEmpty());
     back->setToolTip(activeName);
-    select(Recent);
+    select(folders.configured()?Recent:Settings);
     show();
     raise();
     setFocus();
@@ -394,26 +491,29 @@ bool ProjectHome::canResume() const {
 }
 
 QString ProjectHome::destination() const {
-    return page==Projects ? current : folders.root();
+    return page==Projects ? current : folders.top();
 }
 
 bool ProjectHome::changeRoot(const QString &path,QString &error) {
     if (!folders.setRoot(path,error)) return false;
-    current=folders.root();
-    select(page==Settings ? Settings : Projects);
+    enter(folders.top());
     return true;
 }
 
 void ProjectHome::changeFolder() {
-    const auto path=QFileDialog::getExistingDirectory(this,"Choose project folder",folders.root());
+    const auto path=QFileDialog::getExistingDirectory(this,"Choose a project library folder",folders.root());
     if (path.isEmpty()) return;
     QString error;
-    if (!changeRoot(path,error)) QMessageBox::warning(this,"Project folder",error);
+    if (!changeRoot(path,error)) QMessageBox::warning(this,"Project library",error);
 }
 
 void ProjectHome::newFolder() {
     bool ok=false;
-    const auto name=QInputDialog::getText(this,"New folder","Folder name",QLineEdit::Normal,{},&ok);
+    QString suggested="New Folder";
+    QSet<QString> used;
+    for (const auto &item:entries) used.insert(item.name.toCaseFolded());
+    for (int i=2;used.contains(suggested.toCaseFolded());++i) suggested=QString("New Folder %1").arg(i);
+    const auto name=penPrompt(this,"New folder","Folder name",QLineEdit::Normal,suggested,&ok);
     if (!ok) return;
     QString error;
     const auto path=folders.createFolder(current,name,error);
@@ -421,8 +521,74 @@ void ProjectHome::newFolder() {
     else enter(path);
 }
 
+void ProjectHome::importFolder() {
+    if (importing || page!=Projects || !folders.accessible(current)) return;
+    QScopedValueRollback<bool> guard(importing,true);
+    const auto target=current;
+    const auto storage=folders;
+    const auto source=QFileDialog::getExistingDirectory(this,"Choose a folder to import",storage.root());
+    if (source.isEmpty()) return;
+    ImportPlan plan;
+    const bool scanned=ImportProgress(this,"Looking for Pluto projects…").run([&]{
+        plan=scanProjects(source,[]{return !QThread::currentThread()->isInterruptionRequested();});
+    });
+    if (!scanned || plan.cancelled) return;
+
+    const auto total=plan.sources.size();
+    const auto quantity=QString::number(total)+(total==1?" project":" projects");
+    const auto location=storage.displayFolder(target);
+    if (location.isEmpty()) {
+        refresh();
+        QMessageBox::warning(this,"Import folder","Reconnect the library drive or choose another destination.");
+        return;
+    }
+    QMessageBox prompt(total?QMessageBox::Question:QMessageBox::Information,"Import folder",{},
+                       total?QMessageBox::Cancel:QMessageBox::Ok,this);
+    prompt.setObjectName("homeImportConfirm");
+    prompt.setTextFormat(Qt::PlainText);
+    prompt.setText(total?"Import "+quantity+" into “"+location+"”?":"No projects found");
+    prompt.setInformativeText(total?
+        "Pluto copies projects and keeps their subfolders. Originals stay in place. "
+        "Projects that haven’t changed since the last import are skipped.":
+        "Choose a folder containing .celproj projects.");
+    if (!plan.problems.isEmpty()) prompt.setDetailedText(plan.problems.join('\n'));
+    if (!total) {prompt.exec();return;}
+    auto *confirm=prompt.addButton("Import",QMessageBox::AcceptRole);
+    confirm->setObjectName("homeImportConfirmButton");
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.exec();
+    if (prompt.clickedButton()!=confirm) return;
+
+    ImportReport report;
+    ImportProgress progress(this,"Preparing project copies…");
+    progress.run([&]{
+        report=importProjects(storage,target,plan,[&](int done,int total,const QString &name){
+            if (QThread::currentThread()->isInterruptionRequested()) return false;
+            QMetaObject::invokeMethod(&progress,[&progress,done,total,name]{
+                progress.updateProgress(done,total,name);
+            },Qt::QueuedConnection);
+            return true;
+        });
+    });
+    enter(target);
+    QMessageBox summary(report.problems.isEmpty()?QMessageBox::Information:QMessageBox::Warning,
+                         "Import folder",{},QMessageBox::Ok,this);
+    summary.setObjectName("homeImportSummary");
+    summary.setTextFormat(Qt::PlainText);
+    summary.setText(report.cancelled?"Import stopped":"Import finished");
+    auto result=QString("%1 imported   ·   %2 skipped").arg(report.imported).arg(report.skipped);
+    if (!report.problems.isEmpty()) {
+        result+=QString("   ·   %1 %2").arg(report.problems.size()).arg(report.problems.size()==1?"issue":"issues");
+        summary.setDetailedText(report.problems.join('\n'));
+    }
+    if (report.cancelled) result+="\nCompleted copies remain in the library.";
+    summary.setInformativeText(result);
+    summary.exec();
+}
+
 void ProjectHome::select(Page to) {
     page=to;
+    const QSignalBlocker block(search);
     search->clear();
     for (Page id:{Recent,Projects,Recovery,Settings}) pages[id]->setChecked(id==to);
     title->setText(to==Recent?"Recent projects":to==Projects?"Projects":to==Recovery?"Recovery":"Settings");
@@ -437,39 +603,60 @@ void ProjectHome::enter(const QString &path) {
 }
 
 void ProjectHome::refresh() {
-    const bool ready=folders.accessible(folders.root());
-    pathLabel->setProperty("displayPath",(ready?QString{}:QString("Unavailable   ·   "))+displayPath(folders.root()));
-    showPath();
+    const bool configured=folders.configured();
+    const auto root=folders.top();
+    const bool ready=configured && folders.accessible(root);
     const auto dest=destination();
-    add->setToolTip("Create in "+QDir::toNativeSeparators(dest));
-    const bool online=dest==folders.root() ? ready : folders.accessible(dest);
+    const bool online=ready && (dest==root || folders.accessible(dest));
+    const auto location=online?folders.displayFolder(dest):QString{};
+    add->setToolTip(online?"Create in "+location:"Choose a library in Settings");
+    if (page==Settings) {
+        change->setText(configured?"Switch library…":"Choose folder…");
+        change->setAccessibleName(change->text());
+        const QString path=configured ? (ready?QString{}:QString("Unavailable   ·   "))+displayPath(folders.root()) :
+                                        QString("No library selected");
+        pathLabel->setProperty("displayPath",path);
+        pathLabel->setToolTip(configured?QDir::toNativeSeparators(folders.root()):QString{});
+        pathLabel->setStyleSheet(configured && !ready?ui::style("color:@danger;"):QString{});
+        body->setCurrentWidget(settings);
+        showPath();
+        return;
+    }
+    libraryError.clear();
+    locations.clear();
     if (page==Projects) {
         while (auto *item=crumbs->takeAt(0)) {
             item->widget()->hide();
             item->widget()->deleteLater();
             delete item;
         }
-        const auto root=folders.root();
         auto crumb=[this](QString path,const QString &name,Glyph glyph) {
-            auto *b=button("homeCrumb",fontMetrics().elidedText(name,Qt::ElideMiddle,128),glyph,path);
+            const auto label=fontMetrics().elidedText(name,Qt::ElideMiddle,width()<1180?60:92);
+            auto *b=button("homeCrumb",QString(label).replace("&","&&"),glyph,name);
             b->setFlat(true);
             connect(b,&QPushButton::clicked,this,[this,path]{enter(path);});
             crumbs->addWidget(b);
         };
         crumb(root,"Projects",Glyph::Open);
-        if (current!=root) {
-            const auto parent=QFileInfo(current).absolutePath();
-            if (parent!=root) crumb(parent,QFileInfo(parent).fileName(),Glyph::Right);
-            crumb(current,QFileInfo(current).fileName(),Glyph::Right);
+        if (online && current!=root) {
+            const auto parent=folders.parentFolder(current);
+            if (parent!=root && !parent.isEmpty()) crumb(parent,folders.folderName(parent),Glyph::Right);
+            crumb(current,folders.folderName(current),Glyph::Right);
         }
-        addFolder->setEnabled(online && QFileInfo(current).isWritable());
+        entries=configured?folders.contents(current,libraryError):QVector<ProjectEntry>{};
+        if (online) locations.insert(current,location);
+        addFolder->setEnabled(online && libraryError.isEmpty());
+        importCopy->setEnabled(addFolder->isEnabled());
+        importTree->setEnabled(addFolder->isEnabled());
+    } else if (page==Recent) {
+        entries=library.recent();
+        if (ready) {
+            const auto paths=folders.destinations();
+            for (const auto &[id,name]:paths) locations.insert(id,name);
+        } else if (configured) libraryError="Reconnect the drive or switch libraries in Settings.";
+    } else {
+        entries=library.recoveries();
     }
-    pathLabel->setToolTip(QDir::toNativeSeparators(folders.root()));
-    pathLabel->setStyleSheet(ready?QString{}:ui::style("color:@danger;"));
-    if (page==Settings) {body->setCurrentWidget(settings);return;}
-    if (page==Recent) entries=library.recent();
-    else if (page==Recovery) entries=library.recoveries();
-    else entries=online ? library.contents(current) : QVector<ProjectEntry>{};
     showEntries();
 }
 
@@ -488,7 +675,11 @@ void ProjectHome::showEntries() {
         row->setText(entry.name);
         row->setData(Qt::UserRole,i);
         row->setFlags(Qt::ItemIsSelectable|Qt::ItemIsEnabled);
-        auto hint=QDir::toNativeSeparators(entry.path);
+        const bool managed=!entry.folderId.isEmpty() || entry.folder;
+        const QString location=managed ? locations.value(entry.folderId,"Projects") :
+                                        displayPath(QFileInfo(entry.path).absolutePath());
+        row->setData(locationRole,location);
+        auto hint=managed?location+" / "+entry.name:QDir::toNativeSeparators(entry.path);
         if (entry.frames>0) hint+=QString("\n%1 frames").arg(entry.frames);
         if (entry.modified.isValid()) hint+=QString(page==Recent?"\nLast used ":"\nModified ")+entry.modified.toString();
         row->setToolTip(hint);
@@ -508,9 +699,11 @@ void ProjectHome::showEntries() {
         emptyAction->setText(action);
     };
     if (!query.isEmpty()) message("No matches","Try another project or folder name.","Clear search");
+    else if (!libraryError.isEmpty()) message("Library unavailable",libraryError,"Try again");
     else if (page==Recent) message("Start your first animation","Create a project or open an existing one to see it here.","Browse projects");
     else if (page==Recovery) message("No recovery copies","If a session is interrupted, available copies appear here.","Refresh");
-    else if (!folders.accessible(current)) message("Folder unavailable","Reconnect the drive or choose another project folder.","Try again");
+    else if (!folders.configured()) message("Set up your library","Choose one folder for all your Pluto projects.","Open Settings");
+    else if (!folders.accessible(current)) message("Folder unavailable","Reconnect the drive or switch libraries in Settings.","Try again");
     else message("This folder is empty","Start a project here or add a subfolder to organize your work.","New project");
 }
 
@@ -539,20 +732,200 @@ void ProjectHome::layoutItems() {
 void ProjectHome::activate(int index) {
     const auto item=entries.at(index);
     if (!item.available) {
-        QMessageBox::information(this,"Project unavailable","Reconnect the drive and refresh, or use Open project to locate the folder.\n\n"+item.path);
+        QMessageBox::information(this,"Project unavailable",item.folderId.isEmpty() && !item.folder ?
+            "Reconnect the drive and refresh, or use Open project to locate the folder.\n\n"+item.path :
+            QString("Reconnect the library drive and refresh Projects."));
     } else if (item.folder) enter(item.path);
     else open(item.path);
 }
 
+void ProjectHome::projectMenu(const ProjectEntry &item,QPoint position) {
+    QMenu menu(this);
+    const bool active=!item.folder && !activePath.isEmpty() && QFileInfo(item.path)==QFileInfo(activePath);
+    const bool canChange=editable(item,activePath);
+    auto *load=menu.addAction(workspaceIcon(Glyph::Open),item.folder?"Open folder":active?"Resume project":"Open project");
+    load->setEnabled(item.available);
+    const bool closeFirst=active && closeAndRename && editable(item,{});
+    auto *rename=menu.addAction(workspaceIcon(Glyph::Edit),closeFirst?"Close and rename…":"Rename…");
+    rename->setEnabled(canChange || closeFirst);
+    auto *move=item.folderId.isEmpty()?nullptr:menu.addAction(workspaceIcon(Glyph::Move),"Move to folder…");
+    if (move) move->setEnabled(item.available);
+    auto *remove=page==Recent ? menu.addAction(workspaceIcon(Glyph::Minus),"Remove from Recent") : nullptr;
+    menu.addSeparator();
+    auto *trash=menu.addAction(workspaceIcon(Glyph::Trash,QColor(ui::danger)),item.folder?"Delete empty folder…":"Move to Trash…");
+    trash->setEnabled(canChange);
+    const auto *action=menu.exec(position);
+    if (!action) return;
+    if (action==load) item.folder?enter(item.path):open(item.path);
+    else if (action==rename) item.folder?renameFolder(item):renameProject(item);
+    else if (action==move) moveItem(item);
+    else if (action==trash) item.folder?removeFolder(item):trashProject(item);
+    else if (action==remove) {
+        QString error;
+        if (!library.forget(item.path,error)) QMessageBox::warning(this,"Remove from Recent",error);
+        refresh();
+    }
+}
+
+void ProjectHome::moveItem(const ProjectEntry &item) {
+    auto choices=folders.destinations(item.folder?item.path:QString{});
+    choices.removeIf([&](const auto &pair){return pair.first==item.folderId;});
+    if (choices.isEmpty()) {
+        QMessageBox::information(this,"Move to folder","Create another folder in Projects first.");
+        return;
+    }
+    QDialog dialog(this);
+    dialog.setWindowTitle("Move to folder");
+    dialog.setMinimumWidth(400);
+    dialog.resize(480,380);
+    auto *layout=new QVBoxLayout(&dialog);
+    auto *heading=textLabel("Move “"+item.name+"” to");
+    heading->setWordWrap(true);
+    layout->addWidget(heading);
+    auto *list=new QListWidget;
+    list->setObjectName("homeDestinations");
+    list->setAccessibleName("Destination folder");
+    list->setTextElideMode(Qt::ElideMiddle);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    list->setVerticalScrollMode(QListView::ScrollPerPixel);
+    list->setCursor(Qt::PointingHandCursor);
+    for (const auto &[id,name]:choices) {
+        auto *row=new QListWidgetItem(workspaceIcon(Glyph::Open),name,list);
+        row->setData(Qt::UserRole,id);
+        row->setToolTip(name);
+        row->setSizeHint({0,40});
+    }
+    layout->addWidget(list,1);
+    auto *actions=new QDialogButtonBox(QDialogButtonBox::Cancel);
+    auto *move=actions->addButton("Move",QDialogButtonBox::AcceptRole);
+    move->setObjectName("homeMove");
+    move->setEnabled(false);
+    for (auto *action:actions->buttons()) action->setMinimumHeight(36);
+    layout->addWidget(actions);
+    connect(list,&QListWidget::itemSelectionChanged,&dialog,[=]{move->setEnabled(!list->selectedItems().isEmpty());});
+    connect(actions,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+    connect(actions,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+    if (dialog.exec()!=QDialog::Accepted || list->selectedItems().isEmpty()) return;
+    const auto target=list->selectedItems().first()->data(Qt::UserRole).toString();
+    QString error;
+    if (!folders.moveItem(item,target,error)) QMessageBox::warning(this,"Move to folder",error);
+    else {
+        enter(target);
+        selectItem(item.path);
+    }
+}
+
+void ProjectHome::renameFolder(const ProjectEntry &item) {
+    bool ok=false;
+    const auto name=penPrompt(this,"Rename folder","Folder name",QLineEdit::Normal,item.name,&ok);
+    if (!ok || name==item.name) return;
+    QString error;
+    if (!folders.renameFolder(item.path,name,error)) QMessageBox::warning(this,"Rename folder",error);
+    else search->clear();
+    refresh();
+    selectItem(item.path);
+}
+
+void ProjectHome::removeFolder(const ProjectEntry &item) {
+    QMessageBox prompt(QMessageBox::Warning,"Delete empty folder",{},QMessageBox::Cancel,this);
+    prompt.setTextFormat(Qt::PlainText);
+    prompt.setText(QString("Delete “%1” from Projects?").arg(item.name));
+    prompt.setInformativeText("Only empty folders can be deleted.");
+    auto *confirm=prompt.addButton("Delete folder",QMessageBox::DestructiveRole);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.exec();
+    if (prompt.clickedButton()!=confirm) return;
+    QString error;
+    if (!folders.removeFolder(item.path,error)) QMessageBox::warning(this,"Delete folder",error);
+    refresh();
+}
+
+void ProjectHome::renameProject(const ProjectEntry &item) {
+    bool ok=false;
+    const bool active=!activePath.isEmpty() && QFileInfo(item.path)==QFileInfo(activePath);
+    if (active && !closeAndRename) return;
+    const auto name=penPrompt(this,active?"Close and rename":"Rename project",
+                                          "Project name",QLineEdit::Normal,item.name,&ok);
+    if (!ok || name==item.name) return;
+    QString error;
+    const auto path=active ? closeAndRename(item,name,error) : library.renameProject(item,name,activePath,error);
+    if (path.isEmpty() && error.isEmpty()) return;
+    if (!error.isEmpty()) QMessageBox::warning(this,"Rename project",error);
+    if (!path.isEmpty()) search->clear();
+    refresh();
+    selectItem(path);
+}
+
+void ProjectHome::selectItem(const QString &path) {
+    for (int i=0;i<items->count();++i) {
+        if (entries.at(items->item(i)->data(Qt::UserRole).toInt()).path!=path) continue;
+        items->setCurrentRow(i);
+        items->scrollToItem(items->item(i));
+        break;
+    }
+}
+
+void ProjectHome::trashProject(const ProjectEntry &item) {
+    QMessageBox prompt(QMessageBox::Warning,"Move project to Trash",{},QMessageBox::Cancel,this);
+    prompt.setTextFormat(Qt::PlainText);
+    prompt.setText(QString("Move “%1” to Trash?").arg(item.name));
+    const auto location=item.folderId.isEmpty()?QDir::toNativeSeparators(item.path):
+                        locations.value(item.folderId,"Projects")+" / "+item.name;
+    prompt.setInformativeText("This moves the entire project and its contents to Trash.\n\n"+location);
+    auto *confirm=prompt.addButton("Move to Trash",QMessageBox::DestructiveRole);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.exec();
+    if (prompt.clickedButton()!=confirm) return;
+    QString error;
+    library.moveToTrash(item,activePath,error);
+    if (!error.isEmpty()) QMessageBox::warning(this,"Move project to Trash",error);
+    refresh();
+}
+
 bool ProjectHome::eventFilter(QObject *object,QEvent *event) {
+    if (!items) return QWidget::eventFilter(object,event);
     if (event->type()==QEvent::Resize) {
         if (object==pathLabel) showPath();
         else if (object==items->viewport()) layoutItems();
+    }
+    if (object==items->viewport() && (event->type()==QEvent::MouseButtonPress ||
+            event->type()==QEvent::ContextMenu || event->type()==QEvent::ToolTip)) {
+        const bool context=event->type()==QEvent::ContextMenu;
+        const bool hint=event->type()==QEvent::ToolTip;
+        const auto pos=context?static_cast<QContextMenuEvent *>(event)->pos():
+            hint?static_cast<QHelpEvent *>(event)->pos():static_cast<QMouseEvent *>(event)->position().toPoint();
+        if (auto *row=items->itemAt(pos)) {
+            const auto item=entries.at(row->data(Qt::UserRole).toInt());
+            const auto button=menuButton(tileBounds(items->visualItemRect(row),grid->isChecked()),grid->isChecked());
+            if (hasMenu(item) && (context || button.contains(pos))) {
+                if (hint) {
+                    QToolTip::showText(items->viewport()->mapToGlobal(pos),item.folder?"Folder actions":"Project actions",
+                                       items->viewport(),button);
+                    return true;
+                }
+                if (context || static_cast<QMouseEvent *>(event)->button()==Qt::LeftButton) {
+                    items->setCurrentItem(row);
+                    projectMenu(item,items->viewport()->mapToGlobal(context?pos:button.bottomLeft()));
+                    return true;
+                }
+            }
+        }
     }
     if (object==items && event->type()==QEvent::KeyPress) {
         const int key=static_cast<QKeyEvent *>(event)->key();
         if ((key==Qt::Key_Return || key==Qt::Key_Enter) && items->currentItem()) {
             activate(items->currentItem()->data(Qt::UserRole).toInt());
+            return true;
+        }
+        if (items->currentItem() && (key==Qt::Key_F2 || key==Qt::Key_Delete || key==Qt::Key_Menu ||
+            (key==Qt::Key_F10 && static_cast<QKeyEvent *>(event)->modifiers()==Qt::ShiftModifier))) {
+            const auto item=entries.at(items->currentItem()->data(Qt::UserRole).toInt());
+            if (!hasMenu(item) || static_cast<QKeyEvent *>(event)->isAutoRepeat()) return true;
+            if ((editable(item,activePath) || (closeAndRename && editable(item,{}))) && key==Qt::Key_F2)
+                item.folder?renameFolder(item):renameProject(item);
+            else if (editable(item,activePath) && key==Qt::Key_Delete)
+                item.folder?removeFolder(item):trashProject(item);
+            else projectMenu(item,items->viewport()->mapToGlobal(items->visualItemRect(items->currentItem()).center()));
             return true;
         }
     }
@@ -563,8 +936,10 @@ void ProjectHome::keyPressEvent(QKeyEvent *event) {
     if (event->matches(QKeySequence::Find)) {
         if (page!=Settings) {search->setFocus();search->selectAll();}
     } else if (event->matches(QKeySequence::Refresh)) refresh();
-    else if (event->key()==Qt::Key_Backspace && page==Projects && current!=folders.root())
-        enter(QFileInfo(current).absolutePath());
+    else if (event->key()==Qt::Key_Backspace && page==Projects && current!=folders.top()) {
+        const auto parent=folders.parentFolder(current);
+        enter(parent.isEmpty()?folders.top():parent);
+    }
     else QWidget::keyPressEvent(event);
 }
 }

@@ -81,6 +81,17 @@ struct Studio {
         QPainter p(&surface);
         ui.overlay(p,view);
     }
+    void barAction(bool last) {
+        paint();
+        QRectF bar;
+        for (int y=0;y<552;y+=6) for (int x=0;x<802;x+=6)
+            if (ui.cursorAt({double(x),double(y)},view)==Qt::PointingHandCursor)
+                bar|=QRectF(x,y,1,1);
+        CHECK(bar.width()>75);
+        const QPointF at(last?bar.right()-10:bar.left()+10,bar.center().y());
+        CHECK(ui.press(at,view,{}));
+        ui.move(at,view,{},true);
+    }
     void undo() {CHECK(s.history(true));ui.sync();}
 };
 
@@ -122,7 +133,11 @@ void editNodes() {
     t.click("pathRemove");
     CHECK(t.s.row().vectorArt->shapes.size()==2);
     auto *slider=t.get<QSlider>("pathWeight");
-    t.get<QDoubleSpinBox>("pathWidth")->setValue(MaxBrushSize);
+    auto *readout=t.get<QDoubleSpinBox>("pathWidth");
+    CHECK(slider->height()==26 && readout->height()==24 && slider->width()>=38);
+    CHECK(slider->geometry().center().y()==readout->geometry().center().y() &&
+          slider->geometry().right()<readout->geometry().left());
+    readout->setValue(MaxBrushSize);
     CHECK(t.item().width==MaxBrushSize && slider->value()==MaxBrushSize*10);
     t.undo();
     const auto before=t.s.before.size();
@@ -152,7 +167,7 @@ void draw() {
     CHECK(near(t.path(0).elementAt(1),{72,54}) && near(t.path(0).elementAt(2),{137,70}));
     CHECK(t.item(0).stroke==QColor("#c74a7e"));
     t.drag({93,120},{93,120});
-    t.click("pathClose");
+    t.barAction(true);
     CHECK(near(t.path(0).currentPosition(),{40,60}));
     t.click("pathPen");
     t.click("pathCompound");
@@ -174,6 +189,28 @@ void draw() {
     CHECK(t.s.row().vectorArt->shapes.size()==5);
 }
 
+void penSelection() {
+    Studio t;
+    auto *x=t.get<QDoubleSpinBox>("pathX");
+    CHECK(!x->isVisible());
+    t.click("pointPrecision");
+    CHECK(x->isVisible() && x->value()==30);
+    t.click("pointAdd");
+    t.drag({170,80},{170,80});
+    CHECK(!x->isVisible() && !t.s.dirty());
+    t.drag({170,80},{180,85});
+    CHECK(near(t.path().elementAt(0),{40,85}) && near(t.path().elementAt(3),{180,85}));
+    CHECK(near(t.path().elementAt(4),{130,140}) && t.s.before.size()==1);
+    t.click("pointSubtract");
+    t.drag({180,85},{180,85});
+    CHECK(x->isVisible() && x->value()==40);
+    t.click("pointReplace");
+    t.drag({130,140},{130,140});
+    CHECK(x->value()==130 && t.s.before.size()==1);
+    CHECK(!t.get<QDoubleSpinBox>("pathTrimStart")->isVisible());
+    t.click("pathTrimDetails");
+    CHECK(t.get<QDoubleSpinBox>("pathTrimStart")->isVisible());
+}
 void selectionAndInterruption() {
     Studio t;
     t.drag({170,80},{170,80},Qt::ShiftModifier);
@@ -225,13 +262,27 @@ void animate() {
     CHECK(morphFrames(t.s.row().morph)==QVector<int>({0,20}) && t.s.target.frame==20);
     t.ui.seek(10);
     CHECK(near(t.s.row().vectorAt(10).shapes[1].path.elementAt(0),{42.5,82.5}));
-    CHECK(t.ui.toggleKey() && t.s.row().morph.value({1,0}).contains(10));
+    t.barAction(false);
+    CHECK(t.s.row().morph.value({1,0}).contains(10) && !t.s.row().morph.contains({0,0}));
     CHECK(t.ui.toggleKey() && !t.s.row().morph.value({1,0}).contains(10));
     t.click("morphAll");
     CHECK(t.s.row().morph.size()==before.elementCount());
+    t.click("morphScope");
     t.click("morphDelete");
     CHECK(!morphFrames(t.s.row().morph).contains(10));
+    auto &art=*t.s.project.doc.layers[0].vectorArt;
+    art.shapes[1].hiddenSegments={{.2,.8}};
+    const auto tracks=t.s.row().morph;
+    t.ui.sync();
+    t.click("pathRestoreCuts");
+    CHECK(t.s.row().vectorArt->shapes[1].hiddenSegments.isEmpty() && t.s.row().morph==tracks);
+    t.undo();
+    CHECK(t.s.row().vectorArt->shapes[1].hiddenSegments.size()==1 && t.s.row().morph==tracks);
     const auto posed=t.s.row().vectorAt(10);
+    t.click("morphScope");
+    t.click("morphCancelScope");
+    CHECK(t.ui.morphing() && t.s.row().morph==tracks);
+    t.click("morphScope");
     t.click("morphFreeze");
     CHECK(!t.ui.morphing() && t.s.row().morph.isEmpty() && *t.s.row().vectorArt==posed);
     t.undo();
@@ -245,7 +296,7 @@ void animate() {
 }
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
-    try {editNodes();draw();selectionAndInterruption();animate();}
+    try {editNodes();draw();penSelection();selectionAndInterruption();animate();}
     catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}
     return 0;
 }

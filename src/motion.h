@@ -1,5 +1,6 @@
 #pragma once
 #include <QMap>
+#include <QJsonArray>
 #include <QSize>
 #include <QString>
 #include <QTransform>
@@ -22,6 +23,11 @@ double channelDefault(int channel);
 struct EaseCurve {
     double x1=.25, y1=.1, x2=.25, y2=1.;
     bool overshoot=false;
+    // Preset controls stay independent of the custom Bézier handles.
+    double strength=1., amplitude=1., period=.3;
+    bool tuned() const {return strength!=1. || amplitude!=1. || period!=.3;}
+    QJsonArray encode() const;
+    static std::optional<EaseCurve> decode(const QJsonArray &,int schema=23);
     bool valid() const;
     double value(double t) const;
     bool operator==(const EaseCurve &) const = default;

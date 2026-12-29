@@ -1,4 +1,6 @@
 #include "canvas.h"
+#include "brush_context.h"
+#include "vector_erase_bar.h"
 #include <QtWidgets>
 #include <iostream>
 #include <stdexcept>
@@ -71,6 +73,177 @@ struct Fixture {
     }
 };
 
+void brushOverrides() {
+    Fixture f;
+    f.canvas.brush.target=InkTarget::Pixel;
+    const auto original=f.canvas.brush;
+    f.canvas.nextStroke=original;
+    f.canvas.nextStroke->target=InkTarget::VectorShape;
+    BrushOutput output(f.canvas,f.s);
+    output.sync();
+    CHECK(output.text().contains("1× Shape"));
+    f.mouse({40,100},{200,100});
+    CHECK(f.shapes().size()==1 && f.shapes().first().width==0);
+    CHECK(!f.canvas.nextStroke && f.canvas.brush==original);
+    output.sync();
+    CHECK(output.text().contains("Needs pixels"));
+    const auto points=f.s.trace.points.size();
+    PressureTest strip(f.canvas);
+    const auto idle=strip.grab().toImage();
+    QTabletEvent pen(QEvent::TabletPress,&f.pen,{20,10},{20,10},.42,24,-20,0,0,0,
+        Qt::NoModifier,Qt::LeftButton,Qt::LeftButton);
+    QApplication::sendEvent(&strip,&pen);
+    CHECK(strip.grab().toImage()!=idle && f.s.trace.points.size()==points && f.canvas.brush==original);
+}
+
+void effectHandles() {
+    Fixture f;
+    f.box();
+    auto &view=f.canvas.fx;
+    view.active=true;
+    view.index=0;
+    auto &layer=f.row();
+    layer.motion.tracks[Rotation].base=90;
+    layer.effects={makeEffect(Fx::Shadow)};
+    auto &effect=layer.effects[0];
+    const QPointF center(240,150);
+    QPointF moved;
+    int commits=0;
+    f.canvas.effectMoved=[&](int i,QPointF delta,bool done,int linked,QPointF) {
+        CHECK(!i && linked==-1);
+        moved=delta;
+        if (done) ++commits;
+    };
+    f.mouse(center+QPointF(8,12),center+QPointF(28,22));
+    CHECK(commits==1 && QLineF(moved,{28,22}).length()<.001);
+    effect.params[4].base=1;
+    f.mouse(center+QPointF(-12,8),center+QPointF(8,18));
+    CHECK(commits==2 && QLineF(moved,{18,-8}).length()<.001);
+    effect=makeEffect(Fx::Stroke);
+    f.mouse(center+QPointF(36,0),center+QPointF(57,8));
+    CHECK(commits==3 && std::abs(moved.x()-25)<.001);
+    view.comparison=1;
+    f.canvas.returnToEffect=[&]{view.comparison=0;};
+    const auto back=f.canvas.sceneTransform().inverted().map(f.canvas.sceneTransform().map(center)+QPointF(0,35));
+    f.mouse(back,back);
+    CHECK(view.comparison==0 && commits==3);
+}
+
+void effectSampling() {
+    Fixture f;
+    f.box();
+    auto &doc=f.s.project.doc;
+    auto foreground=f.row();
+    foreground.id=doc.nextId++;
+    foreground.vectorArt->shapes[0].fill=Qt::red;
+    f.row().vectorArt->shapes[0].fill=Qt::green;
+    f.row().effects={makeEffect(Fx::Chroma)};
+    doc.layers.prepend(foreground);
+    f.s.select({1,0,0});
+    auto &view=f.canvas.fx;
+    view.active=view.picking=true;
+    view.index=0;
+    QColor sampled;
+    f.canvas.effectPicked=[&](QColor c){sampled=c;};
+    const auto exported=doc.image(0);
+    f.mouse({125,110},{125,110});
+    CHECK(sampled==Qt::red);
+    view.inspect.layerOnly=true;
+    f.mouse({125,110},{125,110});
+    CHECK(sampled==Qt::green);
+    view.picking=false;
+    view.inspect.matte=1;
+    const auto black=f.canvas.grab().toImage();
+    view.inspect.matte=2;
+    CHECK(black!=f.canvas.grab().toImage() && doc.image(0)==exported && f.s.before.isEmpty());
+    view.inspect.matte=0;
+    f.row().effects={makeEffect(Fx::Sharpness)};
+    f.canvas.effectDivisor=4;
+    const auto reduced=f.canvas.grab().toImage();
+    view.inspect.full=true;
+    CHECK(reduced!=f.canvas.grab().toImage());
+    view.inspect.full=false;
+    CHECK(reduced==f.canvas.grab().toImage() && f.canvas.effectDivisor==4);
+}
+
+void mixedVectorTools() {
+    Fixture f;
+    auto &doc=f.s.project.doc;
+    // A vector, nested in an animated artwork group above a raster sibling.
+    // All pointer inputs below are stage positions after the three shifts.
+    doc.layers.removeFirst();
+    doc.layers[0].motion.tracks[PositionX].base=30;
+    auto &items=doc.layers[0].drawings[0].artwork;
+    Artwork art;
+    art.vectorArt=VectorArt{};
+    art.pixels.size=doc.size;
+    art.motion.tracks[PositionX].base=10;
+    art.stack.depth=1;
+    items.prepend(art);
+    Artwork group;
+    group.pixels.size=doc.size;
+    group.stack.group=true;
+    group.motion.tracks[PositionX].base=20;
+    items.prepend(group);
+    QImage mark(page,QImage::Format_ARGB32_Premultiplied);
+    mark.fill(0);
+    mark.setPixelColor(390,42,Qt::blue);
+    items[2].pixels.importImage(mark);
+    f.s.artworkScope=true;
+    f.s.select({0,0,1});
+    CHECK(doc.valid() && f.s.graphicChild());
+    const auto paths=[&]() -> const QVector<VectorShape> & {return f.s.artwork()->vectorArt->shapes;};
+    f.canvas.penSize=8;
+    f.mouse({85,45},{200,45});
+    CHECK(paths().size()==1 && paths().first().path.elementAt(0).x==25);
+    CHECK(doc.image(0).pixelColor(100,45)==Qt::red && !f.s.row().vectorArt);
+    f.canvas.tool=Tool::Figure;
+    f.canvas.figureKind=FigureKind::Rectangle;
+    f.canvas.figureStyle=FigureStyle::Outline;
+    f.mouse({100,80},{160,130});
+    CHECK(paths().size()==2 && paths().last().path.boundingRect()==QRectF(40,80,60,50));
+    f.canvas.tool=Tool::Fill;
+    f.canvas.color=Qt::green;
+    f.mouse({112,100},{112,100});
+    CHECK(paths().last().fill==Qt::green && doc.image(0).pixelColor(112,100)==Qt::green);
+    CHECK(fillReference(f.s,{}).pixelColor(52,100)==Qt::green);
+    FillOptions reference;
+    reference.reference=FillOptions::Reference::Visible;
+    CHECK(fillReference(f.s,reference).pixelColor(52,100)==Qt::green);
+    f.s.select({0,0,2});
+    reference.rowId=f.s.row().id;
+    reference.artName=f.s.drawing()->artwork.at(1).name;
+    reference.artIndex=1;
+    for (auto scope:{FillOptions::Reference::Row,FillOptions::Reference::Artwork}) {
+        reference.reference=scope;
+        CHECK(fillReference(f.s,reference).pixelColor(82,100)==Qt::green);
+    }
+    f.s.select({0,0,1});
+    f.canvas.tool=Tool::Select;
+    f.mouse({80,65},{175,149});
+    CHECK(f.canvas.hasSelection());
+    f.mouse({114,98},{214,98});
+    CHECK(paths().size()==2 && paths().last().path.boundingRect()==QRectF(140,80,60,50));
+    CHECK(doc.image(0).pixelColor(212,100)==Qt::green && !doc.image(0).pixelColor(112,100).alpha());
+    CHECK(f.canvas.clearSelectedPixels() && paths().size()==1 && f.canvas.history(true) && paths().size()==2);
+    f.canvas.clearSelection();
+    f.canvas.tool=Tool::Eraser;
+    f.canvas.wholePathEraser=true;
+    f.mouse({107,32},{107,59});
+    CHECK(paths().size()==1 && paths().first().fill==Qt::green);
+    CHECK(doc.valid() && f.s.drawing()->artwork.size()==3 && doc.image(0).pixelColor(420,42)==Qt::blue);
+    const auto history=f.s.before.size();
+    doc.layers[0].drawings[0].artwork[0].locked=true;
+    f.canvas.tool=Tool::Pen;
+    f.mouse({80,180},{235,180});
+    f.canvas.tool=Tool::Fill;
+    f.canvas.color=Qt::red;
+    f.mouse({212,100},{212,100});
+    f.canvas.tool=Tool::Figure;
+    f.mouse({88,180},{203,265});
+    CHECK(f.s.before.size()==history && paths().size()==1 && paths().first().fill==Qt::green);
+}
+
 void largeBrush() {
     Fixture f;
     f.canvas.brush.maxSize=MaxBrushSize;
@@ -82,6 +255,67 @@ void largeBrush() {
     CHECK(decodeVector(encodeVector(art))==art);
     CHECK(f.canvas.history(true) && f.shapes().isEmpty());
     CHECK(f.canvas.history(false) && *f.row().vectorArt==art);
+}
+
+void animatedDrawingTools() {
+    Fixture f;
+    VectorEraseBar controls(f.canvas,f.s);
+    f.canvas.changed=[&]{controls.sync(f.canvas.tool==Tool::Eraser);};
+    auto &v=f.row();
+    VectorShape line;
+    line.path=QPainterPath(QPointF(48,50));
+    line.path.lineTo({260,50});
+    auto vertical=line;
+    vertical.path=QPainterPath(QPointF(120,30));
+    vertical.path.lineTo({120,180});
+    v.vectorArt=VectorArt{{line,vertical}};
+    v.morph[{0,0}]={{0,{{48,50},Ease::Linear}},{10,{{48,150},Ease::Linear}}};
+    v.morph[{0,1}]={{0,{{260,50},Ease::Linear}},{10,{{260,150},Ease::Linear}}};
+    f.s.select({0,5,0});
+    const auto before=f.row().morph;
+    f.canvas.tool=Tool::Eraser;
+    controls.sync(true);
+    const auto choose=[&](const char *id){
+        auto *button=controls.findChild<QPushButton *>(id);
+        CHECK(button && !button->isHidden() && button->isEnabled());
+        button->click();
+    };
+    choose("eraseTrim");
+    CHECK(f.canvas.trimEraser && !f.canvas.wholePathEraser);
+    f.mouse({75,85},{75,115});
+    CHECK(f.shapes().first().hiddenSegments.size()==1 && f.row().morph==before);
+    CHECK(f.s.project.doc.image(5).pixelColor(85,100).alpha()==0);
+    CHECK(f.s.project.doc.image(5).pixelColor(155,100).alpha()>0);
+    f.row().locked=true;
+    CHECK(!f.canvas.restoreVectorCuts(0));
+    f.row().locked=false;
+    choose("eraseRestore");
+    CHECK(f.shapes().first().hiddenSegments.isEmpty() && f.row().morph==before);
+    CHECK(f.canvas.history(true) && !f.shapes().first().hiddenSegments.isEmpty());
+    CHECK(f.canvas.history(true) && f.shapes().first().hiddenSegments.isEmpty());
+    choose("eraseWhole");
+    CHECK(f.canvas.wholePathEraser && !f.canvas.trimEraser);
+    const auto initial=f.canvas.grab().toImage();
+    const auto image=f.s.project.doc.image(5);
+    const auto pos=f.canvas.artworkTransform().map(QPointF{75,100});
+    QHoverEvent hover(QEvent::HoverMove,pos,pos,QPointF{-1,-1});
+    QApplication::sendEvent(&f.canvas,&hover);
+    CHECK(f.canvas.eraseHover==pos);
+    CHECK(f.canvas.grab().toImage()!=initial);
+    CHECK(f.s.project.doc.image(5)==image && f.s.before.isEmpty());
+    choose("eraseCut");
+    CHECK(!f.canvas.eraseHover && !f.canvas.trimEraser && !f.canvas.wholePathEraser);
+    f.mouse({75,85},{75,115});
+    CHECK(f.shapes().first().hiddenSegments.size()==1 && f.row().morph==before);
+    CHECK(f.s.project.doc.image(5).pixelColor(75,100).alpha()==0);
+    CHECK(f.s.project.doc.image(5).pixelColor(90,100).alpha()>0);
+    CHECK(f.canvas.history(true));
+    f.canvas.tool=Tool::Smudge;
+    f.mouse({48,100},{80,100});
+    CHECK(f.s.before.size()==1 && f.row().morph.value({0,0}).contains(5));
+    CHECK(f.row().vectorAt(5).shapes.first().path.elementAt(0).x>70);
+    CHECK(f.row().vectorAt(0).shapes.first().path==line.path && f.row().vectorAt(10).shapes.first().path.elementAt(0).x==48);
+    CHECK(f.canvas.history(true) && f.row().morph==before && f.shapes().first()==line);
 }
 
 void uniformAndPressure() {
@@ -181,6 +415,93 @@ void transformedFill() {
     CHECK(f.shapes().size()==2);
     CHECK(QLineF(f.shapes().last().path.elementAt(0),QPointF(20,225)).length()<1.e-6);
     CHECK(QLineF(f.shapes().last().path.currentPosition(),QPointF(170,225)).length()<1.e-6);
+}
+
+void networkFill() {
+    Fixture f;
+    auto &doc=f.s.project.doc;
+    f.canvas.tool=Tool::Fill;
+    // The target is empty and shifted. Two other rows close the rectangle,
+    // one of them a locked, animated artwork child.
+    Layer edges{doc.nextId++,"Edges",true,true,{}};
+    VectorShape left;
+    left.path.moveTo(40,40);left.path.lineTo(40,180);left.path.lineTo(230,180);
+    edges.vectorArt=VectorArt{{left}};
+    doc.layers.append(edges);
+    auto &drawing=doc.layers[1].drawings.first();
+    drawing.end=24;
+    Artwork child;
+    child.pixels.size=doc.size;
+    child.motion.tracks[PositionX].base=30;
+    child.locked=true;
+    VectorShape right;
+    right.path.moveTo(10,40);right.path.lineTo(200,40);right.path.lineTo(200,180);
+    child.vectorArt=VectorArt{{right}};
+    drawing.artwork.append(child);
+    f.row().motion.tracks[PositionX].base=25;
+    f.canvas.rotate(90);
+    f.canvas.flip(true);
+    auto tap=[&]{f.mouse({140,80},{140,80});};
+    CHECK(doc.valid());tap();
+    CHECK(!f.s.dirty());
+    f.canvas.vectorAllLayers=true;
+    doc.layers[2].visible=false;
+    tap();CHECK(!f.s.dirty());
+    doc.layers[2].visible=true;
+    tap();
+    CHECK(f.shapes().size()==1 && f.shapes().first().path.contains({115,80}));
+    CHECK(doc.image(0).pixelColor(140,80)==Qt::red && doc.image(0).pixelColor(245,80).alpha()==0);
+    CHECK(doc.layers[2].vectorArt==edges.vectorArt && doc.layers[1].drawings.first().artwork.last().vectorArt==child.vectorArt);
+    CHECK(f.canvas.history(true) && f.shapes().isEmpty());
+    // A real break and an unrelated open stroke. Highlight only the gap
+    // which lets the tapped region leak into the exterior.
+    auto &outline=doc.layers[2].vectorArt->shapes[0].path;
+    outline.setElementPositionAt(2,222,180);
+    outline.moveTo(315,207);outline.lineTo(368,209);
+    f.canvas.vectorCloseGap=7;
+    tap();
+    CHECK(f.shapes().isEmpty() && f.canvas.vectorGaps.size()==1);
+    const auto gap=f.canvas.vectorGaps.first();
+    CHECK(std::abs(gap.length()-8)<.1 && QLineF(gap.center(),QPointF(201,180)).length()<.1);
+    f.canvas.vectorCloseGap=8;
+    tap();
+    CHECK(f.canvas.vectorGaps.isEmpty() && f.shapes().size()==1 && doc.valid());
+    CHECK(doc.layers[2].vectorArt->shapes.first().path.elementAt(2).x==222);
+    CHECK(f.canvas.history(true));
+    // The endpoint now ends above the middle of the lower edge.
+    doc.layers[2].vectorArt->shapes.first().path.setElementPositionAt(2,263,180);
+    doc.layers[1].drawings.first().artwork.last().vectorArt->shapes.first().path.setElementPositionAt(2,200,174);
+    f.canvas.vectorCloseGap=0;
+    tap();
+    CHECK(f.shapes().isEmpty() && f.canvas.vectorGaps.size()==1);
+    CHECK(std::abs(f.canvas.vectorGaps.first().length()-6)<.1);
+    f.canvas.vectorCloseGap=6;
+    tap();
+    CHECK(f.shapes().size()==1 && f.canvas.vectorGaps.isEmpty());
+
+    // A cross-layer divider almost reaches the bottom of a closed outline.
+    // The gap control should still work when the outside is already closed.
+    Fixture split;
+    split.canvas.tool=Tool::Fill;
+    split.canvas.vectorAllLayers=true;
+    split.canvas.vectorCloseGap=6;
+    VectorShape boxOutline,divider;
+    boxOutline.path.addRect(40,40,190,140);
+    split.row().vectorArt->shapes.append(boxOutline);
+    divider.path.moveTo(130,40);
+    divider.path.lineTo(130,174);
+    Layer middle{split.s.project.doc.nextId++,"Divider",true,true,{}};
+    middle.vectorArt=VectorArt{{divider}};
+    split.s.project.doc.layers.append(middle);
+    split.mouse({90,80},{90,80});
+    CHECK(split.shapes().size()==2 && split.shapes().last().fill.alpha()==0);
+    CHECK(split.shapes().first().path.contains({90,80}) && !split.shapes().first().path.contains({190,80}));
+    split.canvas.color=Qt::blue;
+    split.mouse({90,80},{90,80});
+    CHECK(split.shapes().size()==2 && split.shapes().last().fill.alpha()==0);
+    CHECK(split.shapes().first().fill==Qt::blue);
+    split.mouse({90,80},{90,80});
+    CHECK(split.s.before.size()==2);
 }
 
 void boundaries() {
@@ -372,10 +693,16 @@ void coincidentCopies() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
+        mixedVectorTools();
+        brushOverrides();
+        effectHandles();
+        effectSampling();
         largeBrush();
+        animatedDrawingTools();
         uniformAndPressure();
         gestures();
         transformedFill();
+        networkFill();
         boundaries();
         barriers();
         symmetryInStageSpace();

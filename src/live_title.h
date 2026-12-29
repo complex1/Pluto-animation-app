@@ -12,8 +12,10 @@ public:
     ~LiveTitle() override;
     void open(bool reveal=false,bool selectText=false);
     bool revealing() const;
+    QRectF moveGrip() const;
     std::function<void(bool)> history;
     quint64 continueTypingFrom() const;
+    std::function<void(QString)> propertyRequested;
     void sync() override;
     void overlay(QPainter &,const QTransform &) const override;
     bool press(QPointF,const QTransform &,Qt::KeyboardModifiers) override;

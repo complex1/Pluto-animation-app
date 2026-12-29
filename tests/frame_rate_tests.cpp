@@ -11,6 +11,41 @@ namespace {
 #include "rate_media_tests.inc"
 #include "rate_tracks_tests.inc"
 
+void checkArtworkRate() {
+    auto doc=Document::create(false,{96,72},12,"Host",24);
+    auto source=Document::create(false,doc.size,12,"Face",8);
+    doc.symbols.append({"face",source,doc.size,source.fps});
+    auto &parts=doc.layers.first().drawings.first().artwork;
+    parts.resize(3);
+    for (auto &part:parts) part.pixels.size=doc.size;
+    auto &label=parts[0].title.emplace();
+    label.text="Hello";
+    label.box={5,4,50,48};
+    label.trimStart.keys={{3,{2}},{8,{15}}};
+    parts[0].reveal={2,8};
+    auto &shape=parts[1].vectorArt.emplace().shapes.emplaceBack();
+    shape.path.addRect(8,10,18,12);
+    shape.corners.keys={{2,{1}},{8,{2}}};
+    parts[1].morph[{0,1}]={{2,{{26,10}}},{6,{{30,15}}}};
+    auto &clip=parts[2].instance;
+    clip.source="face";
+    clip.start=3;
+    clip.inFrame=4;
+    clip.outFrame=20;
+    CHECK(placeTime(clip,{"Blink",0,3,false},6,12,12) && doc.valid());
+    QString error;
+    const auto faster=changeFrameRate(doc,24,true,error);
+    CHECK(faster && faster->valid());
+    const auto &out=faster->layers.first().drawings.first().artwork;
+    CHECK(out[0].title->trimStart.keys.contains(16) && out[0].reveal.start==4 && out[0].reveal.duration==16);
+    CHECK(out[1].morph.first().contains(12) && out[1].vectorArt->shapes[0].corners.keys.contains(16));
+    CHECK(out[2].instance.start==6 && out[2].instance.inFrame==8 && out[2].instance.outFrame==40);
+    CHECK(out[2].instance.time.contains(12) && out[2].instance.time.value(17).endpoint);
+    CHECK(faster->symbols[0].fps==12 && faster->symbols[0].scene.length==8);
+    label.trimEnd.keys[Frames+40]={100};
+    CHECK(doc.extent()==Frames+41);
+}
+
 void checkScenesAndSound() {
     Session session;
     auto &doc=session.project.doc;
@@ -90,6 +125,8 @@ void checkRoundingAndLimits() {
     RateLoss dropped;
     const auto sampled=changeFrameRate(dense,12,true,error,&dropped);
     CHECK(sampled && dropped.drawings==12 && sampled->layers[0].drawings.size()==12);
+    CHECK(dropped.scenes.size()==1 && dropped.scenes[0].before==24 &&
+          dropped.scenes[0].after==12 && dropped.scenes[0].drawings==12);
     CHECK(dense.layers[0].drawings.size()==24 && dense.length==24);
     for (int i=0;i<12;++i) CHECK(sampled->layers[0].at(i)->id==dense.layers[0].at(i*2)->id);
     CHECK(doc.addScene("Other",true));
@@ -108,6 +145,8 @@ void checkRoundingAndLimits() {
     keys[23].loop=23;
     auto compact=changeFrameRate(doc,12,true,error,&dropped);
     CHECK(compact && dropped.keys==12 && dropped.drawings==0);
+    CHECK(dropped.scenes.size()==2 && dropped.scenes[0].name=="Other" &&
+          dropped.scenes[0].keys==0 && dropped.scenes[1].name=="Scene 1" && dropped.scenes[1].keys==12);
     const auto &loop=compact->otherScenes[0].layers[0].motion.tracks[Rotation];
     CHECK(loop.loopStart(11)==0 && loop.sampleFrame(12)==0);
 }
@@ -116,6 +155,7 @@ void checkRoundingAndLimits() {
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     try {
+        checkArtworkRate();
         checkScenesAndSound();
         checkRoundingAndLimits();
         checkRateMedia();

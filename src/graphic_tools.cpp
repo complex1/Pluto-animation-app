@@ -1,4 +1,5 @@
 #include "graphic_tools.h"
+#include "pen_value.h"
 #include <QtWidgets>
 
 namespace cel {
@@ -27,8 +28,8 @@ public:
         p.scale(scale,scale);
         p.translate(-box.center());
         const auto progress=layer.reveal.at(frame);
-        if (layer.vectorArt) drawVector(p,layer.vectorAt(frame),progress);
-        else if (layer.title) drawTitle(p,*layer.title,progress);
+        if (layer.vectorArt) drawVector(p,layer.vectorAt(frame),progress,frame);
+        else if (layer.title) drawTitle(p,*layer.title,progress,frame);
     }
 };
 }
@@ -68,7 +69,7 @@ bool putGraphic(Session &s,Layer layer,bool replace,QString &error) {
         doc.layers[index]=std::move(layer);
     } else {
         if (doc.layers.size()>=MaxLayers) {
-            error="This timeline already contains 32 layers.";
+            error="This timeline already contains 128 layers.";
             return false;
         }
         // A new object is authored in stage coordinates. Keep it outside a
@@ -97,7 +98,7 @@ bool separatePaths(Session &s,QString &error) {
     const auto &shapes=s.row().vectorArt->shapes;
     if (stackLocked(doc.layers,r)) {error="Unlock this layer first.";return false;}
     if (doc.layers.size()+shapes.size()>MaxLayers) {
-        error=QString("Separating %1 paths would exceed the 32-layer limit.").arg(shapes.size());
+        error=QString("Separating %1 paths would exceed the 128-layer limit.").arg(shapes.size());
         return false;
     }
     // Keep the original row ID and its transform as the enclosing group.
@@ -175,6 +176,14 @@ bool revealDialog(QWidget *parent,Session &s,QString &error) {
     auto *end=new QSpinBox;
     start->setObjectName("revealStart");
     end->setObjectName("revealEnd");
+    for (auto *n:{start,end}) {
+        n->setAccessibleName(n==start?"First frame":"Last frame");
+        n->setKeyboardTracking(false);
+        n->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        n->setProperty("penRate",.125);
+        n->setFixedHeight(40);
+        penValue(n);
+    }
     start->setRange(1,MaxFrames);
     start->setValue(initial.start+1);
     end->setRange(1,MaxFrames);

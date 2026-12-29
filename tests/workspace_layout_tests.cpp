@@ -17,13 +17,17 @@ void builtins() {
     WorkspaceProfiles p;
     CHECK(p.names()==QStringList({"Standard","Drawing","Animation","Left-handed"}));
     CHECK(!p.modified() && p.current==WorkspaceLayout{});
-    CHECK(p.current.order.size()==16 && !p.current.order.contains("Set up bones…") && p.current.order.first()=="Brush");
+    CHECK(p.current.autoKey && p.current.anchorFirst && !p.current.manualFirst);
+    CHECK(p.current.summaryAlways && !p.current.keyedOnly && !p.current.allKeyLayers && !p.current.selectedEffectOnly);
+    CHECK(p.current.order.size()==17 && !p.current.order.contains("Set up bones…"));
+    CHECK(p.current.order.first(5)==QStringList({"Brush","Eraser","Smudge","Fill","Shapes"}));
+    CHECK(!p.current.order.contains("Puppet Warp…"));
     CHECK(p.current.order.last(2)==QStringList({"Navigator","Fit canvas"}));
     CHECK(!p.current.navigator && !p.current.navigatorFolded && p.current.navigatorWidth==274);
     CHECK(p.current.navigatorPosition==QPointF(1,0));
     for (const auto &name:p.names()) CHECK(!p.custom(name) && !p.remove(name) && !p.store(name));
     CHECK(p.select("Drawing") && p.current.inspectorWidth==318 && !p.current.timeline);
-    CHECK(p.current.order.mid(0,6)==QStringList({"Brush","Eraser","Color picker","Fill","Shapes","Select"}));
+    CHECK(p.current.order.first(7)==QStringList({"Brush","Eraser","Color picker","Smudge","Fill","Shapes","Select"}));
     CHECK(p.current.hidden==QStringList{"Mesh deformation…"});
     p.current.hidden.clear();
     CHECK(p.modified() && p.select(p.active) && !p.modified() && p.current.hidden.size()==1);
@@ -54,6 +58,14 @@ void persistence(const QString &path) {
     p.current.tools=false;
     p.current.header=false;
     p.current.timeline=false;
+    p.current.autoKey=p.current.anchorFirst=p.current.summaryAlways=false;
+    p.current.manualFirst=p.current.keyedOnly=p.current.allKeyLayers=p.current.selectedEffectOnly=true;
+    p.current.light=true;
+    p.current.alwaysShade=false;
+    p.current.contextOpacity=64;
+    p.current.cameraDarkness=90;
+    p.current.linkOnions=p.current.wrapOnions=true;
+    p.current.thumbnails=false;
     p.current.inspectorWidth=410;
     p.current.timelineHeight=233;
     p.current.navigator=true;
@@ -98,6 +110,8 @@ void previousLayouts(const QString &path) {
         auto legacy=p.current.order;
         CHECK(legacy.removeOne("Navigator"));
         CHECK(legacy.removeOne("Shapes"));
+        CHECK(legacy.removeOne("Smudge"));
+        legacy.insert(7,"Puppet Warp…"); // Retired from the customizable drawing strip.
         const QJsonObject current{{"order",QJsonArray::fromStringList(legacy)}};
         const QJsonObject root{{"version",1},{"active",preset},{"current",current}};
         settings.setValue("workspace/profiles",QJsonDocument(root).toJson());
@@ -106,6 +120,7 @@ void previousLayouts(const QString &path) {
     }
     auto legacy=workspaceTools();
     legacy.removeOne("Navigator");
+    legacy.removeOne("Smudge");
     legacy.move(legacy.indexOf("Fit canvas"),2);
     const QJsonObject layout{{"order",QJsonArray::fromStringList(legacy)},{"hidden",QJsonArray{"Pan"}}};
     const QJsonObject custom{{"name","Ink"},{"layout",layout}};
@@ -113,7 +128,15 @@ void previousLayouts(const QString &path) {
     settings.setValue("workspace/profiles",QJsonDocument(root).toJson());
     p.load(settings);
     legacy.insert(2,"Navigator");
+    legacy.insert(legacy.indexOf("Fill"),"Smudge");
     CHECK(p.active=="Ink" && !p.modified() && p.current.order==legacy && p.current.hidden==QStringList{"Pan"});
+    p.current.order.move(p.current.order.indexOf("Smudge"),0);
+    p.current.hidden.append("Smudge");
+    const auto changed=p.current;
+    p.save(settings);
+    p.load(settings);
+    CHECK(p.current==changed && p.modified() && p.current.order.count("Smudge")==1);
+    CHECK(p.select("Ink") && p.current.order==legacy && !p.current.hidden.contains("Smudge"));
 }
 
 void recovery(const QString &path) {
@@ -122,7 +145,7 @@ void recovery(const QString &path) {
     WorkspaceProfiles p;
     const QJsonObject odd{{"inspectorWidth",80},{"timelineHeight",900},{"timeline","invalid"},
         {"navigator",true},{"navigatorFolded","invalid"},{"navigatorWidth",500},
-        {"navigatorX",-0.1},{"navigatorY",2.5},
+        {"navigatorX",-0.1},{"navigatorY",2.5},{"cameraDarkness",-3},{"contextOpacity",145},
         {"order",QJsonArray{"Pan","Pan","Retired",42,"Brush"}},
         {"hidden",QJsonArray{"Fill","Fill","Retired",false}}};
     QJsonArray presets;
@@ -137,6 +160,7 @@ void recovery(const QString &path) {
     CHECK(p.current.inspectorWidth==285 && p.current.timelineHeight==480 && p.current.timeline);
     CHECK(p.current.navigator && !p.current.navigatorFolded && p.current.navigatorWidth==380);
     CHECK(p.current.navigatorPosition==QPointF(0,1));
+    CHECK(p.current.cameraDarkness==0 && p.current.contextOpacity==100);
     p.current.navigatorWidth=40;
     p.current.navigatorPosition={std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity()};
     CHECK(p.store("Recovered") && p.current.navigatorWidth==248 && p.current.navigatorPosition==QPointF(1,0));

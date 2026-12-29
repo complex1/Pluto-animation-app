@@ -122,7 +122,7 @@ QVector<QPointF> simplifySpacingLine(const QVector<QPointF> &raw,double toleranc
     return result;
 }
 
-QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease) {
+QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease,const EaseCurve &curve) {
     if (first<0 || last<first || last>=MaxFrames || step<=0) return {};
     const int count=(last-first)/step+1;
     if (count>MaxSpacingPoints) return {};
@@ -133,6 +133,9 @@ QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease) 
         double distance;
         switch (ease) {
         case SpacingEase::Linear: distance=t;break;
+        case SpacingEase::Custom:
+            if (!curve.valid() || curve.overshoot) return {};
+            distance=curve.value(t);break;
         case SpacingEase::SlowIn: distance=t*t;break;
         case SpacingEase::SlowOut: distance=t*(2-t);break;
         case SpacingEase::Smooth: distance=t*t*(3-2*t);break;
@@ -142,6 +145,12 @@ QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease) 
         points.append({first+i*step,distance,kind});
     }
     return points;
+}
+
+int spacingHoldEnd(const SpacingPath &path,int index) {
+    const auto it=std::upper_bound(path.points.cbegin()+index+1,path.points.cend(),path.points[index].frame,
+        [](int f,const SpacingPoint &p){return f<p.frame;});
+    return it==path.points.cend() ? path.last : it->frame-1;
 }
 
 int spacingIndexAt(const SpacingPath &path,int frame) {

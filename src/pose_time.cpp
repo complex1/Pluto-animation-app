@@ -41,6 +41,7 @@ bool validMarkers(const QVector<FrameMarker> &markers) {
     QSet<QString> names;
     for (const auto &marker : markers) {
         const auto name=marker.name.toCaseFolded();
+        if (marker.comment.size()>1024 || (marker.color.isValid() && marker.color.alpha()!=255)) return false;
         if (!validRange(marker.name,marker.begin,marker.end,marker.loop) || names.contains(name)) return false;
         names.insert(name);
     }

@@ -5,6 +5,8 @@
 namespace cel {
 struct RateLoss {
     int drawings=0,keys=0;
+    struct SceneChange {QString name; int before,after,drawings,keys;};
+    QVector<SceneChange> scenes;
 };
 
 // Boundaries are absolute, zero-based times. Rounding individual holds

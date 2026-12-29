@@ -17,6 +17,10 @@ struct Mesh {
 
 // Columns and rows count cells. Vertex indices run left to right, top to bottom.
 Mesh gridMesh(QRectF bounds,int columns,int rows);
+// Keep authored tracks at their rest positions and sample the earlier field
+// at new grid vertices. Returns no value if this cannot be done losslessly
+// for existing keys within the vertex, triangle and key budgets.
+std::optional<Mesh> regenerateMesh(const Mesh &,QRectF bounds,int columns,int rows);
 QVector<QPointF> meshPose(const Mesh &,int frame);
 QImage warpMesh(const QImage &source,const Mesh &,const QVector<QPointF> &dest,QSize output);
 bool validMesh(const Mesh &);

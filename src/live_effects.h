@@ -1,6 +1,7 @@
 #pragma once
 
 #include "session.h"
+#include "effect_inspection.h"
 #include <QWidget>
 #include <functional>
 #include <memory>
@@ -13,12 +14,14 @@ class LiveEffects final : public QWidget {
 public:
     explicit LiveEffects(Session &, QWidget *parent=nullptr);
     ~LiveEffects() override;
-    std::function<void()> prepare, closeRequested;
+    std::function<void()> prepare, closeRequested, rasterizeRequested, resetAllOrigins;
     std::function<void(const Document *)> preview;
     std::function<bool(Document,int row)> commit;
     std::function<void(int effect,int param)> propertySelected;
     std::function<void(bool)> autoKeyChanged, pickChanged, rigRequested;
     std::function<void(int compare,bool draft)> displayChanged;
+    std::function<void(EffectInspection)> inspectionChanged;
+    std::function<void()> actualSize,positionKeys;
     std::function<void(const QString &)> notice;
     std::function<void(int frame)> seek;
     std::function<void(int row)> chooseRow;
@@ -44,6 +47,9 @@ public:
     bool dragging() const;
     int compare() const; // 0 result, 1 split, 2 before
     bool draft() const;
+    void returnToEditing();
+    void setPreviewQuality(int divisor);
+    EffectInspection inspection() const;
 
 private:
     struct Panel;

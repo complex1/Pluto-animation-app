@@ -39,7 +39,8 @@ public:
 
 private:
     Session &s;
-    QLabel *heading, *field, *note;
+    QLabel *heading, *field, *note, *comparison;
+    QComboBox *compareAt;
     QLineEdit *name;
     QComboBox *parents;
     QTreeWidget *table;
@@ -52,6 +53,7 @@ private:
 
     bool eventFilter(QObject *, QEvent *) override;
     bool current() const;
+    void comparePoses(const Document &after);
     void dismiss();
     ParentResult validate();
 };

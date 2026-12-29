@@ -1,4 +1,5 @@
 #include "graphic_tools.h"
+#include "svg_preview.h"
 #include <QtWidgets>
 #include <iostream>
 #include <stdexcept>
@@ -25,7 +26,49 @@ Document makeDoc() {
     doc.layers.prepend(art);
     return doc;
 }
+void curvedCorners() {
+    QPainterPath path(QPointF(10,100));
+    path.cubicTo(20,100,55,12,80,12);
+    path.lineTo(80,115);
+    path.cubicTo(110,120,130,100,150,100);
+    const auto rounded=roundedPath(path,18);
+    CHECK(rounded!=path && rounded.elementCount()>path.elementCount());
+    CHECK(rounded.elementAt(0)==path.elementAt(0));
+    CHECK(rounded.currentPosition()==path.currentPosition());
+    CHECK(rounded.elementAt(1).isCurveTo() && roundedPath(path,0)==path);
+    QPainterPath circle;
+    circle.addEllipse(QRectF(20,10,50,50));
+    CHECK(roundedPath(circle,14)==circle);
+    path.closeSubpath();
+    path.addPath(circle);
+    const auto multi=roundedPath(path,20);
+    CHECK(multi.toSubpathPolygons().size()==2 && multi.fillRule()==path.fillRule());
+    auto pose=VectorShape{path};
+    pose.corners.keys={{0,Key{0}},{10,Key{20}}};
+    CHECK(visibleStroke(pose,0)==path && visibleStroke(pose,10)==multi);
+    CHECK(pose.path==path && decodeVector(encodeVector(VectorArt{{pose}}))==VectorArt{{pose}});
+}
+
 void geometry() {
+    {
+        VectorShape box;
+        box.path.addRect(20,20,80,80);
+        box.width=10;box.alignment=1;
+        box.strokeGradient=Gradient{false,{20,20},{100,20},Qt::red,Qt::blue};
+        box.trimEnd.keys={{0,Key{0}},{10,Key{100}}};
+        box.corners.keys={{0,Key{0}},{10,Key{12}}};
+        const VectorArt art{{box}};
+        auto decoded=decodeVector(encodeVector(art));
+        CHECK(decoded && *decoded==art);
+        auto paint=[&](int frame) {
+            QImage img(128,128,QImage::Format_ARGB32_Premultiplied);img.fill(0);
+            QPainter p(&img);drawVector(p,art,1,frame);p.end();return img;
+        };
+        CHECK(!qAlpha(paint(0).pixel(49,22)));
+        CHECK(qAlpha(paint(10).pixel(49,22)));
+        CHECK(!qAlpha(paint(10).pixel(49,17)));
+        CHECK(paint(5)!=paint(10));
+    }
     auto doc=makeDoc();
     CHECK(doc.valid());
     const auto art=*doc.layers.first().vectorArt;
@@ -132,6 +175,22 @@ void layers() {
     doc.layers[0].motion.tracks[PositionX].keys={{0,Key{-13}},{28,Key{2}}};
     Session s{Project{doc,{},0},{0,11,0},{},{},{},{}};
     QString why;
+    const SvgImport svg{fixture(),{"Stylesheets were ignored."}};
+    bool reviewed=false;
+    QTimer::singleShot(0,[&]{
+        auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto *split=dialog->findChild<QCheckBox *>("svgSeparate");
+        auto *summary=dialog->findChild<QLabel *>("svgResult");
+        auto *warnings=dialog->findChild<QPlainTextEdit *>();
+        if (split && summary && warnings && split->height()>=44 && split->isEnabled()) {
+            split->click();
+            reviewed=summary->text().contains("3 rows") && warnings->isReadOnly() &&
+                     warnings->toPlainText()==svg.warnings.first();
+        }
+        dialog->reject();
+    });
+    CHECK(!previewSvg(nullptr,s,svg) && reviewed && s.before.isEmpty());
     CHECK(separatePaths(s,why) && s.row().stack.group && s.project.doc.layers.size()==4);
     CHECK(s.project.doc.layers[1].vectorArt->shapes.first()==doc.layers[0].vectorArt->shapes.last());
     for (int f : {0,5,14,27,42}) CHECK(s.project.doc.image(f)==doc.image(f));
@@ -156,6 +215,64 @@ void layers() {
     };
     CHECK(!change(false) && s.row().reveal.start==2);
     CHECK(change(true) && s.row().reveal.start==5 && s.row().reveal.duration==17);
+}
+void styleTiming() {
+    Project p{makeDoc(),{},0};
+    auto &path=p.doc.layers[0].vectorArt->shapes.last();
+    Key bounce{0,Ease::Bounce};
+    bounce.curve.amplitude=1.32;
+    path.corners.keys={{0,bounce},{17,Key{30}}};
+    Key curve{100,Ease::Custom};
+    curve.curve={.45,.1,.82,.83};
+    path.trimEnd.keys={{0,curve},{20,Key{5}}};
+    CHECK(path.corners.value(8)!=30.*8/17 && path.trimEnd.value(10)!=52.5);
+    QTemporaryDir dir;
+    QString error;
+    CHECK(dir.isValid() && save(dir.path(),p,error));
+    const auto restored=load(dir.path(),error);
+    CHECK(restored && restored->doc.layers.first().vectorArt==p.doc.layers.first().vectorArt);
+    QFile manifest(dir.filePath("manifest.json"));
+    CHECK(manifest.open(QIODevice::ReadOnly));
+    auto data=QJsonDocument::fromJson(manifest.readAll()).object();
+    manifest.close();
+    CHECK(data["schema"].toInt()==26);
+    data["schema"]=25;
+    const auto bytes=QJsonDocument(data).toJson(QJsonDocument::Compact);
+    CHECK(manifest.open(QIODevice::WriteOnly) && manifest.write(bytes)==bytes.size());
+    manifest.close();
+    CHECK(!load(dir.path(),error));
+    Track invalid;
+    CHECK(!readStyle(QJsonArray{0,QJsonArray{0,25,998,1,EaseCurve{}.encode()}},invalid));
+}
+
+void cutStore() {
+    for (const auto child:{false,true}) {
+        Project p{makeDoc(),{},0};
+        auto &line=p.doc.layers[0];
+        line.vectorArt->shapes.last().hiddenSegments={{.1,.5},{.72,.9}};
+        line.morph[{1,0}]={{0,{{17,127},Ease::Linear}},{10,{{34,159},Ease::Hold}}};
+        if (child) {
+            auto &part=p.doc.layers[1].drawings[0].artwork[0];
+            setGraphic(part,line);
+            p.doc.layers.removeFirst();
+        }
+        QTemporaryDir dir;
+        QString error;
+        CHECK(dir.isValid() && p.doc.valid() && save(dir.path(),p,error));
+        const auto restored=load(dir.path(),error);
+        CHECK(restored && restored->doc.valid());
+        for (int frame:{0,4,10}) CHECK(restored->doc.image(frame)==p.doc.image(frame));
+        QFile manifest(dir.filePath("manifest.json"));
+        CHECK(manifest.open(QIODevice::ReadOnly));
+        auto data=QJsonDocument::fromJson(manifest.readAll()).object();
+        manifest.close();
+        CHECK(data["schema"].toInt()==25);
+        data["schema"]=24;
+        const auto bytes=QJsonDocument(data).toJson(QJsonDocument::Compact);
+        CHECK(manifest.open(QIODevice::WriteOnly) && manifest.write(bytes)==bytes.size());
+        manifest.close();
+        CHECK(!load(dir.path(),error));
+    }
 }
 void store() {
     Project p{makeDoc(),{},0};
@@ -205,7 +322,7 @@ void store() {
 }
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
-    try {geometry();gradients();layers();store();}
+    try {curvedCorners();geometry();gradients();layers();cutStore();styleTiming();store();}
     catch (const std::exception &e) { std::cerr<<e.what()<<'\n';return 1; }
     std::cout<<"Geometry, reveal timing, editable groups, high-resolution output and project round-trip passed.\n";
 }

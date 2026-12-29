@@ -47,7 +47,8 @@ void PreviewCache::seekBackdrop(const Document &doc,int frame,quint64 revision,i
             return;
         }
         const auto &layer=doc.layers.at(index);
-        const bool held=layer.at(state->editFrame)==layer.at(frame);
+        const auto *current=layer.at(frame);
+        const bool held=current==layer.at(state->editFrame) && !needsArtworkSampling(current);
         const bool fixed=std::all_of(layer.effects.cbegin(),layer.effects.cend(),[](const Effect &effect) {
             if (!effect.enabled) return true;
             return (effect.type==Fx::Blur || effect.type==Fx::Shadow) && effect.colorKeys.isEmpty() &&
@@ -69,7 +70,7 @@ qint64 PreviewCache::remaining() const {
 void PreviewCache::render(QPainter &p,const Document &doc,int frame,quint64 revision,
                           bool through,bool references,bool playing,int strokeRow) {
     const bool camera=through && (doc.expanded() || doc.cameraRow()>=0);
-    if (!camera && !needsTimeline(doc.layers)) {
+    if (!camera && !needsTimeline(doc.layers,frame)) {
         // Flat artwork draws directly from sparse tiles. It needs neither a
         // second copy of the final pixels nor a shared layer snapshot.
         if (state) clear();
@@ -77,7 +78,7 @@ void PreviewCache::render(QPainter &p,const Document &doc,int frame,quint64 revi
         return;
     }
     const Context next{revision,doc.activeScene,playing ? -1 : frame,strokeRow,doc.fps,
-                       doc.size,doc.frameRect,doc.background,camera,playing};
+                       doc.size,doc.frameRect,doc.background,camera,playing,doc.infiniteBackground};
     // Only playback owns a read-only snapshot. Retaining a shared layer
     // during editing would detach it under an active tool's references.
     if (state!=next || (playing && (!layers.isSharedWith(doc.layers) ||

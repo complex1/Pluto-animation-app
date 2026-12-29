@@ -121,6 +121,71 @@ void names() {
     CHECK(a.pane.selectedRows().isEmpty() && !a.get<QPushButton>("layerDuplicate")->isEnabled());
 }
 
+void penBatch() {
+    Inspector a;
+    auto *tree=a.tree;
+    auto *count=a.get<QLabel>("layerSelectionCount");
+    using Caps=QInputDevice::Capability;
+    QPointingDevice stylus("Layer pen",873,QInputDevice::DeviceType::Stylus,
+        QPointingDevice::PointerType::Pen,Caps::Position|Caps::Pressure,1,1);
+    auto tap=[&](int row,int column=0){
+        auto *item=tree->topLevelItem(row);
+        tree->scrollToItem(item);
+        QApplication::processEvents();
+        const QPoint p(tree->columnViewportPosition(column)+tree->columnWidth(column)/2,
+            tree->visualItemRect(item).center().y());
+        CHECK(tree->viewport()->rect().contains(p));
+        for (auto type:{QEvent::TabletPress,QEvent::TabletRelease}) {
+            const bool up=type==QEvent::TabletRelease;
+            QTabletEvent e(type,&stylus,p,tree->viewport()->mapToGlobal(p),up?0.:.6,0,0,0,0,0,Qt::NoModifier,
+                Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+            QApplication::sendEvent(tree->viewport(),&e);
+            CHECK(e.isAccepted());
+        }
+    };
+    a.click("layerSelect");
+    CHECK(a.pane.selectedRows().isEmpty() && count->text()=="0 selected");
+    tap(0);
+    tap(2);
+    CHECK(a.pane.selectedRows()==QVector<int>({0,4}) && count->text()=="2 selected");
+    CHECK(tree->topLevelItem(2)->checkState(0)==Qt::Checked);
+    CHECK(!a.get<QPushButton>("layerDown")->isEnabled());
+    a.drag(tree->topLevelItem(2),tree->topLevelItem(0),-1);
+    CHECK(!a.s.dirty() && a.pane.selectedRows()==QVector<int>({0,4}));
+    tap(1,1);
+    CHECK(!a.doc.layers[1].visible && a.doc.layers[0].visible && a.doc.layers[4].visible);
+    tap(2,2);
+    CHECK(a.doc.layers[4].locked && !a.doc.layers[0].locked && a.pane.selectedRows()==QVector<int>({0,4}));
+    a.undo();
+    a.undo();
+    a.click("layerSelectClear");
+    a.pane.sync();
+    CHECK(a.pane.selectedRows().isEmpty() && !a.s.dirty());
+    tap(0);
+    tap(1);
+    tap(2);
+    CHECK(count->text()=="3 selected" && a.get<QPushButton>("groupPreview")->isVisible());
+    a.click("layerSelectDone");
+    CHECK(count->isHidden() && !tree->topLevelItem(0)->data(0,Qt::CheckStateRole).isValid());
+    CHECK(a.pane.selectedRows()==QVector<int>({0,1,4}));
+    a.click("groupPreview");
+    auto *menu=a.get<QMenu>("layerStackPlan");
+    CHECK(menu->isVisible());
+    const int actions=int(menu->actions().size());
+    menu->actions().at(actions-2)->trigger();
+    menu->close();
+    CHECK(a.doc.layers.size()==6 && a.doc.layers.first().stack.group && a.s.before.size()==1);
+    a.undo();
+    CHECK(!a.s.dirty() && a.doc.layers.size()==5);
+    a.click("layerArtwork");
+    a.click("layerSelect");
+    tap(1);
+    tap(0,2);
+    CHECK(a.s.drawing()->artwork[0].locked && !a.s.drawing()->artwork[1].locked);
+    CHECK(count->text()=="1 selected" && tree->topLevelItem(1)->isSelected());
+    a.click("layerSelectDone");
+}
+
 void levels() {
     Inspector a;
     a.tree->topLevelItem(2)->setSelected(true);
@@ -211,9 +276,99 @@ void compositing() {
     CHECK(a.s.artwork()->stack.blend==Blend::Multiply && a.s.row().stack.blend==Blend::LighterColor);
 }
 
+void penOpacity() {
+    Inspector a;
+    auto *row=a.get<QWidget>("layerOpacityValuePenRow");
+    auto *key=a.get<QPushButton>("layerOpacityKey");
+    CHECK(row->isVisible() && a.opacity->isHidden());
+    const auto event=[row](QEvent::Type type,int x) {
+        const QPoint pt(x,15);
+        QMouseEvent e(type,pt,pt,row->mapToGlobal(pt),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                      type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(row,&e);
+    };
+    key->click();
+    a.s.select({0,18,0});
+    a.pane.sync();
+    CHECK(!key->isChecked());
+    event(QEvent::MouseButtonPress,130);
+    event(QEvent::MouseMove,100);
+    event(QEvent::MouseMove,70);
+    CHECK(a.draft && a.s.propertyMotion(*a.draft).value(Opacity,18)<100);
+    CHECK(a.s.before.size()==1 && a.s.propertyMotion().value(Opacity,18)==100);
+    event(QEvent::MouseButtonRelease,70);
+    CHECK(!a.draft && key->isChecked() && a.s.before.size()==2);
+    a.undo();
+    CHECK(!key->isChecked() && a.opacity->value()==100);
+    event(QEvent::MouseButtonPress,130);
+    event(QEvent::MouseMove,70);
+    CHECK(a.draft);
+    a.s.select({0,21,0});
+    a.pane.sync();
+    event(QEvent::MouseButtonRelease,70);
+    CHECK(!a.draft && !key->isChecked() && a.s.before.size()==1 && a.opacity->value()==100);
+}
+
+void opacityKeys() {
+    for (const bool art:{false,true}) {
+        Inspector a;
+        if (art) a.click("layerArtwork");
+        const auto seek=[&](int frame){a.s.select({0,frame,0});a.pane.sync();};
+        a.opacity->setValue(60);
+        a.click("layerOpacityKey");
+        auto *key=a.get<QPushButton>("layerOpacityKey");
+        CHECK(key->isChecked() && a.opacity->value()==60);
+        CHECK(a.s.propertyMotion().tracks[Opacity].keys[12].value==60);
+        seek(24);
+        CHECK(!key->isChecked());
+        a.opacity->setSliderDown(true);
+        a.opacity->setValue(45);
+        a.opacity->setValue(0);
+        CHECK(a.draft && a.s.propertyMotion(*a.draft).value(Opacity,24)==0);
+        CHECK(a.s.propertyMotion().value(Opacity,24)==60);
+        a.opacity->setSliderDown(false);
+        CHECK(a.s.before.size()==3 && key->isChecked());
+        CHECK(a.doc.valid() && a.s.propertyMotion().value(Opacity,18)==30);
+        if (art) CHECK(a.s.row().motion.empty());
+        seek(18);
+        CHECK(a.opacity->value()==30);
+        a.click("layerOpacityKey");
+        CHECK(a.s.propertyMotion().tracks[Opacity].keys.size()==3);
+        a.undo();
+        CHECK(a.s.propertyMotion().tracks[Opacity].keys.size()==2);
+        seek(24);
+        a.click("layerOpacityKey");
+        seek(12);
+        a.click("layerOpacityKey");
+        CHECK(a.s.propertyMotion().empty() && a.opacity->value()==60);
+    }
+    Inspector old;
+    auto &r=old.doc.layers.first();
+    r.opacity=.5;
+    r.motion.setKey(Opacity,0);
+    r.motion.setValue(Opacity,24,20,true,false);
+    old.pane.sync();
+    CHECK(old.opacity->value()==30);
+    old.opacity->setValue(90);
+    CHECK(old.s.row().opacity==1 && old.s.row().motion.value(Opacity,0)==50 &&
+          old.s.row().motion.value(Opacity,12)==90 && old.s.row().motion.value(Opacity,24)==10);
+}
+
 void artwork() {
     Inspector a;
+    int requested=-1;
+    a.pane.separateArtwork=[&](int id){requested=id;};
     a.click("layerArtwork");
+    CHECK(a.get<QPushButton>("artworkHold")->text().contains("Ripples"));
+    a.click("artworkHold");
+    auto *preview=a.get<QMenu>("layerStackPlan");
+    CHECK(preview->actions().at(1)->text().contains("Ripples"));
+    CHECK(preview->actions().at(2)->text().contains("Foam"));
+    for (auto *action:preview->actions())
+        if (action->text()=="Separate artwork into tracks") action->trigger();
+    CHECK(requested==a.s.drawing()->id && !a.s.dirty());
+    preview->close();
+    QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
     a.filter->setText("foa");
     a.key(a.filter,Qt::Key_Return);
     CHECK(a.s.target.art==1 && a.s.target.row==0 && a.s.target.frame==12);
@@ -286,9 +441,37 @@ void layerCommands() {
     CHECK(a.s.target.row==0 && a.doc.layers.size()==2 && a.s.row().name=="Sky");
     a.undo();
 
+    a.doc.layers[0].effects={makeEffect(Fx::Blur)};
+    a.s.select({4,12,0});
+    a.pane.sync();
+    auto *fx=timeline(0)->findChild<QAction *>("timelineLayerRasterizeEffects");
+    CHECK(fx->isVisible() && fx->isEnabled() && fx->text()=="Rasterize effects");
+    fx->trigger();
+    close();
+    CHECK(a.s.target.row==0 && a.s.drawing()->artwork.size()==1 && a.s.row().effects.isEmpty());
+    a.undo();
+    CHECK(a.s.drawing()->artwork.size()==2 && a.s.row().effects.size()==1);
+    a.doc.layers[0].effects={makeEffect(Fx::LineBoil)};
+    a.click("layerMore");
+    CHECK(!a.get<QAction>("layerRasterizeEffects")->isEnabled() && a.get<QAction>("layerRasterize")->isEnabled());
+    close();
+    a.doc.layers[0].effects.clear();
+
     a.s.select({0,12,0});
     a.pane.sync();
     a.click("layerArtwork");
+    a.doc.layers[0].drawings[0].artwork[0].effects={makeEffect(Fx::Blur)};
+    a.pane.sync();
+    a.click("layerMore");
+    auto *childFx=a.get<QAction>("layerRasterizeEffects");
+    CHECK(childFx->isEnabled() && childFx->isVisible());
+    childFx->trigger();
+    close();
+    CHECK(a.s.childTarget() && a.s.drawing()->artwork.size()==2 && a.s.artwork()->effects.isEmpty());
+    a.undo();
+    CHECK(a.s.artwork()->effects.size()==1);
+    a.doc.layers[0].drawings[0].artwork[0].effects.clear();
+    a.pane.sync();
     a.click("layerMore");
     CHECK(!a.get<QAction>("layerEditSymbol")->isVisible() && !a.get<QAction>("layerTransformGroup")->isVisible());
     a.get<QAction>("layerMergeDown")->trigger();
@@ -387,8 +570,11 @@ int main(int argc,char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     try {
         names();
+        penBatch();
         levels();
         compositing();
+        penOpacity();
+        opacityKeys();
         artwork();
         layerCommands();
         reorder();

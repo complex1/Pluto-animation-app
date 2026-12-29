@@ -27,6 +27,8 @@ public:
     DrawerPages *pages;
     std::function<void()> closeRequested, pinChanged;
     bool pinned() const;
+    void setTarget(const QString &name,const QString &detail);
+    QPushButton *target;
     void setTitle(const QString &name);
     void usePageClose(QWidget *page,const char *buttonId);
 private:

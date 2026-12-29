@@ -132,7 +132,9 @@ void ShortcutMap::load(QSettings &prefs) {
     for (int i=0;i<commands.size();++i) {
         const auto &command=commands.at(i);
         next.append(command.defaults);
-        const auto stored=overrides.value(command.id);
+        auto stored=overrides.value(command.id);
+        if (stored.isUndefined() && command.id=="Export transparent video…")
+            stored=overrides.value("Export transparent MOV…");
         if (!stored.isArray()) continue;
         const auto array=stored.toArray();
         if (array.size()>std::max<qsizetype>(1,command.defaults.size())) continue;

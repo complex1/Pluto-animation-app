@@ -9,6 +9,11 @@ bool retimeInstance(Layer &row,const FrameScale &scale,const Symbol *source,QStr
     // The two halves of a split share their original playback clock. Map
     // both sides of the cut identically, leaving source offsets untouched.
     next.start=scale.point(old.start);
+    next.preroll=scale.frame(old.preroll);
+    if (next.preroll>=MaxFrames) {
+        error="The video preroll would exceed the timeline.";
+        return false;
+    }
     next.inFrame=scale.point(old.inFrame);
     next.outFrame=old.outFrame==MaxFrames ? MaxFrames : scale.point(old.outFrame);
     if (next.first()>=next.outFrame || next.outFrame>MaxFrames) {
@@ -98,6 +103,16 @@ bool retimeLayerMedia(Layer &row,const FrameScale &scale,QString &error,const Sy
         }
         row.playback=next;
     }
+    if (row.clip) {
+        auto &cut=*row.clip;
+        cut.begin=scale.point(cut.begin);
+        cut.end=scale.point(cut.end);
+        cut.offset=scale.frame(cut.offset);
+        if (cut.end<=cut.begin || cut.end>MaxFrames) {
+            error="The text or video clip would be empty or exceed the timeline.";
+            return false;
+        }
+    }
     if (row.video) {
         // A raw video track uses its hosting scene's clock. Sample the
         // last frame presented at each new timestamp without re-encoding.
@@ -110,6 +125,15 @@ bool retimeLayerMedia(Layer &row,const FrameScale &scale,QString &error,const Sy
         if (count>MaxVideoFrames) {
             error=QString("The video would exceed %1 frames. Choose a lower FPS.").arg(MaxVideoFrames);
             return false;
+        }
+        if (row.clip) {
+            auto &cut=*row.clip;
+            // The source duration and both scene boundaries round separately.
+            cut.offset=std::min(cut.offset,count-(cut.end-cut.begin));
+            if (cut.offset<0) {
+                error="The trimmed video needs more frames than its source at this rate.";
+                return false;
+            }
         }
         QVector<QByteArray> samples;
         samples.reserve(count);

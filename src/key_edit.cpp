@@ -6,6 +6,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QScopedValueRollback>
+#include <QSignalBlocker>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <algorithm>
@@ -15,8 +16,14 @@
 namespace cel {
 namespace {
 constexpr int summary = -1;
-const QColor muted(ui::muted), ink(ui::text), accent(ui::accent), grid(ui::line);
-const QColor base(ui::bg), bar(ui::bar), selectedFill(ui::selected), onSelection(ui::onSelected);
+const QColor &muted=ui::mutedRole.color;
+const QColor &ink=ui::textRole.color;
+const QColor &accent=ui::accentRole.color;
+const QColor &grid=ui::lineRole.color;
+const QColor &base=ui::bgRole.color;
+const QColor &bar=ui::barRole.color;
+const QColor &selectedFill=ui::selectedRole.color;
+const QColor &onSelection=ui::onSelectedRole.color;
 
 QColor laneShade(bool summaryRow, bool active, bool focused) {
     if (summaryRow) return ui::alpha(active ? selectedFill : bar,175);
@@ -33,6 +40,18 @@ struct Span {
     }
     int length() const { return last + 1 - first; }
 };
+
+// Use the interval sampled by MotionPanel, including a looping playhead
+// or the final key, which has only an incoming interval.
+std::pair<int,int> outgoingSpan(const Track &track,int frame) {
+    const auto &keys=track.keys;
+    if (keys.size()<2) return {-1,-1};
+    auto end=keys.upperBound(track.sampleFrame(frame));
+    if (end!=keys.cbegin() && std::prev(end)->loop) --end;
+    if (end==keys.cbegin()) ++end;
+    if (end==keys.cend()) --end;
+    return {std::prev(end).key(),end.key()};
+}
 
 bool hasProperty(const Layer &layer,const KeyRef &ref) {
     if (ref.effect==-1) return ref.channel>=0 && ref.channel<ChannelCount;
@@ -106,7 +125,7 @@ bool reverseIntervals(const Track &source, Track &dest, const KeySet &selection,
         run.clear();
         bool timed=false;
         while (it!=keys.cend() && selection.contains({ref.row,ref.channel,it.key(),ref.effect})) {
-            timed|=it->loop>0 || it->ease==Ease::Custom;
+            timed|=it->loop>0 || it->ease==Ease::Custom || it->curve.tuned();
             run.append(it.key());
             ++it;
         }
@@ -120,7 +139,8 @@ bool reverseIntervals(const Track &source, Track &dest, const KeySet &selection,
             if (i>0) {
                 if (in.ease==Ease::Custom) {
                     const auto &c=in.curve;
-                    out.curve={1.-c.x2,1.-c.y2,1.-c.x1,1.-c.y1,c.overshoot};
+                    out.curve.x1=1.-c.x2; out.curve.y1=1.-c.y2;
+                    out.curve.x2=1.-c.x1; out.curve.y2=1.-c.y1;
                 } else if (in.ease==Ease::EaseIn) out.ease=Ease::EaseOut;
                 else if (in.ease==Ease::EaseOut) out.ease=Ease::EaseIn;
             }
@@ -155,6 +175,7 @@ KeyClip KeyClip::capture(const Scene &scene, const KeySet &keysToCopy) {
         if (ref.isColor()) {
             const auto value=layer.effects[ref.effect].colorKeys.value(ref.frame);
             item.key.ease=value.ease;
+            item.key.curve=value.curve;
             item.color=value.color;
         } else item.key=numberTrack(layer,ref).keys.value(ref.frame);
         result.items.append(item);
@@ -212,7 +233,7 @@ KeyResult editKeys(const Document &doc, const KeySet &keysToEdit, KeyEdit edit, 
             const auto row=rows[start+part.rowOffset];
             const KeyRef ref{row,part.channel,edit.frames+part.frameOffset,part.effect};
             auto &layer=next.layers[row];
-            if (ref.isColor()) layer.effects[ref.effect].colorKeys.insert(ref.frame,{part.color,part.key.ease});
+            if (ref.isColor()) layer.effects[ref.effect].colorKeys.insert(ref.frame,{part.color,part.key.ease,part.key.curve});
             else numberTrack(layer,ref).keys.insert(ref.frame,part.key);
         }
         result=linked(next,result);
@@ -303,10 +324,41 @@ void Timeline::createKeyMenu() {
     auto *all = keyContext->addAction("Key all properties",this,[this]{ addKeys({currentRow,summary},currentFrame); });
     keyContext->addSeparator();
     auto *copy = keyContext->addAction("Copy keys",this,&Timeline::copySelectedKeys);
-    auto *paste = keyContext->addAction("Paste keys at playhead",this,&Timeline::pasteKeys);
+    auto *paste = keyContext->addAction("Paste keys at playhead",this,[this]{pasteKeys(true);});
+    auto *section=keyContext->addSection("Outgoing interval");
     auto *ease=keyContext->addMenu("Easing");
     for (int i=0;i<int(Ease::Custom);++i)
-        ease->addAction(easeName(Ease(i)),this,[this,i]{setEffectEase(Ease(i));});
+        ease->addAction(easeName(Ease(i)),this,[this,i]{
+            if (editingEffects() || editingPuppet()) setEffectEase(Ease(i));
+            else editSpan([this,i](Motion &m,int frame){m.tracks[property].keys[frame].ease=Ease(i);});
+        });
+    auto *step=keyContext->addMenu("Frame step");
+    for (int count : {1,2,3,4,6,8,12})
+        step->addAction(QString("%1f").arg(count),this,[this,count]{
+            editSpan([this,count](Motion &m,int frame){m.tracks[property].keys[frame].step=count;});
+        });
+    auto *custom=keyContext->addAction("Custom easing…",this,[this]{if (editKeyCurve) editKeyCurve();});
+    auto *path=keyContext->addAction("Curve",this,[this]{
+        if (!motion || editingPuppet() || editingEffects() || timeFocus || property>PositionY) return;
+        if (prepare) prepare();
+        auto next=pinKeySource();
+        auto &m=next.layers[currentRow].motion;
+        const auto interval=m.pathAt(currentFrame);
+        if (!interval.valid() || stackLocked(next.layers,currentRow) || !canEditFrame(currentRow,currentFrame) ||
+            !canEditFrame(currentRow,interval.first) || !canEditFrame(currentRow,interval.last) ||
+            (keyArtwork() && (!canKeyArt(interval.first) || !canKeyArt(interval.last)))) return;
+        if (m.setPath(currentFrame,!interval.curved) && m.valid())
+            applyKeys({std::move(next),selectedKeys,{}},currentRow,currentFrame);
+    });
+    auto *loop=keyContext->addAction("Loop selected keys…",this,[this]{
+        if (auto span=loopSpan();span && editKeyLoop) editKeyLoop(span->last,span->previous,span->channels);
+    });
+    auto *deselect=keyContext->addAction("Deselect all keys",this,[this]{resetSelection(true);});
+    deselect->setVisible(false);
+    connect(keyContext,&QMenu::aboutToShow,this,[this,deselect]{
+        deselect->setVisible(penSelecting && !selectedKeys.isEmpty());
+    });
+    keyContext->addSeparator();
     auto *earlier=keyContext->addAction("One frame earlier",this,[this]{runKeys({KeyEdit::Move,-1});});
     auto *later=keyContext->addAction("One frame later",this,[this]{runKeys({KeyEdit::Move,1});});
     auto *move = keyContext->addAction("Move keys…",this,[this] {
@@ -338,28 +390,120 @@ void Timeline::createKeyMenu() {
             resetSelection();
             updateSize();
             revealProperty();
+            if (keyFiltersChanged) keyFiltersChanged(allLayers->isChecked(),keyedOnly->isChecked());
         });
     }
     connect(keyContext,&QMenu::aboutToShow,this,[=,this] {
-        const bool writable = !stackLocked(doc.layers,currentRow);
+        const bool pin=editingPuppet();
+        const bool writable = pin ? canKeyPin(currentFrame) : !stackLocked(doc.layers,currentRow);
         const bool hasKeys = !selectedKeys.isEmpty();
         const bool fx=editingEffects();
-        all->setText(fx ? "Key selected effect" : "Key all properties");
+        allLayers->setVisible(!pin);
+        all->setText(pin ? "Key selected pin" : fx ? "Key selected effect" : "Key all properties");
         for (auto *a : {add,all}) a->setEnabled(motion && writable && (!fx || focusEffect>=0));
         copy->setEnabled(motion && hasKeys);
-        paste->setEnabled(motion && writable && !keyClipboard.items.isEmpty() &&
-                          (keyClipboard.items.first().effect>=0)==fx);
-        const bool unlocked = std::none_of(selectedKeys.cbegin(), selectedKeys.cend(), [this](const KeyRef &k){
-            return !exists(doc,k) || stackLocked(doc.layers,k.row);
+        paste->setEnabled(motion && writable && (pin ? !puppetClipboard.items.isEmpty() :
+                          !keyClipboard.items.isEmpty() && (keyClipboard.items.first().effect>=0)==fx));
+        const auto source=pinKeySource();
+        const bool unlocked = std::none_of(selectedKeys.cbegin(), selectedKeys.cend(), [&](const KeyRef &k){
+            return !exists(source,k) || stackLocked(doc.layers,k.row) || (pin && !canKeyPin(k.frame));
         });
         for (auto *a : {move, remove}) a->setEnabled(motion && hasKeys && unlocked);
         for (auto *a : {reverse, stretch}) a->setEnabled(motion && unlocked && Span(selectedKeys).length()>1);
-        for (auto *a : {move,stretch}) a->setVisible(!fx);
-        for (auto *a : {earlier,later,ease->menuAction()}) {
-            a->setVisible(fx);
-            a->setEnabled(fx && hasKeys && unlocked);
+        for (auto *a : {move,stretch}) a->setVisible(!fx && !pin);
+        for (auto *a : {earlier,later}) {
+            a->setVisible(fx || pin);
+            a->setEnabled((fx || pin) && hasKeys && unlocked);
         }
+        const auto &pose=source.layers.at(currentRow).motion;
+        const auto &track=pose.tracks[property];
+        const auto [first,last]=outgoingSpan(track,currentFrame);
+        const bool interval=motion && !fx && !pin && !timeFocus && first>=0;
+        const bool allowed=interval && !stackLocked(source.layers,currentRow) &&
+            canEditFrame(currentRow,currentFrame,false) && canEditFrame(currentRow,first,false) &&
+            canEditFrame(currentRow,last,false) && (!keyArtwork() || (canKeyArt(first) && canKeyArt(last)));
+        section->setText(QString("%1  ·  F%2 → F%3").arg(channelName(property)).arg(first+1).arg(last+1));
+        section->setVisible(interval);
+        ease->menuAction()->setVisible(interval || fx || pin);
+        ease->menuAction()->setEnabled(interval ? allowed : hasKeys && unlocked);
+        step->menuAction()->setVisible(interval);
+        step->menuAction()->setEnabled(allowed);
+        custom->setVisible(interval && bool(editKeyCurve));
+        custom->setEnabled(allowed);
+        const auto segment=pose.pathAt(currentFrame);
+        const bool spatial=motion && !fx && !pin && !timeFocus && property<=PositionY && segment.valid();
+        path->setText(QString("%1  ·  X + Y   F%2 → F%3").arg(segment.curved?"Straight":"Curve")
+            .arg(segment.first+1).arg(segment.last+1));
+        path->setVisible(spatial);
+        path->setEnabled(spatial && !stackLocked(source.layers,currentRow) && canEditFrame(currentRow,currentFrame,false) &&
+            canEditFrame(currentRow,segment.first,false) && canEditFrame(currentRow,segment.last,false) &&
+            (!keyArtwork() || (canKeyArt(segment.first) && canKeyArt(segment.last))));
+        loop->setVisible(motion && !fx && !pin && bool(editKeyLoop));
+        loop->setEnabled(unlocked && loopSpan().has_value());
     });
+}
+
+std::optional<Timeline::LoopSpan> Timeline::loopSpan() const {
+    if (!motion || editingEffects() || editingPuppet() || selectedKeys.size()<2) return {};
+    const auto source=pinKeySource();
+    const Span span(selectedKeys);
+    if (span.first>=span.last || stackLocked(source.layers,currentRow)) return {};
+    LoopSpan result{span.last,0,{}};
+    for (const auto &k:selectedKeys) {
+        if (k.row!=currentRow || k.effect>=0 || !exists(source,k) ||
+            !canEditFrame(k.row,k.frame,false) || (keyArtwork() && !canKeyArt(k.frame))) return {};
+        if (!result.channels.contains(k.channel)) result.channels.append(k.channel);
+    }
+    std::sort(result.channels.begin(),result.channels.end());
+    const int active=result.channels.indexOf(property);
+    if (active>0) result.channels.move(active,0);
+    for (const int c:result.channels) {
+        const auto &keys=source.layers.at(currentRow).motion.tracks[c].keys;
+        if (!keys.contains(span.first) || !keys.contains(span.last)) return {};
+        int n=0;
+        for (auto it=keys.lowerBound(span.first);it!=keys.cend() && it.key()<=span.last;++it) {
+            if (!selectedKeys.contains({currentRow,c,it.key()})) return {};
+            ++n;
+        }
+        if (c==result.channels.first()) result.previous=n-1;
+    }
+    return result;
+}
+
+void Timeline::editSpan(std::function<void(Motion &,int)> change) {
+    if (!motion || editingEffects() || editingPuppet() || timeFocus) return;
+    if (prepare) prepare();
+    auto next=pinKeySource();
+    auto &pose=next.layers[currentRow].motion;
+    const auto [first,last]=outgoingSpan(pose.tracks[property],currentFrame);
+    auto allowed=[&](int f){return canEditFrame(currentRow,f) && (!keyArtwork() || canKeyArt(f));};
+    if (first<0 || stackLocked(next.layers,currentRow) || !allowed(first) || !allowed(last) ||
+        !allowed(currentFrame)) return;
+    const auto original=pose;
+    const auto path=pose.pathAt(first);
+    change(pose,first);
+    if (property<=PositionY && path.first==first && path.curved && pose.pathAt(first).curved) {
+        const auto &key=pose.tracks[property].keys.value(first);
+        auto &paired=pose.tracks[property==PositionX?PositionY:PositionX].keys[first];
+        paired.step=key.step;
+        paired.ease=key.ease;
+    }
+    if (pose!=original && pose.valid())
+        applyKeys({std::move(next),selectedKeys,{}},currentRow,currentFrame);
+}
+
+void Timeline::setKeyFilters(bool all,bool keyed,bool alwaysSummary,bool focusEffectOnly) {
+    if (all==allLayers->isChecked() && keyed==keyedOnly->isChecked() &&
+        summaryAlways==alwaysSummary && selectedEffectOnly==focusEffectOnly) return;
+    const QSignalBlocker blockAll(allLayers),blockKeyed(keyedOnly);
+    allLayers->setChecked(all);
+    keyedOnly->setChecked(keyed);
+    summaryAlways=alwaysSummary;
+    selectedEffectOnly=focusEffectOnly;
+    if (!motion) return;
+    resetSelection();
+    updateSize();
+    revealProperty();
 }
 
 QMenu *Timeline::keyMenu() {
@@ -374,6 +518,8 @@ void Timeline::setMotionMode(bool on) {
     resetSelection();
     if (!on) {
         focusEffect=-1;
+        puppetDrawing=puppetArt=puppetPin=-1;
+        lanePin.reset();
         laneStacks.clear();
         effectDraft.reset();
     }
@@ -393,24 +539,126 @@ void Timeline::setMotionMode(bool on) {
 void Timeline::setProperty(int channel) {
     if (channel < 0 || channel >= ChannelCount || (property == channel && !timeFocus)) return;
     property = channel;
-    if (editingEffects()) return;
+    if (editingEffects() || editingPuppet()) return;
     timeFocus = false;
     if (motion && !routingKeys) {
         selectedKeys.clear();
+        notifyPenSelect();
         revealProperty();
     }
     update();
 }
 
+void Timeline::setPuppetFocus(int drawingId,int art,int pin,int channel) {
+    if (drawingId<0) {drawingId=art=pin=-1;channel=PositionX;}
+    if (channel<PositionX || channel>Rotation) channel=PositionX;
+    const bool switched=drawingId!=puppetDrawing || art!=puppetArt || pin!=puppetPin;
+    if (!switched && channel==puppetChannel) return;
+    if (switched || !routingKeys) {
+        if (drag.action==Action::KeyMove || drag.action==Action::KeyBox) cancelDrag();
+        selectedKeys.clear();
+        notifyPenSelect();
+    }
+    puppetDrawing=drawingId;
+    puppetArt=art;
+    puppetPin=pin;
+    puppetChannel=channel;
+    if (switched) lanePin.reset();
+    timeFocus=false;
+    if (editingPuppet()) {
+        focusEffect=-1;
+        effectDraft.reset();
+        if (currentRow>=0 && currentRow<doc.layers.size() && switched)
+            folded.remove(doc.layers.at(currentRow).id);
+    }
+    if (motion) {
+        updateSize();
+        revealProperty();
+    }
+    update();
+}
+
+const Drawing *Timeline::pinDrawing() const {
+    if (!editingPuppet() || currentRow<0 || currentRow>=doc.layers.size()) return nullptr;
+    const auto *d=doc.layers.at(currentRow).at(currentFrame);
+    if (!d || d->id!=puppetDrawing || puppetArt<0 || puppetArt>=d->artwork.size()) return nullptr;
+    return d;
+}
+
+const PuppetPinTrack *Timeline::focusedPin() const {
+    auto *d=pinDrawing();
+    if (!d || puppetPin<0) return nullptr;
+    const auto &rig=d->artwork[puppetArt].puppet;
+    return rig && puppetPin<rig->pins.size() ? &rig->pins[puppetPin] : nullptr;
+}
+
+bool Timeline::canKeyPin(int frame) const {
+    const auto *d=pinDrawing();
+    return d && focusedPin() && frame>=d->begin && frame<d->end &&
+           layerFrame(doc,currentRow,frame)==frame &&
+           !stackLocked(doc.layers,currentRow) && stackVisible(doc.layers,currentRow) &&
+           !stackLocked(d->artwork,puppetArt) && stackVisible(d->artwork,puppetArt);
+}
+
+// Reuse the existing timeline's batch operations on the pin's three tracks.
+// This copy is private to the key editor. applyKeys writes back only the pin.
+void Timeline::setArtworkFocus(int art) {
+    if (focusedArt==art) return;
+    focusedArt=art;
+    cancelDrag();
+    selectedKeys.clear();
+    notifyPenSelect();
+    effectDraft.reset();
+}
+const Artwork *Timeline::keyArtwork() const {
+    if (!motion || editingPuppet() || focusedArt<0 || currentRow<0 || currentRow>=doc.layers.size()) return nullptr;
+    const auto *d=doc.layers.at(currentRow).at(currentFrame);
+    if (!d || focusedArt>=d->artwork.size()) return nullptr;
+    return &d->artwork.at(focusedArt);
+}
+bool Timeline::canKeyArt(int frame) const {
+    const auto *d=doc.layers.at(currentRow).at(currentFrame);
+    return d && frame>=d->begin && frame<d->end && layerFrame(doc,currentRow,frame)==frame &&
+        !stackLocked(doc.layers,currentRow) && !stackLocked(d->artwork,focusedArt);
+}
+
+Document Timeline::pinKeySource() const {
+    auto result=doc;
+    if (const auto *art=keyArtwork()) {
+        auto &row=result.layers[currentRow];
+        row.motion=art->motion;
+        row.effects=art->effects;
+        row.name="Artwork · "+art->name;
+        row.locked|=!canKeyArt(currentFrame);
+    } else if (auto *pin=focusedPin()) result.layers[currentRow].motion=pin->motion();
+    return result;
+}
+
+KeyResult Timeline::editTimelineKeys(KeyEdit edit) const {
+    if (!editingPuppet()) return editKeys(pinKeySource(),selectedKeys,edit,keyClipboard);
+    auto reject=[] {return KeyResult{{},{},"Keep puppet keys inside the unlocked drawing's hold."};};
+    if (!canKeyPin(currentFrame)) return reject();
+    const auto allowed=[this](const KeyRef &key){
+        return key.row==currentRow && key.effect==-1 && key.channel>=PositionX &&
+               key.channel<=Rotation && canKeyPin(key.frame);
+    };
+    if (!std::all_of(selectedKeys.cbegin(),selectedKeys.cend(),allowed)) return reject();
+    auto result=editKeys(pinKeySource(),selectedKeys,edit,puppetClipboard);
+    if (result.next && !std::all_of(result.selected.cbegin(),result.selected.cend(),allowed)) return reject();
+    return result;
+}
+
 void Timeline::setEffectFocus(int effectIndex,int paramIndex) {
+    if (effectIndex!=-1 && editingPuppet()) setPuppetFocus(-1,-1,-1,0);
     if (effectIndex<0) {
         effectIndex=effectIndex==-2 ? -2 : -1;
         paramIndex=0;
     }
     if (effectIndex==focusEffect && paramIndex==focusParam) return;
     if (!routingKeys) {
-        selectedKeys.clear();
         if (drag.action==Action::KeyMove || drag.action==Action::KeyBox) cancelDrag();
+        selectedKeys.clear();
+        notifyPenSelect();
     }
     focusEffect=effectIndex;
     focusParam=paramIndex;
@@ -427,6 +675,7 @@ void Timeline::setEffectFocus(int effectIndex,int paramIndex) {
 
 const Effects &Timeline::displayEffects(const Scene &scene,int row) const {
     if (effectDraft && row==currentRow && &scene==&doc) return *effectDraft;
+    if (&scene==&doc && row==currentRow && keyArtwork()) return keyArtwork()->effects;
     return scene.layers[row].effects;
 }
 
@@ -434,7 +683,8 @@ void Timeline::setEffectPreview(const Document *draft) {
     if (!editingEffects() || !motion) return;
     if (draft && currentRow>=0 && currentRow<draft->layers.size() &&
         currentRow<doc.layers.size() && doc.layers.at(currentRow).id==draft->layers[currentRow].id) {
-        effectDraft=draft->layers[currentRow].effects;
+        const auto &layer=draft->layers[currentRow];
+        effectDraft=keyArtwork()?layer.at(currentFrame)->artwork.at(focusedArt).effects:layer.effects;
     } else {
         if (!effectDraft) return;
         effectDraft.reset();
@@ -445,12 +695,37 @@ void Timeline::setEffectPreview(const Document *draft) {
 
 void Timeline::buildLanes() {
     lanes.clear();
+    if (editingPuppet()) {
+        const auto *pin=focusedPin();
+        if (!pin || (!routingKeys && (!lanePin || *pin!=*lanePin))) {
+            if (drag.action==Action::KeyMove || drag.action==Action::KeyBox) cancelDrag();
+            selectedKeys.clear();
+        }
+        lanePin.reset();
+        if (!viewRows.contains(currentRow)) return;
+        lanes.append({currentRow,summary});
+        if (!pin) return;
+        lanePin=*pin;
+        if (!folded.contains(doc.layers.at(currentRow).id)) {
+            const auto pose=pin->motion();
+            for (int c=PositionX;c<=Rotation;++c)
+                if (!keyedOnly->isChecked() || !pose.tracks[c].keys.isEmpty())
+                    lanes.append({currentRow,c});
+        }
+        return;
+    }
+    const auto scoped=pinKeySource();
     QHash<int,Effects> stacks;
     for (int row : std::as_const(viewRows)) {
+        if (keyArtwork() && row!=currentRow) continue;
         const bool collapsed=!allLayers->isChecked() && row!=currentRow;
         if (!editingEffects() && collapsed) continue;
-        lanes.append({row,summary});
-        const auto &layer = std::as_const(doc.layers)[row];
+        const auto &layer = scoped.layers[row];
+        // Auto hides only redundant headings. Keep a target for pasting into
+        // empty filtered rows, and keep folded layers possible to reopen.
+        if (summaryAlways || editingEffects() || allLayers->isChecked() || keyedOnly->isChecked() ||
+            folded.contains(layer.id) || layer.motion.keyed() || !layer.effects.isEmpty() ||
+            !layer.instance.time.isEmpty()) lanes.append({row,summary});
         if (editingEffects()) stacks.insert(row,layer.effects);
         if (collapsed || folded.contains(layer.id)) continue;
         if (editingEffects()) {
@@ -458,6 +733,7 @@ void Timeline::buildLanes() {
             int header=-1;
             const auto &effects=displayEffects(doc,row);
             eachEffectProperty(effects,-1,summary,[&](int e,int c,const auto &keys){
+                if (!visibleEffect(row,e)) return;
                 const bool focus=row==currentRow && e==focusEffect;
                 if (keys.isEmpty() && (!focus || keyedOnly->isChecked() ||
                     !visibleEffectParam(effects[e],c,local))) return;
@@ -478,12 +754,12 @@ void Timeline::buildLanes() {
     // Indexed FX selections are invalid after an external stack change,
     // even when two swapped effects have matching types and key times.
     if (!routingKeys && !selectedKeys.isEmpty() && stacks!=laneStacks) {
-        selectedKeys.clear();
         cancelDrag();
+        selectedKeys.clear();
     }
     laneStacks=std::move(stacks);
-    selectedKeys.removeIf([this](KeyRef k) {
-        return (k.effect>=0)!=editingEffects() || !exists(doc,k) ||
+    selectedKeys.removeIf([this,&scoped](KeyRef k) {
+        return (k.effect>=0)!=editingEffects() || !exists(scoped,k) ||
                (!allLayers->isChecked() && k.row != currentRow);
     });
 }
@@ -526,25 +802,43 @@ void Timeline::revealProperty() {
 
 KeySet Timeline::keysAt(Lane lane, int frame) const {
     KeySet keys;
+    if (editingPuppet()) {
+        const auto *pin=focusedPin();
+        const auto *d=pinDrawing();
+        if (!pin || lane.row!=currentRow || frame<d->begin || frame>=d->end) return {};
+        const auto pose=pin->motion();
+        for (int c=PositionX;c<=Rotation;++c)
+            if ((lane.channel==summary || lane.channel==c) && pose.tracks[c].keys.contains(frame))
+                keys.insert({lane.row,c,frame});
+        return keys;
+    }
     if (editingEffects()) {
         if (lane.effect==-2 || layerFrame(doc,lane.row,frame)!=frame) return {};
-        eachEffectProperty(doc.layers.at(lane.row).effects,lane.effect,lane.channel,[&](int e,int c,const auto &track){
-            if (track.contains(frame)) keys.insert({lane.row,c,frame,e});
+        eachEffectProperty(displayEffects(doc,lane.row),lane.effect,lane.channel,[&](int e,int c,const auto &track){
+            if (visibleEffect(lane.row,e) && track.contains(frame)) keys.insert({lane.row,c,frame,e});
         });
         return keys;
     }
-    const auto &tracks = std::as_const(doc.layers)[lane.row].motion.tracks;
+    const auto &tracks = (keyArtwork()?keyArtwork()->motion:std::as_const(doc.layers)[lane.row].motion).tracks;
     for (int c=0; c<ChannelCount; ++c)
         if ((lane.channel == summary || lane.channel == c) && tracks[c].keys.contains(frame))
             keys.insert({lane.row,c,frame});
-    return linked(doc,keys);
+    return linked(pinKeySource(),keys);
 }
 
 void Timeline::chooseLane(Lane lane, int frame) {
     const QScopedValueRollback guard(routingKeys,true);
+    const bool puppet=editingPuppet();
     if (select) select(lane.row,frame);
-    if (editingEffects()) {
-        if (lane.effect>=0 && lane.effect<doc.layers.at(lane.row).effects.size()) {
+    if (puppet) {
+        if (!editingPuppet()) return;
+        setFocus(Qt::MouseFocusReason);
+        if (lane.channel>=PositionX && lane.channel<=Rotation && focusedPin()) {
+            puppetChannel=lane.channel;
+            if (puppetPropertySelected) puppetPropertySelected(puppetPin,puppetChannel);
+        }
+    } else if (editingEffects()) {
+        if (lane.effect>=0 && lane.effect<displayEffects(doc,lane.row).size()) {
             const int channel=lane.channel==effectHeading ?
                 (lane.effect==focusEffect ? focusParam : 0) : lane.channel;
             setEffectFocus(lane.effect,channel);
@@ -567,16 +861,24 @@ void Timeline::addKeys(Lane lane, int frame) {
         if (notice) notice("Unlock the layer or its parent group first.");
         return;
     }
-    Document next = doc;
+    if (keyArtwork() && (lane.row!=currentRow || !canKeyArt(frame))) {
+        if (notice) notice("Choose a frame within this artwork hold and unlock the artwork.");
+        return;
+    }
+    if (editingPuppet() && (!canKeyPin(frame) || lane.row!=currentRow)) {
+        if (notice) notice("Select a pin within its unlocked drawing.");
+        return;
+    }
+    auto next=pinKeySource();
     if (editingEffects()) {
         const int index=lane.effect==-1 ? focusEffect : lane.effect;
-        if (index<0 || index>=doc.layers.at(lane.row).effects.size()) return;
+        if (index<0 || index>=displayEffects(doc,lane.row).size()) return;
         const int param=lane.effect==-1 ? effectHeading : lane.channel;
         auto &fx=next.layers[lane.row].effects[index];
-        int first=effectAnchorFirst ? 0 : frame;
+        int first=effectAnchorFirst ? (keyArtwork()?doc.layers.at(currentRow).at(currentFrame)->begin:0) : frame;
         while (first<frame && layerFrame(doc,lane.row,first)<0) ++first;
         KeySet keys;
-        eachEffectProperty(doc.layers.at(lane.row).effects,index,param,[&](int e,int c,const auto &track){
+        eachEffectProperty(displayEffects(doc,lane.row),index,param,[&](int e,int c,const auto &track){
             if (!visibleEffectParam(fx,c,frame)) return;
             keys.insert({lane.row,c,frame,e});
             if (track.contains(frame)) return;
@@ -596,7 +898,7 @@ void Timeline::addKeys(Lane lane, int frame) {
             if (notice) notice("The effect key limit has been reached.");
             return;
         }
-        if (fx!=doc.layers.at(lane.row).effects[index])
+        if (fx!=displayEffects(doc,lane.row)[index])
             applyKeys({std::move(next),std::move(keys),{}},lane.row,frame);
         else {
             selectedKeys=std::move(keys);
@@ -606,15 +908,22 @@ void Timeline::addKeys(Lane lane, int frame) {
     }
     auto &target = next.layers[lane.row].motion;
     const auto &layer=next.layers.at(lane.row);
-    const int limit = layer.camera || layer.transformOnly ? Opacity : ChannelCount;
+    const int limit = editingPuppet() ? Rotation+1 : layer.camera || layer.transformOnly ? Opacity : ChannelCount;
+    int anchor=frame;
+    if (editingPuppet() && effectAnchorFirst) anchor=pinDrawing()->begin;
+    else if (!editingPuppet() && manualFirst) {
+        anchor=keyArtwork() ? doc.layers.at(currentRow).at(currentFrame)->begin : 0;
+        while (anchor<frame && layerFrame(doc,lane.row,anchor)<0) ++anchor;
+    }
     KeySet keys;
     for (int c=0; c<limit; ++c) {
         if (lane.channel != summary && lane.channel != c) continue;
+        if (anchor<frame && target.tracks[c].keys.isEmpty()) target.setKey(c,anchor);
         target.setKey(c,frame);
         keys.insert({lane.row,c,frame});
     }
     keys=linked(next,keys);
-    if (target != doc.layers.at(lane.row).motion)
+    if (target != (editingPuppet()?focusedPin()->motion():keyArtwork()?keyArtwork()->motion:doc.layers.at(lane.row).motion))
         applyKeys({std::move(next),std::move(keys),{}},lane.row,frame);
     else {
         selectedKeys = std::move(keys);
@@ -624,6 +933,36 @@ void Timeline::addKeys(Lane lane, int frame) {
 
 void Timeline::applyKeys(KeyResult result, int row, int frame) {
     if (result.next && commit) {
+        if (editingPuppet()) {
+            if (row!=currentRow || !canKeyPin(currentFrame)) return;
+            const auto pose=result.next->layers.at(row).motion;
+            *result.next=doc;
+            auto &layer=result.next->layers[row];
+            auto &pin=layer.drawings[layer.indexAt(currentFrame)].artwork[puppetArt].puppet->pins[puppetPin];
+            pin.x=pose.tracks[PositionX];
+            pin.y=pose.tracks[PositionY];
+            pin.rotation=pose.tracks[Rotation];
+            const auto *d=pinDrawing();
+            frame=std::clamp(frame,d->begin,d->end-1);
+        }
+        if (keyArtwork()) {
+            if (row!=currentRow || !canKeyArt(currentFrame) ||
+                std::any_of(result.selected.cbegin(),result.selected.cend(),[this](const KeyRef &k){
+                    return k.row!=currentRow || !canKeyArt(k.frame);
+                })) {
+                if (notice) notice("Keep keys inside the unlocked artwork hold.");
+                return;
+            }
+            const auto pose=result.next->layers.at(row).motion;
+            const auto effects=result.next->layers.at(row).effects;
+            *result.next=doc;
+            auto &layer=result.next->layers[row];
+            auto &drawing=layer.drawings[layer.indexAt(currentFrame)];
+            auto &art=drawing.artwork[focusedArt];
+            art.motion=pose;
+            art.effects=effects;
+            frame=std::clamp(frame,drawing.begin,drawing.end-1);
+        }
         timeFocus = false;
         const QScopedValueRollback guard(routingKeys,true);
         selectedKeys = std::move(result.selected);
@@ -636,7 +975,7 @@ void Timeline::runKeys(KeyEdit edit) {
     if (!motion) return;
     cancelDrag();
     if (prepare) prepare();
-    auto result = editKeys(doc,selectedKeys,edit,keyClipboard);
+    auto result = editTimelineKeys(edit);
     int frame = currentFrame;
     if (edit.kind == KeyEdit::Move) frame = std::clamp(frame+edit.frames,0,extent-1);
     if (edit.kind == KeyEdit::Reverse || edit.kind == KeyEdit::Stretch) frame = Span(selectedKeys).first;
@@ -644,12 +983,19 @@ void Timeline::runKeys(KeyEdit edit) {
 }
 
 void Timeline::setEffectEase(Ease ease) {
-    if (!motion || !editingEffects() || selectedKeys.isEmpty()) return;
+    if (!motion || (!editingEffects() && !editingPuppet()) || selectedKeys.isEmpty()) return;
     if (prepare) prepare();
-    auto next=doc;
+    auto next=pinKeySource();
     bool changed=false;
     for (const auto &k:std::as_const(selectedKeys)) {
-        if (k.effect<0 || !exists(doc,k) || !canEditFrame(k.row,k.frame)) return;
+        if (editingPuppet()) {
+            if (!canKeyPin(k.frame) || !exists(next,k) || k.row!=currentRow || k.channel>Rotation) return;
+            auto &current=next.layers[k.row].motion.tracks[k.channel].keys[k.frame].ease;
+            changed|=current!=ease;
+            current=ease;
+            continue;
+        }
+        if (k.effect<0 || !exists(next,k) || !canEditFrame(k.row,k.frame)) return;
         if (stackLocked(doc.layers,k.row)) {
             if (notice) notice("Unlock the layer or its parent group first.");
             return;
@@ -667,16 +1013,24 @@ void Timeline::setEffectEase(Ease ease) {
 void Timeline::copySelectedKeys() {
     if (!motion) return;
     if (prepare) prepare();
-    const auto clip = KeyClip::capture(doc,selectedKeys);
+    if (editingPuppet() && !focusedPin()) return;
+    const auto clip = KeyClip::capture(pinKeySource(),selectedKeys);
     if (clip.items.isEmpty()) {
         if (notice) notice("Select the diamonds to copy.");
         return;
     }
-    keyClipboard = clip;
-    if (notice) notice(QString("%1 keys copied   ·   Paste replaces matching key times").arg(clip.items.size()));
+    (editingPuppet()?puppetClipboard:keyClipboard) = clip;
+    if (notice) notice(QString("%1 keys copied   ·   Paste to preview their timing").arg(clip.items.size()));
 }
 
-void Timeline::pasteKeys() {
+void Timeline::pasteKeys(bool preview) {
+    if (!motion) return;
+    if (prepare) prepare();
+    cancelDrag();
+    if (editingPuppet()) {
+        previewKeyPaste(puppetClipboard,preview);
+        return;
+    }
     if (!keyClipboard.items.isEmpty() && (keyClipboard.items.first().effect>=0)!=editingEffects()) {
         if (notice) notice(editingEffects() ? "Switch to Motion to paste transform keys." :
                                             "Open Effects to paste effect keys.");
@@ -693,22 +1047,124 @@ void Timeline::pasteKeys() {
                 if (notice) notice("Select a matching effect first.");
                 return;
             }
-            if (prepare) prepare();
-            cancelDrag();
             auto clip=keyClipboard;
             for (auto &item:clip.items) item.effect=focusEffect;
-            applyKeys(editKeys(doc,{},{KeyEdit::Paste,currentFrame,currentRow},clip),currentRow,currentFrame);
+            previewKeyPaste(clip,preview);
             return;
         }
     }
-    runKeys({KeyEdit::Paste,currentFrame,currentRow});
+    previewKeyPaste(keyClipboard,preview);
+}
+
+void Timeline::previewKeyPaste(const KeyClip &clip,bool preview) {
+    const auto source=pinKeySource();
+    const auto rows=visibleRows(source);
+    const int top=rows.indexOf(currentRow);
+    if (clip.items.isEmpty() || top<0) {
+        if (notice) notice("Copy keyframes first.");
+        return;
+    }
+    KeySet targets,conflicts;
+    int latest=extent-1;
+    for (const auto &item:clip.items) {
+        const int r=top+item.rowOffset;
+        if (r<0 || r>=rows.size()) {
+            if (notice) notice("Choose enough visible layers for this paste.");
+            return;
+        }
+        const KeyRef key{rows.at(r),item.channel,currentFrame+item.frameOffset,item.effect};
+        if ((keyArtwork() && (key.row!=currentRow || !canKeyArt(key.frame))) ||
+            (editingPuppet() && !canKeyPin(key.frame))) {
+            if (notice) notice("Keep keys within the unlocked artwork hold.");
+            return;
+        }
+        latest=std::min(latest,extent-1-item.frameOffset);
+        targets.insert(key);
+        if (exists(source,key)) conflicts.insert(key);
+    }
+    auto result=editKeys(source,{},{KeyEdit::Paste,currentFrame,currentRow},clip);
+    if ((!result.next && (conflicts.isEmpty() || result.error!="The keys already match.")) ||
+        (!preview && conflicts.isEmpty())) {
+        applyKeys(std::move(result),currentRow,currentFrame);
+        return;
+    }
+    int empty=-1;
+    if (!conflicts.isEmpty()) {
+        // Shift the entire block, preserving all spacing and lane offsets.
+        for (int frame=currentFrame+1;frame<=latest;++frame) {
+            bool free=true;
+            for (auto k:std::as_const(targets)) {
+                k.frame+=frame-currentFrame;
+                if (exists(source,k) || (keyArtwork() && !canKeyArt(k.frame)) ||
+                    (editingPuppet() && !canKeyPin(k.frame)) || !canEditFrame(k.row,k.frame,false)) {
+                    free=false;
+                    break;
+                }
+            }
+            if (free) {empty=frame;break;}
+        }
+    }
+    pasteGhosts=targets;
+    pasteConflicts=conflicts;
+    update();
+    auto *menu=new QMenu(this);
+    menu->setObjectName("keyPastePreview");
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    const auto snapshot=[this]{
+        return std::tuple{audioRevision,doc.activeScene,currentFrame,currentRow,focusedArt,focusEffect,
+                          puppetDrawing,puppetArt,puppetPin,motion};
+    };
+    auto add=[&](QString label,int frame) {
+        auto *action=menu->addAction(label);
+        connect(action,&QAction::hovered,this,[this,targets,frame,from=currentFrame]{
+            if (frame<0) return;
+            pasteGhosts.clear();
+            for (auto key:targets) {
+                key.frame+=frame-from;
+                pasteGhosts.insert(key);
+            }
+            update();
+        });
+        connect(action,&QAction::triggered,this,[this,clip,frame,snapshot,initial=snapshot()] {
+            if (snapshot()!=initial || frame<0) return;
+            auto result=editKeys(pinKeySource(),{},{KeyEdit::Paste,frame,currentRow},clip);
+            if (editingPuppet() && !canKeyPin(frame)) return;
+            applyKeys(std::move(result),currentRow,frame);
+        });
+        return action;
+    };
+    const Span span(targets);
+    menu->addSection(QString("F%1–%2   ·   %3 keys   ·   %4 occupied")
+        .arg(span.first+1).arg(span.last+1).arg(targets.size()).arg(conflicts.size()));
+    add(conflicts.isEmpty()?"Paste":QString("Replace %1").arg(conflicts.size()),currentFrame)
+        ->setEnabled(result.next.has_value());
+    if (!conflicts.isEmpty())
+        add(empty>=0 ? QString("Move to empty  ·  F%1").arg(empty+1) : "No empty span ahead",empty)->setEnabled(empty>=0);
+    menu->addAction("Cancel",menu,&QMenu::close);
+    connect(menu,&QMenu::aboutToHide,this,[this]{pasteGhosts.clear();pasteConflicts.clear();update();});
+    const int row=std::max(0,int(lanes.indexOf(focusedLane())));
+    const auto view=viewportRect();
+    const auto point=QPoint(qRound(labelWidth+(currentFrame+.5)*unit()),
+                            trackTop()+(row+1)*laneHeight+3);
+    menu->popup(mapToGlobal(QPoint{std::clamp(point.x(),view.left(),view.right()),
+                             std::clamp(point.y(),view.top(),view.bottom())}));
 }
 
 void Timeline::deleteSelectedKeys() {
     if (!motion) return;
+    if (penSelecting && selectedKeys.isEmpty()) return;
     if (timeFocus) return deleteTime();
     if (selectedKeys.isEmpty()) selectedKeys = keysAt(focusedLane(),currentFrame);
     runKeys({KeyEdit::Delete,currentFrame});
+}
+
+QRectF Timeline::spanButton(int first,int last,int y) const {
+    if (first<0 || last<=first) return {};
+    const auto view=viewportRect();
+    const double left=std::max(labelWidth+(first+.5)*unit(),double(view.left()+labelWidth));
+    const double right=std::min(labelWidth+(last+.5)*unit(),double(view.right()));
+    if (right-left<54) return {};
+    return {right-36.,y+2.,26.,laneHeight-4.};
 }
 
 void Timeline::keyPressAt(QPointF pos, Qt::KeyboardModifiers mods) {
@@ -746,12 +1202,31 @@ void Timeline::keyPressAt(QPointF pos, Qt::KeyboardModifiers mods) {
         return;
     }
     if (pos.x() >= width()-margin) return;
+    if (!penSelecting && !editingEffects() && !editingPuppet() && !timeFocus && lane==focusedLane() && !mods) {
+        const auto pose=pinKeySource().layers.at(currentRow).motion;
+        const auto [first,last]=outgoingSpan(pose.tracks[property],currentFrame);
+        const auto box=spanButton(first,last,trackTop()+laneHeight*index);
+        if (box.contains(pos)) {
+            keyContext->popup(mapToGlobal(box.bottomLeft().toPoint()));
+            return;
+        }
+    }
     const int frame = frameAt(pos.x());
     const auto hit = keysAt(lane,frame);
     const bool toggle = mods.testFlag(Qt::ControlModifier);
     const bool shift = mods.testFlag(Qt::ShiftModifier);
     const bool contains = !hit.isEmpty() && selectedKeys.contains(hit);
-    if (toggle && !hit.isEmpty() && !shift) {
+    if (penSelecting) {
+        drag.anchor=drag.cursor=pos;
+        drag.row=index;
+        drag.frame=frame;
+        drag.action=Action::KeyBox;
+        drag.penSweep=true;
+        originalKeys=selectedKeys;
+        if (contains) selectedKeys.subtract(hit);
+        else selectedKeys.unite(hit);
+        notifyPenSelect();
+    } else if (toggle && !hit.isEmpty() && !shift) {
         if (contains) selectedKeys.subtract(hit);
         else selectedKeys.unite(hit);
     } else {
@@ -780,11 +1255,18 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent *event) {
     if (event->button()!=Qt::LeftButton) return;
     const auto pos = event->position();
     const auto local=pos-origin();
+    // Rapid taps must only toggle the touched items, never add a key or open an editor.
+    if (penSelecting && local.y()>=ruler) return mousePressEvent(event);
     // Qt delivers the second press as a double-click. Alt-clicking twice
     // must toggle the same pin twice, without resetting the playback loop.
     if (onionPress(pos,event->modifiers())) return;
     if (onDivider(local)) {cancelDrag();setTrackLabelWidth(156);return;}
     if (onSpacing(local.y())) return activateSpacing(pos);
+    if (const int i=soundAt(local.y());i>=0) {
+        cancelDrag();
+        if (local.x()>=labelWidth || local.x()<labelWidth-58) soundEdit(i);
+        return;
+    }
     if (local.y()<ruler && local.x()>=labelWidth && rangeChanged) {
         cancelDrag();
         rangeChanged(0,doc.length-1);
@@ -798,7 +1280,13 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent *event) {
         renameLayer(label);
         return;
     }
-    const int row = timeRowAt(pos);
+    int row = timeRowAt(pos);
+    // In exposure view a video uses clip gestures. Double-click still
+    // opens the same linked symbol controls as other placements.
+    if (!motion && local.y()>=trackTop() && local.x()>=labelWidth && pos.x()<width()-margin) {
+        const auto track=rowAt(pos.y());
+        if (track>=0 && !doc.layers.at(track).instance.source.isEmpty()) row=track;
+    }
     const double y = local.y();
     if (row>=0 || (y>=markerTop() && y<trackTop())) {
         resetSelection();
@@ -806,7 +1294,8 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent *event) {
         if (select) select(row>=0 ? row : currentRow,frame);
         timeFocus = row>=0;
         if (row>=0 && !canEditFrame(row,frame)) return;
-        if (showPoses) showPoses();
+        if (row<0 && showMarkers) showMarkers();
+        else if (showPoses) showPoses();
         return;
     }
     if (!motion) {
@@ -836,6 +1325,7 @@ void Timeline::mouseDoubleClickEvent(QMouseEvent *event) {
     const auto lane = lanes[index];
     if (pos.x() < origin().x()+labelWidth) return;
     const int frame = frameAt(pos.x());
+    if (editingPuppet() && !canKeyPin(frame)) return;
     chooseLane(lane,frame);
     addKeys(lane,frame);
 }
@@ -863,7 +1353,7 @@ void Timeline::keyDragAt(QPointF pos) {
         if (keyDelta == delta) return;
         keyDelta = delta;
         keyPreview.reset();
-        if (delta) keyPreview = editKeys(doc,selectedKeys,{KeyEdit::Move,delta});
+        if (delta) keyPreview = editTimelineKeys({KeyEdit::Move,delta});
         setCursor(keyPreview && !keyPreview->next ? Qt::ForbiddenCursor : Qt::ClosedHandCursor);
         update();
     } else if (drag.action == Action::KeyBox) {
@@ -871,26 +1361,37 @@ void Timeline::keyDragAt(QPointF pos) {
         const int last = std::clamp(qFloor((pos.y()-trackTop())/laneHeight),0,int(lanes.size()-1));
         selectedKeys = originalKeys;
         const int frame = frameAt(pos.x());
+        const auto source=pinKeySource();
+        if (drag.penSweep && drag.row==last && drag.frame==frame) {
+            const auto hit=keysAt(lanes.at(last),frame);
+            if (originalKeys.contains(hit)) selectedKeys.subtract(hit);
+            else selectedKeys.unite(hit);
+            notifyPenSelect();
+            update();
+            return;
+        }
         for (int i=std::min(last,drag.row); i<=std::max(last,drag.row) && i<lanes.size(); ++i) {
             const auto [row,lane,effect]=lanes[i];
             if (editingEffects()) {
-                eachEffectProperty(doc.layers.at(row).effects,effect,lane,[&](int e,int c,const auto &keys){
+                eachEffectProperty(source.layers.at(row).effects,effect,lane,[&](int e,int c,const auto &keys){
+                    if (!visibleEffect(row,e)) return;
                     for (auto it=keys.lowerBound(std::min(frame,drag.frame));
                          it!=keys.cend() && it.key()<=std::max(frame,drag.frame); ++it)
                         if (layerFrame(doc,row,it.key())==it.key()) selectedKeys.insert({row,c,it.key(),e});
                 });
                 continue;
             }
-            const auto &tracks=std::as_const(doc.layers)[row].motion.tracks;
+            const auto &tracks=source.layers[row].motion.tracks;
             for (int c=0; c<ChannelCount; ++c) {
                 if (lane!=summary && lane!=c) continue;
                 const auto &keys=tracks[c].keys;
                 for (auto it=keys.lowerBound(std::min(frame,drag.frame));
                      it!=keys.cend() && it.key()<=std::max(frame,drag.frame); ++it)
-                    selectedKeys.insert({row,c,it.key()});
+                    if (!editingPuppet() || canKeyPin(it.key())) selectedKeys.insert({row,c,it.key()});
             }
         }
-        selectedKeys = linked(doc,selectedKeys);
+        selectedKeys = linked(source,selectedKeys);
+        notifyPenSelect();
         update();
     } else {
         const int index = laneAt(pos.y());
@@ -907,9 +1408,12 @@ void Timeline::keyReleaseAt(QPointF pos) {
     const int target = drag.frame+keyDelta;
     if (drag.action == Action::KeyMove && !drop && drag.row < lanes.size())
         selectedKeys = keysAt(lanes[drag.row],drag.frame);
+    drag.penSweep=false;
     cancelDrag();
     if (drop) {
+        const auto targetPin=std::tuple{puppetDrawing,puppetArt,puppetPin};
         if (prepare) prepare();
+        if (targetPin!=std::tuple{puppetDrawing,puppetArt,puppetPin}) return;
         applyKeys(std::move(*drop),currentRow,target);
     }
 }
@@ -987,7 +1491,7 @@ void Timeline::paintEffectLane(QPainter &p,Lane lane,int y,const Scene &scene,co
         for (int f=first;f<=last;++f) source.append(layerFrame(scene,lane.row,f));
     }
     eachEffectProperty(effects,lane.effect,lane.channel,[&](int e,int c,const auto &keys){
-        if (keys.isEmpty()) return;
+        if (!visibleEffect(lane.row,e) || keys.isEmpty()) return;
         for (int i=0;i<source.size();++i)
             if (source[i]!=first+i && keys.contains(source[i])) repeats.insert(first+i);
         for (auto it=keys.lowerBound(first);it!=keys.cend();++it) {
@@ -1028,7 +1532,10 @@ void Timeline::paintEffectLane(QPainter &p,Lane lane,int y,const Scene &scene,co
 }
 
 void Timeline::paintKeyLabels(QPainter &p,int top) const {
-    const auto &rows = std::as_const(doc.layers);
+    const auto scoped=pinKeySource();
+    const auto &rows = scoped.layers;
+    const auto *pin=focusedPin();
+    const auto pinMotion=pin ? pin->motion() : Motion{};
     for (int i=0; i<lanes.size(); ++i) {
         const int y = trackTop()+laneHeight*i;
         if (y + laneHeight < top+trackTop() || (area && y>top+area->viewport()->height())) continue;
@@ -1044,7 +1551,10 @@ void Timeline::paintKeyLabels(QPainter &p,int top) const {
             const bool closed=folded.contains(layer.id) || (editingEffects() && !active && !allLayers->isChecked());
             p.drawText(QRect(3,y,18,laneHeight),Qt::AlignCenter,closed ? "▶" : "▼");
             const int x = 23+std::min(layer.stack.depth*6,24);
-            const auto text=layer.transformOnly ? "✥  "+layer.name : layer.name;
+            const auto text=editingPuppet() ? (pin ? QString("Pin %1  ·  ").arg(puppetPin+1)+
+                                                        pinDrawing()->artwork.at(puppetArt).name :
+                                                        QString("Select a pin")) :
+                            layer.transformOnly ? "✥  "+layer.name : layer.name;
             p.drawText(x,y+16,p.fontMetrics().elidedText(text,Qt::ElideRight,labelWidth-26-x));
             const bool locked = stackLocked(rows,row);
             p.setPen(QPen(locked ? ink : muted,1.2));
@@ -1063,17 +1573,18 @@ void Timeline::paintKeyLabels(QPainter &p,int top) const {
                        f<0 ? "—" : QString("Pose %1").arg(f+1));
             diamond(p,14,y+laneHeight/2.,4,f>=0 && instance.time.contains(currentFrame) ? tone : base,tone);
         } else {
-            const bool focused = active && c==property && !timeFocus;
+            const bool focused = active && c==activeChannel() && !timeFocus;
             if (focused) p.fillRect(0,y,labelWidth,laneHeight,selectedFill);
             p.setPen(focused ? ink : muted);
             p.drawText(26,y+16,channelName(c));
             const auto tone=focused ? onSelection : ink;
             p.setPen(tone);
-            const double v=layer.motion.value(c,currentFrame);
+            const auto &pose=editingPuppet() ? pinMotion : layer.motion;
+            const double v=pose.value(c,currentFrame);
             const auto text=QString::number(v,'f',std::abs(v)<100 && v!=qRound(v) ? 1 : 0)
                             + (c==Rotation ? "°" : c==ScaleX || c==ScaleY || c==Opacity ? "%" : "");
             p.drawText(QRect(labelWidth-67,y,60,laneHeight),Qt::AlignRight|Qt::AlignVCenter,text);
-            const bool keyed = layer.motion.tracks[c].keys.contains(currentFrame);
+            const bool keyed = pose.tracks[c].keys.contains(currentFrame);
             diamond(p,14,y+laneHeight/2.,4,keyed ? tone : base,tone);
         }
         p.setPen(grid);
@@ -1088,18 +1599,26 @@ void Timeline::paintKeyLabels(QPainter &p,int top) const {
         p.setPen(on ? onSelection : ink);
         p.drawText(box,Qt::AlignCenter,caption);
     };
-    filter(0,allLayers->isChecked() ? "All layers" : editingEffects() ? "Expand all" : "Selected",allLayers->isChecked());
+    if (editingPuppet()) {
+        p.setPen(ink);
+        p.drawText(QRect(5,top+4,labelWidth/2-6,20),Qt::AlignCenter,"Puppet");
+    } else filter(0,allLayers->isChecked() ? "All layers" : editingEffects() ? "Expand all" : "Selected",allLayers->isChecked());
     filter(labelWidth/2,keyedOnly->isChecked() ? "Keyed only" : "All props",keyedOnly->isChecked());
 }
 
 void Timeline::paintKeys(QPainter &p) const {
     const bool moving = keyPreview && keyPreview->next;
-    const auto &rows = moving ? keyPreview->next->layers : std::as_const(doc.layers);
+    const auto scoped=pinKeySource();
+    const auto &rows = moving ? keyPreview->next->layers : scoped.layers;
     const auto &marked = moving ? keyPreview->selected : selectedKeys;
     const double w = unit();
     const int top = origin().y();
     const auto view = viewportRect();
-    const int first = firstVisible(), last = lastVisible();
+    const auto *drawing=pinDrawing();
+    const auto *pin=focusedPin();
+    const auto pinMotion=pin ? pin->motion() : Motion{};
+    const int first = std::max(firstVisible(),drawing?drawing->begin:0);
+    const int last = std::min(lastVisible(),drawing?drawing->end-1:extent-1);
     auto x = [&](int f){ return labelWidth+(f+.5)*w; };
     for (int i=0; i<lanes.size(); ++i) {
         const int y = trackTop()+i*laneHeight;
@@ -1118,14 +1637,27 @@ void Timeline::paintKeys(QPainter &p) const {
             p.drawLine(view.left()+labelWidth,y+laneHeight-1,view.right(),y+laneHeight-1);
             continue;
         }
-        const bool focused=r==currentRow && c==property && !timeFocus;
+        const bool focused=r==currentRow && c==activeChannel() && !timeFocus;
         if (group || focused)
             p.fillRect(view.left()+labelWidth,y,view.width()-labelWidth,laneHeight-1,
                        laneShade(group,r==currentRow,focused));
         p.setPen(grid);
         p.drawLine(view.left()+labelWidth,y+laneHeight-1,view.right(),y+laneHeight-1);
+        if (editingPuppet()) {
+            if (!pin || last<first) continue;
+            p.save();
+            p.setClipRect(QRectF(x(drawing->begin)-w*.5,y,(drawing->end-drawing->begin)*w,laneHeight),Qt::IntersectClip);
+            p.fillRect(QRectF(x(first)-w*.5,y,(last-first+1)*w,laneHeight-1),ui::alpha(accent,14));
+        }
         p.setOpacity(stackLocked(rows,r) ? .5 : stackVisible(rows,r) ? 1 : .7);
         const auto color = group ? ink : focused ? onSelection : muted;
+        const auto active=focused && !editingPuppet() && !moving ?
+            outgoingSpan(layer.motion.tracks[c],currentFrame) : std::pair{-1,-1};
+        if (active.first>=0) {
+            const double left=std::max(x(active.first),double(view.left()+labelWidth));
+            const double right=std::min(x(active.second),double(view.right()));
+            if (right>left) p.fillRect(QRectF(left,y+2,right-left,laneHeight-4),ui::alpha(accent,62));
+        }
         QMap<int,bool> diamonds;
         QSet<int> repeats;
         auto drawLoop=[&](const Track &track,int key,double edge) {
@@ -1149,7 +1681,7 @@ void Timeline::paintKeys(QPainter &p) const {
         };
         for (int channel = 0; channel<ChannelCount; ++channel) {
             if (!group && c != channel) continue;
-            const auto &track=layer.motion.tracks[channel];
+            const auto &track=(editingPuppet() && !moving ? pinMotion : layer.motion).tracks[channel];
             const auto &keys=track.keys;
             // Include the first key beyond the viewport for interpolation
             // segments with one or both endpoints outside the visible range.
@@ -1173,14 +1705,15 @@ void Timeline::paintKeys(QPainter &p) const {
                 const auto right = std::min(x(f),double(view.right()));
                 if (right <= left) continue;
                 p.drawLine(QPointF(left,mid),QPointF(right,mid));
-                const auto length = right-left;
+                const auto shortcut=prev.key()==active.first ? spanButton(prev.key(),f,y) : QRectF();
+                const auto length = right-left-(shortcut.isEmpty()?0.:32.);
                 const bool curved=prev->outgoing || it->incoming;
                 if (length>65 && (curved || prev->step>1 || prev->ease!=Ease::Linear)) {
                     QString name=curved ? "Bézier" : easeName(prev->ease);
                     if (curved && prev->ease!=Ease::Linear) name += " · "+easeName(prev->ease);
                     if (prev->step>1) name += QString(" · %1f").arg(prev->step);
                     if (p.fontMetrics().horizontalAdvance(name)+25 < length) {
-                        const double center = (left+right)*.5;
+                        const double center = left+length*.5;
                         p.setPen(QPen(base,5));
                         p.setBrush(base);
                         const QRectF box(center-p.fontMetrics().horizontalAdvance(name)*.5,mid-7,
@@ -1194,6 +1727,14 @@ void Timeline::paintKeys(QPainter &p) const {
             if (!group && !keys.isEmpty() && keys.last().loop && keys.lastKey()<=last)
                 drawLoop(track,keys.lastKey(),x(extent-1)+w*.5);
         }
+        const auto button=spanButton(active.first,active.second,y);
+        if (!button.isEmpty()) {
+            p.setBrush(base);
+            p.setPen(QPen(accent,1));
+            p.drawRoundedRect(button,5,5);
+            p.setPen(accent);
+            p.drawText(button,Qt::AlignCenter,"•••");
+        }
         for (auto it=diamonds.cbegin(); it!=diamonds.cend(); ++it) {
             const auto fill = *it ? (moving ? onSelection : accent) : color;
             diamond(p,x(it.key()),mid,*it ? 6 : group ? 5.5 : 4.5,fill,
@@ -1205,6 +1746,22 @@ void Timeline::paintKeys(QPainter &p) const {
             }
         }
         p.setOpacity(1);
+        if (editingPuppet()) p.restore();
+    }
+    for (const auto &k:pasteGhosts) {
+        if (k.frame<first || k.frame>last) continue;
+        int i=lanes.indexOf({k.row,k.channel,k.effect});
+        if (i<0) i=lanes.indexOf({k.row,summary});
+        if (i<0) continue;
+        const bool conflict=pasteConflicts.contains(k);
+        const QColor tone=conflict ? QColor(ui::danger) : accent;
+        const QPointF center(x(k.frame),trackTop()+(i+.5)*laneHeight);
+        diamond(p,center.x(),center.y(),8,ui::alpha(tone,70),tone);
+        if (conflict) {
+            p.setPen(QPen(tone,2));
+            p.drawLine(center-QPointF(4,4),center+QPointF(4,4));
+            p.drawLine(center-QPointF(-4,4),center+QPointF(-4,4));
+        }
     }
     if (keyPreview && !moving) {
         p.setPen(QPen(QColor(ui::danger),2));

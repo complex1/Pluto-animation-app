@@ -34,6 +34,112 @@ void roundTrip(const VectorArt &art) {
     CHECK(paint(*other)==paint(art));
 }
 
+void networkTools() {
+    VectorArt art{{lineAt(25),lineAt(175)}};
+    for (int x:{40,160}) {
+        auto edge=lineAt(0);
+        edge.path=QPainterPath(QPointF(x,10));
+        edge.path.lineTo(x,190);
+        art.shapes.append(edge);
+    }
+    auto open=art;
+    open.shapes.removeLast();
+    CHECK(!encloseRegion(open,{80,80},Qt::blue));
+    CHECK(encloseRegion(art,{80,80},Qt::blue));
+    CHECK(art.shapes.size()==5 && art.shapes.first().path.contains({80,80}));
+    CHECK(recolorConnected(art,{80,25},Qt::green));
+    CHECK(art.shapes.last().stroke==Qt::green);
+    CHECK(trimPaths(art,erase(3,{{15,25}}))==EraseResult::Changed);
+    CHECK(QLineF(art.shapes.at(1).path.elementAt(0),{40,25}).length()<.01);
+    auto push=erase(10,{{40,25},{56,29}});
+    push.color=Qt::black;
+    CHECK(pushPoints(art,push));
+    CHECK(QPointF(art.shapes.at(1).path.elementAt(0))==QPointF(56,29));
+    QPainterPath area;area.addRect(70,70,20,20);
+    CHECK(shiftRegion(art,area,{20,10},false,false));
+    CHECK(!art.shapes.first().path.contains({75,75}));
+    roundTrip(art);
+}
+void editableLasso() {
+    auto line=lineAt(35);
+    line.strokeGradient=Gradient{false,{10,35},{190,35},Qt::red,Qt::blue};
+    line.stroke=Qt::transparent;
+    line.cap=Qt::SquareCap;
+    line.join=Qt::MiterJoin;
+    VectorArt art{{line}};
+    QPainterPath area;
+    area.addRect(80,0,40,200);
+    CHECK(shiftRegion(art,area,{0,50},false,false));
+    CHECK(art.shapes.size()==3);
+    for (const auto &s:art.shapes)
+        CHECK(s.width==line.width && s.strokeGradient && !s.fill.alpha() &&
+              s.cap==line.cap && s.join==line.join && s.path.elementCount()==2);
+    CHECK(art.shapes.at(0).path.currentPosition()==QPointF(80,35));
+    CHECK(QPointF(art.shapes.at(1).path.elementAt(0))==QPointF(120,35));
+    CHECK(QPointF(art.shapes.last().path.elementAt(0))==QPointF(80,85));
+    CHECK(art.shapes.last().strokeGradient->start==QPointF(10,85));
+    roundTrip(art);
+    // A cubic with non-uniform speed crosses both edges. Its fragments
+    // are still single editable cubics with the original tangent.
+    line.path=QPainterPath(QPointF(10,80));
+    line.path.cubicTo({11,20},{60,170},{190,130});
+    art={{line}};
+    CHECK(shiftRegion(art,area,{0,-20},false,false) && art.shapes.size()==3);
+    for (const auto &s:art.shapes) CHECK(s.path.elementCount()==4 && s.path.elementAt(1).isCurveTo());
+    CHECK(std::abs(art.shapes.last().path.elementAt(0).x-80)<1.e-6);
+    CHECK(std::abs(art.shapes.last().path.currentPosition().x()-120)<1.e-6);
+    CHECK(std::abs(art.shapes.first().path.currentPosition().y()-art.shapes.last().path.elementAt(0).y-20)<1.e-6);
+    roundTrip(art);
+    art={{line}};
+    CHECK(shiftRegion(art,area,{},false,true) && art.shapes.size()==2);
+    CHECK(art.shapes.at(0).width==line.width && art.shapes.at(1).strokeGradient);
+}
+
+void animatedEdits() {
+    Layer row{1,"Paths",true,false,{}};
+    auto cross=lineAt(0);
+    cross.path=QPainterPath({60,10});
+    cross.path.lineTo(60,180);
+    row.vectorArt=VectorArt{{lineAt(50),cross}};
+    row.morph[{0,0}]={{0,{{10,50},Ease::Linear}},{10,{{10,150},Ease::EaseIn}}};
+    row.morph[{0,1}]={{0,{{190,50},Ease::Linear}},{10,{{190,150},Ease::EaseIn}}};
+    const auto source=row;
+    CHECK(trimAnimatedPaths(row,erase(2,{{20,100}}),5)==EraseResult::Changed);
+    CHECK(row.morph==source.morph && row.vectorArt->shapes[0].path==source.vectorArt->shapes[0].path);
+    CHECK(row.vectorArt->shapes[0].hiddenSegments.size()==1 && row.vectorArt->shapes[1]==cross);
+    CHECK(trimAnimatedPaths(row,erase(2,{{20,100}}),5)==EraseResult::Unchanged);
+    for (int i:{0,5,10}) {
+        const auto image=paint(row.vectorAt(i));
+        CHECK(!qAlpha(image.pixel(20,50+i*10)) && qAlpha(image.pixel(85,50+i*10)));
+    }
+    roundTrip(*row.vectorArt);
+    auto &s=row.vectorArt->shapes[0];
+    const auto pose=row.vectorAt(5).shapes[0].path;
+    CHECK(cutAnimatedStroke(s,pose,erase(12,{{130,100}}))==EraseResult::Changed);
+    CHECK(s.hiddenSegments.size()==2 && !qAlpha(paint(row.vectorAt(10)).pixel(130,150)));
+    roundTrip(*row.vectorArt);
+    s.hiddenSegments.clear();
+    CHECK(*row.vectorArt==*source.vectorArt && row.morph==source.morph);
+    auto push=erase(22,{{10,100},{27,102}});
+    push.color=Qt::black;
+    CHECK(pushAnimatedPoints(row,push,5,0));
+    CHECK(row.vectorAt(0)==source.vectorAt(0) && row.vectorAt(10)==source.vectorAt(10));
+    CHECK(row.vectorAt(5).shapes.at(0).path.elementAt(0).x==27);
+    CHECK(row.morph.value({0,0}).value(5).ease==Ease::Linear);
+    CHECK(*row.vectorArt==*source.vectorArt && validMorph(*row.vectorArt,row.morph));
+    QPainterPath select;
+    select.addRect(20,90,20,20);
+    CHECK(moveAnimatedPoints(row,select,{3,0},5,0));
+    CHECK(row.vectorAt(5).shapes.at(0).path.elementAt(0).x==30);
+    CHECK(row.vectorAt(0)==source.vectorAt(0) && row.vectorAt(10)==source.vectorAt(10));
+    auto invalid=*row.vectorArt;
+    for (const QVector<QPair<double,double>> &cuts:QVector<QVector<QPair<double,double>>>{
+        {{-1,1}},{{0,2}},{{.7,.4}},{{0,.3},{.2,.5}},{{.2,.4},{.4,.5}}}) {
+        invalid.shapes[0].hiddenSegments=cuts;
+        CHECK(!validVector(invalid) && !decodeVector(encodeVector(invalid)));
+    }
+}
+
 void strokeCuts() {
     const auto line=lineAt(100),other=lineAt(175);
     VectorArt art{{line,other}};
@@ -202,7 +308,7 @@ void limits() {
 }
 
 int main() {
-    try { strokeCuts(); curves(); cutFills(); limits(); }
+    try { networkTools();editableLasso();animatedEdits();strokeCuts(); curves(); cutFills(); limits(); }
     catch (const std::exception &error) { std::cerr<<error.what()<<'\n';return 1; }
     std::cout<<"Vector erasing, curve subdivision, fills, holes, gradients and atomic limits passed\n";
 }

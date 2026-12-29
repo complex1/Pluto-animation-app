@@ -1,3 +1,4 @@
+#include "media_image.h"
 #include "sequence_import.h"
 #include "store.h"
 #include <QtWidgets>
@@ -37,19 +38,9 @@ bool naturalOrder(const QString &a, const QString &b) {
 using TileCache = QHash<QPair<QSize, QByteArray>, QImage>;
 
 bool placeFrame(const QString &path, Surface &surface, TileCache &cache, QString &error) {
-    QImageReader reader(path);
-    reader.setDecideFormatFromContent(true);
-    reader.setAutoTransform(true);
-    const auto name = QFileInfo(path).fileName();
-    if (reader.format().toLower() != "png") {
-        error = QString("Cannot read %1 as a PNG image.").arg(name);
-        return false;
-    }
-    QImage source = reader.read();
-    if (source.isNull()) {
-        error = QString("Could not load %1. %2").arg(name, reader.errorString());
-        return false;
-    }
+    const auto name=QFileInfo(path).fileName();
+    auto source=mediaImage(path,error).value(0).image;
+    if (source.isNull()) {error=name+" — "+error;return false;}
     source.setDevicePixelRatio(1);
     if (source.colorSpace().isValid()) source.convertToColorSpace(QColorSpace::SRgb);
     else source.setColorSpace(QColorSpace::SRgb);
@@ -173,12 +164,12 @@ bool readPngSequence(Document &doc, int frame, QStringList files, QString &error
 }
 
 bool importSequence(QWidget *parent, Document &doc, int frame) {
-    const auto files = QFileDialog::getOpenFileNames(parent, "Import PNG sequence", {},
-                                                     "PNG images (*.png *.PNG)");
+    const auto files = QFileDialog::getOpenFileNames(parent, "Import image sequence", {},
+                                                     "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.gif *.webp *.heif *.heic)");
     if (files.isEmpty()) return false;
     Document staged = doc;
     QString error;
-    QProgressDialog progress("Reading PNG sequence…", "Cancel", 0, int(files.size()), parent);
+    QProgressDialog progress("Reading image sequence…", "Cancel", 0, int(files.size()), parent);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(350);
     progress.setAutoReset(false);
@@ -189,12 +180,12 @@ bool importSequence(QWidget *parent, Document &doc, int frame) {
     });
     progress.hide();
     if (!loaded) {
-        if (!error.isEmpty()) QMessageBox::warning(parent, "Import PNG sequence", error);
+        if (!error.isEmpty()) QMessageBox::warning(parent, "Import image sequence", error);
         return false;
     }
 
     QDialog dialog(parent);
-    dialog.setWindowTitle("Preview PNG sequence");
+    dialog.setWindowTitle("Preview image sequence");
     dialog.resize(525, 480);
     auto *layout = new QVBoxLayout(&dialog);
     auto *summary = new QLabel(QString("%1 images  ·  Frames %2–%3  ·  %4 fps")

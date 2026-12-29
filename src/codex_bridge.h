@@ -28,6 +28,6 @@ private:
     QString epoch;
     QString token() const;
     QJsonObject handle(const QJsonObject &request);
-    QJsonObject result(bool details=false, int preview=-1) const;
+    QJsonObject result(bool details=false, int preview=-1,const Document *draft=nullptr) const;
 };
 }

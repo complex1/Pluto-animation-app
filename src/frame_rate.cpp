@@ -90,10 +90,13 @@ bool retimeScene(Scene &scene,const Document &doc,int fps,RateLoss &loss,bool sa
     for (auto &path:scene.spacing.paths) {
         path.first=scale.point(path.first);
         path.last=std::max(path.first,scale.frame(path.last+1)-1);
-        int previous=-1;
+        path.step=std::clamp(scale.frame(path.step),1,MaxFrames);
+        int previous=-1,original=-1;
         for (auto &mark:path.points) {
+            const int prior=original;
+            original=mark.frame;
             mark.frame=std::min(path.last,scale.point(mark.frame));
-            if (mark.frame<=previous) {
+            if (mark.frame<=previous && original!=prior) {
                 error="Two timing guide points would overlap. Choose a higher frame rate.";
                 return false;
             }
@@ -110,6 +113,15 @@ bool retimeScene(Scene &scene,const Document &doc,int fps,RateLoss &loss,bool sa
             !retimeLayerMedia(row,scale,error,source)) {
             error=row.name+" · "+error;
             return false;
+        }
+        for (auto &pose:row.drawings) for (auto &part:pose.artwork) {
+            if (part.instance.source.isEmpty()) continue;
+            auto sub=artworkLayer(part);
+            if (!retimeLayerMedia(sub,scale,error,doc.symbol(part.instance.source))) {
+                error=row.name+" / "+part.name+" · "+error;
+                return false;
+            }
+            part.instance=std::move(sub.instance);
         }
     }
     scene.length=length;
@@ -130,7 +142,12 @@ std::optional<Document> changeFrameRate(const Document &doc,int fps,bool keepDur
     RateLoss omitted;
     if (keepDuration) {
         auto convert=[&](Scene &scene) {
-            if (retimeScene(scene,doc,fps,omitted,loss!=nullptr,error)) return true;
+            const int before=scene.length,drawings=omitted.drawings,keys=omitted.keys;
+            if (retimeScene(scene,doc,fps,omitted,loss!=nullptr,error)) {
+                omitted.scenes.push_back({scene.sceneName,before,scene.length,
+                                          omitted.drawings-drawings,omitted.keys-keys});
+                return true;
+            }
             error=scene.sceneName+" · "+error;
             return false;
         };

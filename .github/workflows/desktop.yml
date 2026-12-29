@@ -26,7 +26,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build zlib1g-dev libgl-dev libopengl-dev fonts-dejavu-core
+          sudo apt-get install -y ninja-build zlib1g-dev libsqlite3-dev libgl-dev libopengl-dev fonts-dejavu-core
       - name: Install Qt desktop
         uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
@@ -35,16 +35,29 @@ jobs:
       - name: Configure Linux
         if: runner.os == 'Linux'
         run: cmake -S . -B build/dev -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-      - name: Configure Windows with zlib
+      - name: Configure Windows with zlib and SQLite
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install zlib:x64-windows
+          vcpkg install zlib:x64-windows sqlite3:x64-windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           cmake -S . -B build/dev -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-      - name: Build editor and selected tests
-        run: cmake --build build/dev --target Pluto motion_tests brush_picker_tests transform_tests --config Release --parallel 4
-      - name: Test motion, painting controls, shapes, transforms and inspector drawers
+      - name: Build editor and production checks
+        run: >-
+          cmake --build build/dev --config Release --parallel 4 --target
+          Pluto motion_tests motion_panel_tests brush_picker_tests transform_tests
+          psd_read_tests psd_document_tests psd_write_tests psd_dialog_tests
+          skeleton_tests mesh_tests effects_tests layer_bake_tests graphics_tests
+          puppet_keys_tests live_rig_tests live_mesh_tests project_folders_tests library_tests
+      - name: Test production workflows
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure -R "^(motion|brush_picker|transform|drawer_workspace|figure_workspace)$"
+        run: >-
+          ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure
+          -R "^(motion|motion_panel|brush_picker|transform|drawer_workspace|figure_workspace|psd_read|psd_document|psd_write|psd_dialog|skeleton|mesh|effects|layer_bake|graphics|puppet_keys|live_rig|live_mesh|production_tools_workspace|drawing_tools_workspace|project_folders|library_dialogs|home_workspace)$"
+      - name: Check high-DPI editor
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_SCALE_FACTOR: "2"
+        run: ctest --test-dir build/dev -C Release --no-tests=error --output-on-failure -R "^(production_tools_workspace|drawing_tools_workspace|drawer_workspace)$"

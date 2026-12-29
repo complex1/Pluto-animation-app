@@ -15,10 +15,13 @@ struct GifOptions {
     bool loop=true;
     bool omitBackground=false;
     QColor matte=Qt::white;
+    int sampling=0;
 };
 
 int gifFrames(const GifOptions &options,int projectRate);
 int gifCentiseconds(const GifOptions &options,int projectRate);
+// Rounded start of output frame i. For i == gifFrames, the end of the loop.
+int gifBoundary(const GifOptions &,int projectRate,int i);
 int gifSourceFrame(const GifOptions &options,int projectRate,int index);
 // The caller supplies the rendered image at preview size.
 QImage gifPreview(const QImage &image,const GifOptions &options);

@@ -1,4 +1,5 @@
 #include "bake.h"
+#include "artwork_space.h"
 #include "effect_preview.h"
 #include "layer_ops.h"
 #include <QGuiApplication>
@@ -153,6 +154,68 @@ void motion() {
     CHECK(modifiedMotion(r.motion,{orient},3,24).value(Rotation,3)==105);
     CHECK(modifiedMotion(r.motion,{orient},17,24).value(Rotation,17)==0);
 }
+void artworkDepth() {
+    auto doc=Document::create(false,{320,200},24,"Moving plane",48);
+    Layer camera{doc.nextId++,"Camera",true,false,{}};
+    camera.camera=true;
+    camera.motion.tracks[PositionX].keys={{0,Key{0}},{12,Key{36}}};
+    doc.layers.prepend(camera);
+    auto &row=doc.layers[1];
+    auto &drawing=row.drawings.first();
+    auto &parts=drawing.artwork;
+    Artwork group;
+    group.pixels.size=doc.size;
+    group.stack.group=true;
+    group.motion.tracks[Rotation].base=90;
+    auto depth=makeEffect(Fx::Parallax);
+    depth.params[0].base=25;
+    group.effects={depth};
+    parts.prepend(group);
+    parts[1].stack.depth=1;
+    depth.params[0].base=75;
+    parts[1].effects={depth};
+    auto dot=[&](Artwork &part,int x,QColor c) {
+        QImage paint(doc.size,QImage::Format_ARGB32_Premultiplied);
+        paint.fill(Qt::transparent);
+        QPainter p(&paint);
+        p.fillRect(x-5,95,10,10,c);
+        p.end();
+        part.pixels.importImage(paint);
+    };
+    dot(parts[1],160,Qt::red);
+    Artwork fixed;
+    fixed.pixels.size=doc.size;
+    dot(fixed,80,Qt::blue);
+    parts.append(fixed);
+    row.motion.tracks[ScaleX].base=50;
+    CHECK(doc.valid());
+    const auto stage=doc.stageImage(12);
+    const auto output=doc.image(12);
+    const auto world=worldTransform(doc,doc.size,1,12);
+    CHECK(QLineF((artworkSpace(doc,1,drawing,1,12,12)*world).map(QPointF{160,100}),{196,100}).length()<.001);
+    CHECK(stage.pixelColor(196,100)==Qt::red && stage.pixelColor(120,100)==Qt::blue);
+    CHECK(output.pixelColor(160,100)==Qt::red && output.pixelColor(84,100)==Qt::blue);
+    CHECK(withoutEffects(doc).stageImage(12).pixelColor(160,100)==Qt::red);
+    row.mesh=gridMesh(QRectF({},doc.size),2,2);
+    CHECK(doc.image(12).pixelColor(160,100)==Qt::red);
+    row.mesh.reset();
+    parts[1].effects[0].params[1].base=13;
+    CHECK(doc.stageImage(12).pixelColor(169,100)==Qt::red);
+    parts[1].effects[0].params[1].base=1;
+    QTemporaryDir dir;
+    QString why;
+    Project project{doc,{},0};
+    CHECK(save(dir.path(),project,why));
+    auto reopened=load(dir.path(),why);
+    CHECK(reopened && reopened->doc.image(12)==output);
+    Layer repeat{doc.nextId++,"Repeat",true,false,{}};
+    repeat.stack.group=true;
+    repeat.playback=GroupPlayback{0,6,30,Playback::Loop};
+    row.stack.depth=1;
+    doc.layers.insert(1,repeat);
+    CHECK(doc.valid() && layerFrame(doc,2,12)==0);
+    CHECK(doc.image(12)==output);
+}
 void distortions() {
     const auto page=fixture().image(0);
     for (auto type : {Fx::Perspective,Fx::Warp}) {
@@ -262,7 +325,7 @@ void blending() {
 int main(int argc,char **argv) {
     QGuiApplication app(argc,argv);
     try {
-        persistence();passes();motion();distortions();bake();blending();
+        persistence();passes();motion();artworkDepth();distortions();bake();blending();
         if (app.arguments().size()==2) verifyShot(app.arguments().last());
         std::cout<<"Stacks, masks, seams, order, preview, motion, baking, blend routing and persistence passed\n";
     } catch(const std::exception &e) {std::cerr<<e.what()<<"\n";return 1;}

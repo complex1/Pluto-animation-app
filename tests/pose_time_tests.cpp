@@ -114,8 +114,13 @@ void splitAndSave(const QString &path) {
     doc.symbols[0].scene.length=6;
     CHECK(doc.image(22)==original.image(22));
     QString error;
+    doc.markers={{"Take",3,11,true,QColor("#71d59c"),"Wait for dialogue."}};
+    auto tooLong=doc.markers;
+    tooLong[0].comment=QString(1025,'x');
+    CHECK(!validMarkers(tooLong));
     CHECK(save(path,s.project,error));
     auto copy=load(path,error);
+    CHECK(copy && copy->doc.markers==doc.markers);
     CHECK(copy && !copy->legacy && copy->doc.symbols.first().scene.markers==doc.symbols.first().scene.markers);
     for (int i=0;i<doc.layers.size();++i) CHECK(copy->doc.layers[i].instance==doc.layers[i].instance);
     for (int i=0;i<doc.length;++i) CHECK(copy->doc.image(i)==doc.image(i));
@@ -123,7 +128,9 @@ void splitAndSave(const QString &path) {
     CHECK(file.open(QIODevice::ReadOnly));
     auto root=QJsonDocument::fromJson(file.readAll()).object();
     file.close();
-    CHECK(root["schema"].toInt()==16);
+    // Non-default marker metadata must survive without an older reader
+    // silently dropping the color and comment on its next save.
+    CHECK(root["schema"].toInt()==23 && root["baseSchema"].toInt()==16);
     auto reject=[&](QJsonObject bad) {
         CHECK(file.open(QIODevice::WriteOnly));
         CHECK(file.write(QJsonDocument(bad).toJson(QJsonDocument::Compact))>0);

@@ -143,8 +143,15 @@ void cut() {
     CHECK(s.before.size()==1 && s.row().vectorArt->shapes.size()==3);
     CHECK(s.row().morph.contains({2,0}) && s.project.doc.image(20).pixelColor(365,185)==Qt::red);
     CHECK(s.project.doc.image(20).pixelColor(175,30).alpha()==0);
+    const auto keys=s.row().morph;
+    const auto intact=*s.row().vectorArt;
     erase({365,185});
-    CHECK(s.before.size()==1 && !s.row().morph.isEmpty());
+    CHECK(s.before.size()==2 && s.row().morph==keys && s.row().vectorArt->shapes.size()==3);
+    CHECK(!s.row().vectorArt->shapes.last().hiddenSegments.isEmpty());
+    CHECK(s.project.doc.image(20).pixelColor(365,185).alpha()==0);
+    CHECK(s.project.doc.image(0).pixelColor(175,185).alpha()==0);
+    CHECK(s.history(true) && s.row().morph==keys && *s.row().vectorArt==intact);
+    CHECK(s.project.doc.image(20).pixelColor(365,185)==Qt::red);
     canvas.wholePathEraser=true;
     erase({365,185});
     CHECK(s.before.size()==2 && s.row().morph.isEmpty() && s.row().vectorArt->shapes.size()==2);

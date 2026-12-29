@@ -159,6 +159,111 @@ void sections() {
         bitmap(2,1,word(5)+QByteArray::fromHex("037fffffff"),1,16),uuid)));
     CHECK(expanded.presets.first().brush.tip.constScanLine(0)[0]==127);
 }
+QByteArray flag(const QByteArray &key,bool on=true) {return id(key)+"bool"+char(on);}
+QByteArray variation(const QByteArray &key,int control,double jitter,double minimum=0) {
+    return id(key)+"Objc"+object("variation",{id("bVTy")+"long"+size32(control),
+        id("jitter")+unit(jitter),id("Mnm ")+unit(minimum)});
+}
+QByteArray modernBrush(QList<QByteArray> fields,QByteArray resources={}) {
+    const auto primary=object("computedBrush",{id("Dmtr")+unit(80,"#Pxl"),id("Spcn")+unit(33)});
+    fields.append(id("Brsh")+"Objc"+primary);
+    fields.append(id("Nm  ")+"TEXT"+text("Studio"));
+    const auto preset="Objc"+object("brushPreset",fields);
+    const auto desc=size32(16)+object("null",{id("Brsh")+"VlLs"+size32(1)+preset});
+    return word(10)+word(2)+section("desc",desc)+resources;
+}
+
+QByteArray pattern(QByteArray patternId,const QList<QByteArray> &planes,int mode=1,int compression=0) {
+    const auto rect=size32(0)+size32(0)+size32(1)+size32(3);
+    auto arrays=rect+size32(planes.size());
+    for (const auto &bytes:planes)
+        arrays+=size32(1)+block(size32(8)+rect+word(8)+char(compression)+bytes);
+    arrays+=size32(0)+size32(0);
+    return block(size32(1)+size32(mode)+word(1)+word(3)+text("Linen")+char(patternId.size())+
+                 patternId+size32(3)+block(arrays),true);
+}
+
+void dynamicPresets() {
+    const auto data=modernBrush({
+        flag("useTipDynamics"),variation("szVr",2,11),id("minimumDiameter")+unit(17),
+        variation("angleDynamics",6,40),flag("usePaintDynamics"),
+        variation("opVr",3,8,5),variation("prVr",2,4,40),
+        flag("useScatter"),flag("bothAxes"),id("Cnt ")+"long"+size32(4),
+        variation("scatterDynamics",0,162),variation("countDynamics",0,30),
+        flag("useColorDynamics"),flag("colorDynamicsPerTip"),id("H   ")+unit(25),
+        id("Strt")+unit(13),id("Brgh")+unit(9),
+        id("toolOptions")+"Objc"+object("paintbrushTool",{id("flow")+"long"+size32(75),
+            id("Opct")+"long"+size32(63),id("Brsh")+"Objc"+object("computedBrush",{id("Dmtr")+unit(1)})})
+    });
+    const auto preset=accept(data).presets.first();
+    const auto &b=preset.brush;
+    const auto &d=b.dynamics;
+    CHECK(preset.width==80 && preset.strength==63 && b.spacing==33);
+    CHECK(d.size.pressure==100 && d.size.jitter==11 && d.size.minimum==17);
+    CHECK(b.follow && b.rotationJitter==72 && d.opacity.tilt==-100 && d.opacity.jitter==8);
+    CHECK(d.flow.base==75 && d.flow.minimum==30 && d.flow.pressure==100);
+    CHECK(d.count==4 && d.direction==ScatterMode::Radial && d.scatter==162 && d.countJitter==30);
+    CHECK(b.perDab && b.hue==45 && b.saturation==13 && b.brightnessJitter==9);
+
+    const auto disabled=accept(modernBrush({flag("useTipDynamics",false),variation("szVr",2,33),
+        flag("usePaintDynamics",false),variation("opVr",2,40),flag("useScatter",false),
+        id("Cnt ")+"long"+size32(8),flag("useColorDynamics",false),id("Brgh")+unit(7)})).presets.first().brush;
+    CHECK(disabled.dynamics.size.pressure==0 && !disabled.dynamics.size.jitter);
+    CHECK(!disabled.dynamics.opacity.pressure && disabled.dynamics.count==1 && !disabled.brightnessJitter);
+    const auto limited=accept(modernBrush({flag("useTipDynamics"),variation("angleDynamics",1,0),
+        flag("useScatter"),variation("scatterDynamics",0,850),id("Cnt ")+"long"+size32(14)}));
+    CHECK(limited.presets.first().brush.dynamics.count==8);
+    CHECK(limited.presets.first().brush.dynamics.scatter==300);
+    CHECK(limited.warnings.join(" ").contains("unavailable") && limited.warnings.join(" ").contains("ranges"));
+}
+
+void texturesAndDual() {
+    const auto dual=[](const QByteArray &shape,QByteArray mode="Ovrl") {
+        return id("dualBrush")+"Objc"+object("dualBrush",{
+            flag("useDualBrush"),flag("Flip"),id("Brsh")+"Objc"+shape,id("BlnM")+"enum"+id("BlnM")+id(mode),
+            flag("useScatter"),id("Cnt ")+"long"+size32(2),variation("scatterDynamics",0,83)});
+    };
+    const auto tip=object("sampledBrush",{id("sampledData")+"TEXT"+text("speck"),
+        id("Dmtr")+unit(40,"#Pxl"),id("Angl")+unit(38,"#Ang"),id("Spcn")+unit(67)});
+    const auto mask=section("samp",sample(bitmap(2,1,QByteArray::fromHex("8040")),"speck"));
+    const auto texture=id("Txtr")+"Objc"+object("Ptrn",{id("Idnt")+"TEXT"+text("linen")});
+    const auto raw=QByteArray::fromHex("1070c8");
+    const auto patt=section("patt",pattern("other",{"abc"})+pattern("linen",{raw}));
+    const auto result=accept(modernBrush({dual(tip),flag("useTexture"),texture,id("textureScale")+unit(76),
+        flag("InvT"),flag("TxtC"),id("textureDepth")+unit(60),id("minimumDepth")+unit(25),
+        variation("textureDepthDynamics",2,7),id("textureBrightness")+"long"+size32(-15),
+        id("textureContrast")+"long"+size32(21)},patt+mask));
+    const auto &b=result.presets.first().brush;
+    CHECK(b.grain.size()==QSize(3,1) && b.grain.constScanLine(0)[1]==112);
+    CHECK(b.mode==GrainMode::Stamp && b.invertGrain && b.depth==60 && b.scale==76);
+    CHECK(b.brightness==-15 && b.contrast==21 && b.depthPressure==45 && b.depthJitter==7);
+    CHECK(b.dual.enabled && b.dual.mode==DualMode::Overlay && b.dual.size==50 && b.spacing==33);
+    const auto &tip2=b.dual.secondary;
+    CHECK(tip2.tip.size()==QSize(2,1) && tip2.tip.constScanLine(0)[0]==128);
+    CHECK(tip2.spacing==67 && tip2.angle==-38 && tip2.flipTipX && tip2.dynamics.count==2);
+    CHECK(tip2.dynamics.direction==ScatterMode::Across && tip2.dynamics.scatter==83);
+    const auto computed=object("computedBrush",{id("Dmtr")+unit(88,"#Pxl"),id("Hrdn")+unit(30)});
+    const auto soft=accept(modernBrush({dual(computed,"unknown")}));
+    CHECK(soft.presets.first().brush.dual.size==110 && soft.presets.first().brush.dual.mode==DualMode::Multiply);
+    CHECK(soft.warnings.join(" ").contains("Multiply"));
+    const auto missing=accept(modernBrush({dual(tip),flag("useTexture"),texture},section("patt","bad")));
+    CHECK(!missing.presets.first().brush.dual.enabled && missing.presets.first().brush.grain.isNull());
+    CHECK(missing.warnings.join(" ").contains("second tip") && missing.warnings.join(" ").contains("matching texture"));
+    const auto notes=missing.presets.first().warnings.join(" ");
+    CHECK(notes.contains("second tip") && notes.contains("texture"));
+    const auto textureBrush=[&](QByteArray data) {
+        return accept(modernBrush({flag("useTexture"),texture},section("patt",data))).presets.first().brush;
+    };
+    const auto colors=textureBrush(pattern("linen",{raw,QByteArray(3,0),QByteArray(3,0)},3));
+    CHECK(colors.grain.constScanLine(0)[1]==qGray(112,0,0));
+    CHECK(textureBrush(pattern("linen",{word(4)+char(2)+raw},1,1)).grain==b.grain);
+    CHECK(textureBrush(pattern("linen",{qCompress(raw).mid(4)},1,2)).grain==b.grain);
+    CHECK(textureBrush(pattern("linen",{qCompress(QByteArray::fromHex("106058")).mid(4)},1,3)).grain==b.grain);
+    CHECK(textureBrush(pattern("linen",{word(1)+char(30)},1,1)).grain.isNull());
+    CHECK(textureBrush(pattern("linen",{"bad"},1,2)).grain.isNull());
+    CHECK(textureBrush(block("truncated",true)+pattern("linen",{raw})).grain==b.grain);
+}
+
 void malformed() {
     reject({});
     reject(word(5)+word(1));
@@ -188,8 +293,10 @@ int main(int argc,char **argv) {
         oldFormats();
         largeDiameters();
         sections();
+        dynamicPresets();
+        texturesAndDual();
         malformed();
-        qInfo("ABR 1/2/6/7/9/10 samples, PackBits, descriptors, computed tips, size limits and malformed records passed");
+        qInfo("ABR 1/2/6/7/9/10 samples, patterns, dynamics, dual tips, size limits and malformed records passed");
         return 0;
     } catch (const std::exception &error) {qCritical("%s",error.what());return 1;}
 }

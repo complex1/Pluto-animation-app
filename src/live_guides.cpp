@@ -1,4 +1,6 @@
 #include "live_guides.h"
+#include "pen_value.h"
+#include "slider_style.h"
 #include "ui_theme.h"
 #include "inline_color.h"
 #include "workspace_icons.h"
@@ -44,34 +46,6 @@ void changeMode(DrawingGuide &g,GuideMode next) {
     g.visible=true;
 }
 
-// QSlider otherwise pages repeatedly on a track press. Treat the entire
-// pointer path as one preview, matching the live effects controls.
-class GuideSlider final : public QSlider {
-    void adjust(QMouseEvent *event) {
-        QStyleOptionSlider opt;
-        initStyleOption(&opt);
-        const int w=style()->subControlRect(QStyle::CC_Slider,&opt,QStyle::SC_SliderHandle,this).width();
-        setValue(QStyle::sliderValueFromPosition(minimum(),maximum(),
-            qRound(event->position().x())-w/2,std::max(1,width()-w),opt.upsideDown));
-    }
-    void mousePressEvent(QMouseEvent *event) override {
-        if (event->button()!=Qt::LeftButton) return;
-        setSliderDown(true);
-        adjust(event);
-    }
-    void mouseMoveEvent(QMouseEvent *event) override {
-        if (isSliderDown()) adjust(event);
-    }
-    void mouseReleaseEvent(QMouseEvent *event) override {
-        if (event->button()!=Qt::LeftButton || !isSliderDown()) return;
-        adjust(event);
-        setSliderDown(false);
-    }
-    void wheelEvent(QWheelEvent *event) override {event->ignore();}
-public:
-    GuideSlider():QSlider(Qt::Horizontal) {}
-};
-
 QPushButton *icon(QBoxLayout *box,QString id,Glyph glyph,QString hint,bool toggle=false) {
     auto *button=new QPushButton;
     button->setObjectName(id);
@@ -112,6 +86,8 @@ Spin *field(QBoxLayout *row,QString id,QString name,double low,double high,QStri
     spin->setSuffix(suffix);
     spin->setAlignment(Qt::AlignRight);
     if constexpr(std::is_same_v<Spin,QDoubleSpinBox>) spin->setDecimals(1);
+    penValue(spin);
+    spin->setMinimumHeight(36);
     row->addWidget(spin,1);
     return spin;
 }
@@ -179,6 +155,9 @@ struct LiveGuides::Panel {
     QLabel *pointTitle,*copies,*hint;
     QScrollArea *scroll;
     std::array<QWidget *,3> coordRows;
+    std::array<QPushButton *,3> coordinateButtons;
+    QPushButton *centerDetails,*angleSnap;
+    int activePoint=-1;
     std::array<QLabel *,3> coordNames;
     std::array<QDoubleSpinBox *,6> coords;
     std::array<QPushButton *,3> swatches;
@@ -191,6 +170,8 @@ struct LiveGuides::Panel {
         quint64 version;
         int handle=-1;
         QPointF start,origin;
+        int previousPoint;
+        bool previousCenter;
     };
     std::optional<Gesture> draft;
 
@@ -203,6 +184,8 @@ struct LiveGuides::Panel {
     void cancel() {
         if (!draft) return;
         QScopedValueRollback<bool> guard(updating,true);
+        activePoint=draft->previousPoint;
+        centerDetails->setChecked(draft->previousCenter);
         draft.reset();
         colors->cancel();
         for (auto *slider:ui.findChildren<QSlider *>())
@@ -212,7 +195,7 @@ struct LiveGuides::Panel {
     void begin() {
         if (draft || updating) return;
         if (ui.prepare) ui.prepare();
-        draft=Gesture{doc(),session.version,-1,{},{}};
+        draft=Gesture{doc(),session.version,-1,{},{},activePoint,centerDetails->isChecked()};
     }
     void publish(bool final) {
         if (!draft) return;
@@ -249,6 +232,8 @@ struct LiveGuides::Panel {
     void open(bool symmetry,bool fisheye) {
         cancel();
         mirror=symmetry;
+        activePoint=-1;
+        centerDetails->setChecked(false);
         handles=true;
         example->setChecked(false);
         colorIndex=-1;
@@ -301,9 +286,13 @@ struct LiveGuides::Panel {
         radiusSlider->setValue(qRound(g.radius*side()*10));
         pointTitle->setText(lens ? "LENS CENTER" : grid(g) ? "ORIGIN" : "VANISHING POINTS");
         const auto count=points(g);
+        if (activePoint>=count) activePoint=-1;
         if (colorIndex>=(lens?3:count)) colorIndex=-1;
         for (int i=0;i<3;++i) {
-            coordRows[i]->setVisible(i<count);
+            coordRows[i]->setVisible(i==activePoint);
+            coordinateButtons[i]->setVisible(i<count);
+            coordinateButtons[i]->setChecked(i==activePoint);
+            coordinateButtons[i]->setText(count==1?"Edit X / Y":QString(QChar('A'+i))+" · X / Y");
             const auto p=point(g,i);
             const auto name=grid(g) || lens ? QString("+") : QString(QChar('A'+i));
             coordNames[i]->setText(name);
@@ -349,20 +338,21 @@ struct LiveGuides::Panel {
                      QSlider *&slider,Spin *&number,Fn apply) {
         auto *group=new QWidget;
         box->addWidget(group);
-        auto *column=new QVBoxLayout(group);
-        column->setContentsMargins(0,2,0,0);
-        column->setSpacing(1);
-        auto *bar=line(column);
-        bar->addWidget(new QLabel(title),2);
-        number=field<Spin>(bar,id,title,min,max,suffix);
-        number->setMinimumWidth(83);
+        auto *bar=new QHBoxLayout(group);
+        bar->setContentsMargins(0,0,0,0);
+        bar->setSpacing(5);
+        auto *name=new QLabel(title);
+        name->setMinimumWidth(name->fontMetrics().horizontalAdvance("Lens radius"));
+        bar->addWidget(name);
         const int scale=std::is_same_v<Spin,QDoubleSpinBox> ? 10 : 1;
-        slider=new GuideSlider;
+        slider=makePropertySlider();
         slider->setRange(qRound(min*scale),qRound(max*scale));
-        slider->setFixedHeight(20);
         slider->setObjectName(id+"Slider");
         slider->setAccessibleName(title);
-        column->addWidget(slider);
+        bar->addWidget(slider,1);
+        number=field<Spin>(bar,id,title,min,max,suffix);
+        styleSliderValue(number,76);
+        bar->setStretchFactor(number,0);
         connect(number,&Spin::valueChanged,&ui,[this,apply](double value){
             if (!updating) apply(value,true);
         });
@@ -422,7 +412,17 @@ struct LiveGuides::Panel {
                 guideChange([&](DrawingGuide &g){g.radius=n/side();},final);
             });
         pointTitle=caption(column,"");
+        auto *buttons=line(column);
         for (int i=0;i<3;++i) {
+            auto *b=coordinateButtons[i]=new QPushButton;
+            b->setObjectName("guidePrecision"+QString::number(i));
+            b->setCheckable(true);
+            b->setFixedHeight(38);
+            buttons->addWidget(b,1);
+            connect(b,&QPushButton::clicked,&ui,[this,i](bool on){
+                activePoint=on?i:-1;
+                sync();invalidate();
+            });
             auto *row=coordRows[i]=new QWidget;
             column->addWidget(row);
             auto *layout=new QHBoxLayout(row);
@@ -517,13 +517,18 @@ struct LiveGuides::Panel {
             [this](int n,bool final){symChange([&](Symmetry &s){s.sectors=n;},final);});
         axisRow=setting(column,"symmetryAngle","Axis angle","°",-180,180,axisSlider,axis,
             [this](double n,bool final){symChange([&](Symmetry &s){turn(s,n);},final);});
-        caption(column,"CENTER");
+        auto *center=line(column);
+        centerDetails=tab(center,"symmetryPrecision",Glyph::Target,"Center X / Y");
         auto *position=line(column);
         x=field(position,"symmetryX","Center X",0,100,"%");
         y=field(position,"symmetryY","Center Y",0,100,"%");
         x->setPrefix("X ");
         y->setPrefix("Y ");
-        auto *recenter=icon(position,"symmetryRecenter",Glyph::Target,"Recenter");
+        auto *recenter=icon(center,"symmetryRecenter",Glyph::Reset,"Recenter");
+        for (auto *spin:{x,y}) {
+            spin->hide();
+            connect(centerDetails,&QPushButton::toggled,spin,&QWidget::setVisible);
+        }
         connect(recenter,&QPushButton::clicked,&ui,[this]{symChange([](Symmetry &s){s.center={.5,.5};});});
         connect(x,&QDoubleSpinBox::valueChanged,&ui,[this](double n){
             symChange([&](Symmetry &s){s.center.setX(n/100);});
@@ -544,9 +549,6 @@ struct LiveGuides::Panel {
         ui.setStyleSheet(ui::style(R"(
             QWidget#liveGuides QScrollArea {background:transparent;border:none;}
             QWidget#liveGuides QPushButton:checked {background:@selected;border:1px solid @edge;}
-            QWidget#liveGuides QSlider::groove:horizontal {height:4px;border-radius:2px;background:@line;}
-            QWidget#liveGuides QSlider::sub-page:horizontal {background:@accent;border-radius:2px;}
-            QWidget#liveGuides QSlider::handle:horizontal {background:@text;width:12px;margin:-4px 0;border-radius:6px;}
         )"));
         auto *box=new QVBoxLayout(&ui);
         box->setContentsMargins(5,5,5,5);
@@ -579,6 +581,12 @@ struct LiveGuides::Panel {
         auto *footer=line(box);
         editButton=tab(footer,"guideEdit",Glyph::Move,"Handles");
         editButton->setToolTip("Move handles on the canvas. Shift snaps rotations to 15°.");
+        angleSnap=new QPushButton("15°");
+        angleSnap->setObjectName("guideSnapAngle");
+        angleSnap->setCheckable(true);
+        angleSnap->setFixedSize(44,36);
+        angleSnap->setAccessibleName("Snap rotation to 15 degrees");
+        footer->addWidget(angleSnap);
         drawButton=tab(footer,"guideDraw",Glyph::Pen,"Draw");
         drawButton->setToolTip("Draw with the current settings");
         connect(editButton,&QPushButton::clicked,&ui,[this]{setHandles(true);});
@@ -682,7 +690,7 @@ struct LiveGuides::Panel {
             const auto &h=marks[i];
             auto delta=view.map(h.stage)-h.display;
             const auto length=std::hypot(delta.x(),delta.y());
-            const bool active=draft && draft->handle==i;
+            const bool active=draft ? draft->handle==i : mirror ? centerDetails->isChecked() && i==0 : i==activePoint;
             const int r=(h.label.isEmpty()?7:10)+(active?2:0);
             if (length>r) {
                 const auto stem=h.display+delta*(r/length);
@@ -718,6 +726,9 @@ struct LiveGuides::Panel {
         draft->start=view.inverted().map(pos);
         draft->origin=marks.items.at(i).stage;
         draft->handle=i;
+        if (mirror) centerDetails->setChecked(i==0);
+        else activePoint=i<points(tools().guide)?i:-1;
+        sync();
         invalidate();
         return true;
     }
@@ -736,7 +747,7 @@ struct LiveGuides::Panel {
         };
         auto degrees=[&](QPointF delta,double bias) {
             auto angle=qRadiansToDegrees(std::atan2(delta.y(),delta.x()))-bias;
-            if (mods.testFlag(Qt::ShiftModifier)) angle=15.*std::round(angle/15.);
+            if (angleSnap->isChecked() || mods.testFlag(Qt::ShiftModifier)) angle=15.*std::round(angle/15.);
             return std::remainder(angle,360.);
         };
         if (mirror) {

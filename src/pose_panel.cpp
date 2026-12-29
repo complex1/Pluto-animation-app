@@ -1,5 +1,8 @@
+#include "pen_text.h"
+#include "pen_value.h"
 #include "pose_panel.h"
 #include "ui_theme.h"
+#include "workspace_icons.h"
 #include <QtWidgets>
 #include <algorithm>
 
@@ -86,7 +89,7 @@ void drawPreview(QPainter &p, const QRectF &area, const QImage &image) {
     p.restore();
 }
 
-std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source, int index, int frame) {
+std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source, int index, int frame,bool scene) {
     QDialog dialog(parent);
     dialog.setWindowTitle(index<0 ? "Add marker" : "Edit marker");
     dialog.setMinimumWidth(364);
@@ -100,6 +103,7 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
     auto *form = new QFormLayout;
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     auto *name = new QLineEdit;
+    penText(name);
     name->setMaxLength(64);
     name->setAccessibleName("Marker name");
     name->setPlaceholderText("Closed, Wide, Blink…");
@@ -111,6 +115,7 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
     last->setAccessibleName("Last source frame");
     const auto original = index<0 ? FrameMarker{{},frame,frame+1,false} : source.markers.at(index);
     for (auto *field : {first,last}) field->setRange(1,std::max(original.end,source.length));
+    for (auto *field : {first,last}) {field->setProperty("penRate",0.125);penValue(field);}
     name->setText(original.name);
     name->selectAll();
     first->setValue(original.begin+1);
@@ -119,7 +124,30 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
     span->addWidget(new QLabel("to"));
     span->addWidget(last,1);
     form->addRow("Frames",span);
-    auto *loop = new QCheckBox("Repeat until the next pose");
+    auto *comment=new QLineEdit;
+    penText(comment);
+    comment->setMaxLength(1024);
+    comment->setAccessibleName("Marker comment");
+    comment->setText(original.comment);
+    comment->setPlaceholderText("Dialogue, timing or direction…");
+    form->addRow("Comment",comment);
+    auto *colors=new QComboBox;
+    colors->setAccessibleName("Marker color");
+    colors->addItem("Automatic",QColor());
+    const auto addColor=[&](const QString &label,QColor color) {
+        QPixmap chip(14,14);
+        chip.fill(color);
+        colors->addItem(QIcon(chip),label,color);
+    };
+    addColor("Coral",QColor("#ff9085"));
+    addColor("Gold",QColor("#f4c16d"));
+    addColor("Green",QColor("#71d59c"));
+    addColor("Blue",QColor("#79bcff"));
+    addColor("Violet",QColor("#cba2ff"));
+    if (colors->findData(original.color)<0) addColor(original.color.name(),original.color);
+    colors->setCurrentIndex(colors->findData(original.color));
+    form->addRow("Color",colors);
+    auto *loop = new QCheckBox(scene ? "Loop this range on marker click" : "Repeat until the next pose");
     loop->setChecked(original.loop);
     form->addRow(loop);
     body->addLayout(form);
@@ -134,7 +162,7 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
     QObject::connect(actions,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
     auto result = [&] {
         return FrameMarker{name->text().trimmed(),first->value()-1,last->value(),
-                           loop->isChecked() && first->value()!=last->value()};
+                           loop->isChecked() && first->value()!=last->value(),colors->currentData().value<QColor>(),comment->text()};
     };
     auto validate = [&] {
         const auto marker = result();
@@ -149,7 +177,7 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
                 break;
             }
         ok->setEnabled(error.isEmpty());
-        help->setText(!error.isEmpty() ? error : single ? "One Time key holds this pose until the next choice." :
+        help->setText(!error.isEmpty() ? error : scene ? "Click a marker card to jump to its frame or preview its range." : single ? "One Time key holds this pose until the next choice." :
             marker.loop ? "Two Time keys loop this range until the next choice." :
                           "Two Time keys play this range once and hold its final frame.");
     };
@@ -192,6 +220,19 @@ std::optional<FrameMarker> markerDialog(QWidget *parent, const Document &source,
 }
 } // namespace
 
+static QString cuePreview(const Instance &placement,const FrameMarker &m,int frame,int sourceRate,int hostRate) {
+    auto trial=placement;
+    if (!placeTime(trial,m,frame,sourceRate,hostRate)) return {};
+    const auto key=trial.time.constFind(frame);
+    auto next=std::next(key);
+    if (next!=trial.time.cend() && next->endpoint) ++next;
+    const int end=std::min(placement.outFrame,next==trial.time.cend()?MaxFrames:next.key());
+    const int available=end-frame;
+    if (available<key->duration)
+        return QString("%1f → %2f · F%3").arg(key->duration).arg(available).arg(end+1);
+    return (m.loop?"Loop ":m.begin+1==m.end?"Hold ":"Once ")+QString::number(key->duration)+"f";
+}
+
 class MarkerTile final : public QAbstractButton {
 public:
     explicit MarkerTile(const Document &source) : clip(source) {
@@ -199,9 +240,21 @@ public:
         setFocusPolicy(Qt::NoFocus);
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
         setFixedHeight(110);
+        iconButton(pin,Glyph::Pin,"Pin above timeline",24);
+        pin->move(5,5);
+        pin->setCheckable(true);
         setAttribute(Qt::WA_Hover);
     }
     int index = -1;
+    QPushButton *pin=new QPushButton(this);
+    QString cue;
+    void showCue(const QString &text,bool pinned) {
+        pin->setVisible(!source);
+        pin->setChecked(pinned);
+        pin->setAccessibleName((pinned?"Unpin ":"Pin ")+marker.name);
+        pin->setToolTip(pin->accessibleName());
+        if (cue!=text) {cue=text;update();}
+    }
     void bind(int i, const FrameMarker &m, bool stale, bool active, bool outside, bool inSource) {
         if (stale || m.begin!=marker.begin || m.end!=marker.end) ink={};
         if (index!=i || marker!=m || clipped!=outside || source!=inSource) {
@@ -211,6 +264,7 @@ public:
             source=inSource;
             setAccessibleName((source ? "Go to marker " : "Use pose ")+m.name);
             setToolTip(Qt::convertFromPlainText(m.name+"   ·   "+range(m)+"\n"+
+                (m.comment.isEmpty() ? QString{} : m.comment+"\n")+
                 (source ? "Jump to the first marked frame." :
                 m.end==m.begin+1 ? "Hold this pose until the next Time key." :
                 m.loop ? "Repeat this range until the next Time key." :
@@ -235,6 +289,7 @@ private:
         if (!isEnabled()) p.setOpacity(.58);
         if (ink.isNull()) ink=thumbnail(clip,(marker.begin+marker.end-1)/2);
         drawPreview(p,QRectF(7,7,width()-14,57),ink);
+        if (marker.color.isValid()) p.fillRect(7,61,width()-14,3,marker.color);
         if (selected) {
             p.setBrush(accent);
             p.setPen(Qt::NoPen);
@@ -268,7 +323,8 @@ private:
         p.setFont(f);
         p.setPen(QColor(clipped ? ui::playhead : ui::muted));
         const QString mode = clipped ? "Trimmed" : marker.end==marker.begin+1 ? "Hold" : marker.loop ? "Loop" : "Once";
-        const auto detail = mode+"  ·  F"+range(marker);
+        const auto detail = cue.isEmpty()?mode+"  ·  F"+range(marker):cue;
+        if (cue.contains("→")) p.setPen(QColor(ui::playhead));
         p.drawText(QRect(4,84,width()-8,18),Qt::AlignCenter,
                    p.fontMetrics().horizontalAdvance(detail)>width()-8 ? range(marker) : detail);
     }
@@ -376,7 +432,7 @@ void PosePanel::sync(bool inSource) {
     const bool entering=sourceMode!=inSource;
     const int f=inSource ? s.target.frame : s.sourceFrame();
     sourceMode=inSource;
-    title->setText(inSource ? "SOURCE MARKERS" : "SYMBOL TIME");
+    title->setText(sceneMode ? "SCENE MARKERS" : inSource ? "SOURCE MARKERS" : "SYMBOL TIME");
     frame->setText(QString("Frame %1").arg(f+1));
     instances->setVisible(!inSource);
     edit->setVisible(symbol!=nullptr);
@@ -417,7 +473,7 @@ void PosePanel::sync(bool inSource) {
     const bool within=f>=instance.first() && f<instance.outFrame;
     const bool enabled=inSource || (symbol && !locked && within);
     sourceName->setVisible(inSource || symbol);
-    sourceName->setText(sourceName->fontMetrics().elidedText("Source   ·   "+clip.sceneName,Qt::ElideRight,
+    sourceName->setText(sourceName->fontMetrics().elidedText((sceneMode ? "Scene   ·   " : "Source   ·   ")+clip.sceneName,Qt::ElideRight,
                                                             width()-(inSource ? 28 : 136)));
     sourceName->setToolTip(clip.sceneName);
     const auto &markers=clip.markers;
@@ -436,6 +492,7 @@ void PosePanel::sync(bool inSource) {
         create->setEnabled(markers.size()<MaxMarkers && f<clip.length);
         for (auto *b : {rename,erase}) b->setEnabled(selected>=0);
         hint->setText(f>=clip.length ? "Outside playback. Extend the source or edit the selected marker." :
+            sceneMode ? "Click a card to jump or set its preview range. Double-click the ruler to restore the full range." :
             "Click a marker to jump. Changes here leave poses already placed in the scene intact.");
     } else if (symbol) {
         previous->setEnabled(adjacentTime(instance,f,-1)>=0);
@@ -462,6 +519,7 @@ void PosePanel::sync(bool inSource) {
         if (shown==tiles.size()) {
             auto *tile=new MarkerTile(preview);
             tiles.append(tile);
+            connect(tile->pin,&QPushButton::clicked,this,[this,tile]{pin(tile->index);});
             grid->addWidget(tile,shown/2,shown%2);
             connect(tile,&QAbstractButton::clicked,this,[this,tile]{ applyMarker(tile->index); });
         }
@@ -469,6 +527,9 @@ void PosePanel::sync(bool inSource) {
             current->begin==m.begin && current->end==m.end && current->loop==m.loop && current->name==m.name;
         auto *tile=tiles[shown++];
         tile->bind(i,m,stale,active,outside,inSource);
+        const auto pinned=favorites.constFind(instance.source);
+        tile->showCue(!inSource && enabled ? cuePreview(instance,m,f,symbol->fps,doc.fps) : QString{},
+                      pinned!=favorites.cend() && pinned->contains(m));
         tile->setEnabled(enabled);
         tile->show();
     }
@@ -515,7 +576,7 @@ void PosePanel::editMarker(int index) {
     if (index>=doc.markers.size()) return;
     if (index<0 && doc.markers.size()>=MaxMarkers) return message("Remove a marker first. The source has 256 markers.");
     if (index<0 && s.target.frame>=doc.length) return message("Choose a frame inside playback.");
-    const auto value=markerDialog(this,doc,index,s.target.frame);
+    const auto value=markerDialog(this,doc,index,s.target.frame,sceneMode);
     if (!value) return;
     if (index<0) {
         index=int(doc.markers.size());
@@ -540,13 +601,86 @@ void PosePanel::deleteMarker() {
     commit(std::move(doc),"Removed marker   ·   "+name);
 }
 
+QWidget *PosePanel::favoriteBar() {
+    if (pins) return pins;
+    pins=new QWidget(this);
+    pins->setObjectName("favoritePoses");
+    auto *line=new QHBoxLayout(pins);
+    line->setContentsMargins(8,2,8,2);
+    auto *label=new QLabel("Pinned poses");
+    line->addWidget(label);
+    for(int i=0;i<4;++i) {
+        auto *item=new QPushButton;
+        item->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        item->setFixedHeight(30);
+        shortcuts.append(item);
+        line->addWidget(item,1);
+        connect(item,&QPushButton::clicked,this,[this,item]{
+            const auto &inst=s.row().instance;
+            const auto *source=s.project.doc.symbol(inst.source);
+            const int index=item->property("marker").toInt();
+            if (!source || item->property("source").toString()!=inst.source || index<0 ||
+                index>=source->scene.markers.size() || !favorites.value(inst.source).contains(source->scene.markers[index])) return;
+            sync(false);
+            applyMarker(index);
+        });
+    }
+    auto *clear=new QPushButton;
+    iconButton(clear,Glyph::Close,"Unpin all for this symbol",26);
+    connect(clear,&QPushButton::clicked,this,[this]{favorites.remove(s.row().instance.source);pins->hide();sync(false);});
+    line->addWidget(clear);
+    pins->hide();
+    return pins;
+}
+
+void PosePanel::pin(int index) {
+    const auto &id=s.row().instance.source;
+    const auto *source=s.project.doc.symbol(id);
+    if (sourceMode || !source || index<0 || index>=source->scene.markers.size()) return;
+    auto &list=favorites[id];
+    const auto &mark=source->scene.markers[index];
+    if (!list.removeOne(mark)) {
+        if (list.size()>=4) list.removeFirst();
+        list.append(mark);
+    }
+    sync(false);
+    syncFavorites(true);
+}
+void PosePanel::syncFavorites(bool visible) {
+    if (!pins) return;
+    const auto &doc=s.project.doc;
+    const auto &inst=s.row().instance;
+    const auto *src=doc.symbol(inst.source);
+    const auto saved=favorites.constFind(inst.source);
+    if (!visible || !src || saved==favorites.cend()) {pins->hide();return;}
+    int used=0;
+    for(const auto &mark:*saved) {
+        const auto i=src->scene.markers.indexOf(mark);
+        if (i<0 || mark.end>src->scene.length) continue;
+        auto *item=shortcuts[used++];
+        const auto span=cuePreview(inst,mark,s.target.frame,src->fps,doc.fps);
+        item->setProperty("marker",int(i));
+        item->setProperty("source",inst.source);
+        item->setToolTip(mark.name+" · "+span);
+        item->setAccessibleName("Apply "+mark.name+" "+span);
+        item->setText(item->fontMetrics().elidedText(mark.name,Qt::ElideRight,64).replace("&","&&")+" · "+span);
+        item->setEnabled(s.atSource() && !s.targetLocked() && !span.isEmpty());
+        item->show();
+    }
+    for(int i=used;i<shortcuts.size();++i) shortcuts[i]->hide();
+    pins->setVisible(used>0);
+}
+
 void PosePanel::applyMarker(int index) {
     if (prepare) prepare();
     if (sourceMode) {
         const auto &markers=std::as_const(s.project.doc.markers);
         if (index<0 || index>=markers.size()) return;
         selected=index;
-        if (seek) seek(markers.at(index).begin);
+        const auto marker=markers.at(index);
+        if (sceneMode && marker.end<=s.project.doc.length && previewRange)
+            previewRange(marker.begin,marker.end-1,marker.loop);
+        if (seek) seek(marker.begin);
         return;
     }
     auto doc=s.project.doc;

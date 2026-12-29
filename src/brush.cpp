@@ -2,6 +2,7 @@
 #include <QCryptographicHash>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QJsonArray>
 #include <cmath>
 #include <algorithm>
 
@@ -43,10 +44,19 @@ constexpr Number<BrushStamp> stampNumbers[]={
     {"rotationJitter",&BrushStamp::rotationJitter,0,180},{"scale",&BrushStamp::scale,5,500},
     {"depth",&BrushStamp::depth,0,100},{"brightness",&BrushStamp::brightness,-100,100},
     {"contrast",&BrushStamp::contrast,-100,100},{"movement",&BrushStamp::movement,0,100}};
+constexpr Number<BrushStamp> grainNumbers[]={
+    {"pressure",&BrushStamp::depthPressure,-100,100},{"tilt",&BrushStamp::depthTilt,-100,100},
+    {"speed",&BrushStamp::depthSpeed,-100,100},{"jitter",&BrushStamp::depthJitter,0,100}};
+constexpr Number<Brush> strokeNumbers[]={
+    {"light",&Brush::light,0,100},{"medium",&Brush::medium,0,100},{"firm",&Brush::firm,0,100},
+    {"falloff",&Brush::falloff,0,100},{"gap",&Brush::gap,0,500},{"catchUp",&Brush::catchUp,0,100}};
 constexpr Number<Brush> colorNumbers[]={
     {"mix",&Brush::mix,0,100},{"mixJitter",&Brush::mixJitter,0,100},
     {"hue",&Brush::hue,0,180},{"saturation",&Brush::saturation,0,100},
     {"brightnessJitter",&Brush::brightnessJitter,0,100}};
+constexpr Number<SmudgeSettings> smudgeNumbers[]={
+    {"wetness",&SmudgeSettings::wetness,1,100},{"pressure",&SmudgeSettings::pressure,-100,100},
+    {"jitter",&SmudgeSettings::jitter,0,100}};
 constexpr Number<WetMix> wetNumbers[]={
     {"wetness",&WetMix::wetness,0,100},{"attack",&WetMix::attack,0,100},{"load",&WetMix::load,0,100},
     {"wetnessPressure",&WetMix::wetnessPressure,-100,100},{"wetnessJitter",&WetMix::wetnessJitter,0,100},
@@ -97,11 +107,16 @@ bool validStamp(const BrushStamp &b) {
         if (!validNumbers(r,responseNumbers) || r.minimum>r.base || r.base>r.maximum) return false;
     }
     return validTexture(b.tip) && validTexture(b.grain) && b.seed>=0 && b.seed<=999999 &&
-        b.mode>=GrainMode::Paper && b.mode<=GrainMode::Stamp && validNumbers(b,stampNumbers);
+        b.mode>=GrainMode::Paper && b.mode<=GrainMode::Stamp && validNumbers(b,stampNumbers) && validNumbers(b,grainNumbers);
 }
 QJsonObject encodeStamp(const BrushStamp &b,bool dynamic) {
     QJsonObject o{{"seed",b.seed},{"mode",int(b.mode)},{"tip",texture(b.tip)},{"grain",texture(b.grain)}};
     writeNumbers(o,b,stampNumbers);
+    if (b.depthPressure || b.depthTilt || b.depthSpeed || b.depthJitter) {
+        QJsonObject response;
+        writeNumbers(response,b,grainNumbers);
+        o["grainResponse"]=response;
+    }
     for (const auto &[name,field]:flags) o[name]=b.*field;
     if (dynamic) {
         const auto &d=b.dynamics;
@@ -117,6 +132,7 @@ QJsonObject encodeStamp(const BrushStamp &b,bool dynamic) {
     return o;
 }
 bool readStamp(const QJsonObject &o,BrushStamp &b,bool dynamic) {
+    if (o.contains("grainResponse") && !readNumbers(o["grainResponse"].toObject(),b,grainNumbers)) return false;
     b.seed=o["seed"].toInt(-1);
     b.mode=GrainMode(o["mode"].toInt(-1));
     for (const auto &[name,field]:flags) {
@@ -260,7 +276,43 @@ Brush preset(int id) {
     return b;
 }
 }
+QVector<QPointF> Brush::pressurePoints() const {
+    if (!pressureCurve.isEmpty()) return pressureCurve;
+    return {{0,0},{.25,light*.01},{.5,medium*.01},{.75,firm*.01},{1,1}};
+}
+double Brush::pressureAt(double p) const {
+    if (!std::isfinite(p)) return 0;
+    p=std::clamp(p,0.,1.);
+    if (!pressureCurve.isEmpty()) {
+        const auto it=std::lower_bound(pressureCurve.cbegin(),pressureCurve.cend(),p,
+            [](QPointF a,double x){return a.x()<x;});
+        if (it==pressureCurve.cbegin()) return it->y();
+        if (it==pressureCurve.cend()) return pressureCurve.last().y();
+        const auto a=*(it-1);
+        return std::lerp(a.y(),it->y(),(p-a.x())/(it->x()-a.x()));
+    }
+    if (light==25 && medium==50 && firm==75) return p;
+    const double curve[]{0,light,medium,firm,100};
+    p=std::clamp(p,0.,1.)*4;
+    const int i=std::min(3,int(p));
+    return std::lerp(curve[i],curve[i+1],p-i)*.01;
+}
+Brush Brush::smudger() const {
+    // A smudge trace contains a complete replayable brush. Keep both stamps,
+    // their spacing and dynamics, but never introduce either selected color.
+    auto result=*this;
+    result.wet={smudge.wetness,0,0,smudge.pressure,smudge.jitter};
+    result.wetWithDual=true;
+    result.blend=smudge.blend.value_or(blend);
+    result.autoFill=false;
+    result.behind=false;
+    result.mix=result.mixJitter=result.hue=result.saturation=result.brightnessJitter=0;
+    result.perDab=false;
+    return result;
+}
 bool Brush::active() const {
+    if (behind || !antialias || pixelPerfect || autoFill || falloff || blend!=Blend::Normal ||
+        !pressureCurve.isEmpty() || light!=25 || medium!=50 || firm!=75) return true;
     return !tip.isNull() || !grain.isNull() || mix || mixJitter || hue || saturation ||
         brightnessJitter || spacing!=15 || invertTip || dual.enabled || wetActive() || dynamics!=StampDynamics{};
 }
@@ -280,8 +332,22 @@ Brush defaultBrush(int index) {
     return library.value(index);
 }
 bool validBrush(const Brush &b) {
-    return b.minSize>=1 && b.minSize<=b.maxSize && b.maxSize<=MaxBrushSize &&
+    if (!b.pressureCurve.isEmpty()) {
+        const auto &points=b.pressureCurve;
+        if (points.size()<2 || points.size()>Brush::MaxPressurePoints ||
+            points.first().x()!=0 || points.last().x()!=1) return false;
+        double last=-1;
+        for (const auto &pt:points) {
+            if (!(pt.x()>last && pt.y()>=0 && pt.y()<=1)) return false;
+            last=pt.x();
+        }
+    }
+    return b.target>=InkTarget::Automatic && b.target<=InkTarget::VectorStroke &&
+        b.blend>=Blend::Normal && b.blend<Blend::Count && b.blend!=Blend::PassThrough &&
+        validNumbers(b,strokeNumbers) && b.minSize>=1 && b.minSize<=b.maxSize && b.maxSize<=MaxBrushSize &&
         !b.name.trimmed().isEmpty() && b.name.size()<=80 && validStamp(b) && validNumbers(b,colorNumbers) &&
+        validNumbers(b.smudge,smudgeNumbers) && (!b.smudge.blend ||
+            (*b.smudge.blend>=Blend::Normal && *b.smudge.blend<Blend::Count && *b.smudge.blend!=Blend::PassThrough)) &&
         validNumbers(b.wet,wetNumbers) && b.dual.size>=10 && b.dual.size<=200 &&
         b.dual.mode>=DualMode::Multiply && b.dual.mode<DualMode::Count && validStamp(b.dual.secondary);
 }
@@ -294,12 +360,32 @@ QJsonObject encodeBrush(const Brush &b) {
     auto o=encodeStamp(b,dynamic);
     o["version"]=dynamic ? 3 : extended ? 2 : 1;
     o["name"]=b.name;
+    if (!b.pressureCurve.isEmpty()) {
+        QJsonArray points;
+        for (const auto &p:b.pressureCurve) points.append(QJsonArray{p.x(),p.y()});
+        o["pressureCurve"]=points;
+    }
     o["perDab"]=b.perDab;
     if (b.minSize!=1 || b.maxSize!=DefaultBrushMaxSize) {
         o["minSize"]=b.minSize;
         o["maxSize"]=b.maxSize;
     }
+    if (b.target!=InkTarget::Automatic || b.blend!=Blend::Normal || b.behind || !b.antialias ||
+        b.pixelPerfect || b.autoFill || b.light!=25 || b.medium!=50 || b.firm!=75 || b.falloff ||
+        b.gap || b.catchUp!=12) {
+        QJsonObject stroke{{"target",int(b.target)},{"blend",int(b.blend)},{"behind",b.behind},
+                           {"aa",b.antialias},{"perfect",b.pixelPerfect},{"fill",b.autoFill}};
+        writeNumbers(stroke,b,strokeNumbers);
+        o["stroke"]=stroke;
+    }
     writeNumbers(o,b,colorNumbers);
+    if (!b.wetWithDual || (b.dual.enabled && b.wet.wetness>0)) o["wetWithDual"]=b.wetWithDual;
+    if (b.smudge!=SmudgeSettings{}) {
+        QJsonObject smudge;
+        writeNumbers(smudge,b.smudge,smudgeNumbers);
+        if (b.smudge.blend) smudge["blend"]=int(*b.smudge.blend);
+        o["smudge"]=smudge;
+    }
     if (extended) {
         QJsonObject wet;
         writeNumbers(wet,b.wet,wetNumbers);
@@ -314,6 +400,26 @@ std::optional<Brush> decodeBrush(const QJsonObject &o) {
     if (version<1 || version>3) return {};
     Brush b;
     b.name=o["name"].toString();
+    if (o.contains("pressureCurve")) {
+        const auto points=o["pressureCurve"].toArray();
+        if (points.size()<2 || points.size()>Brush::MaxPressurePoints) return {};
+        for (const auto &entry:points) {
+            const auto point=entry.toArray();
+            if (point.size()!=2 || !point[0].isDouble() || !point[1].isDouble()) return {};
+            b.pressureCurve.append({point[0].toDouble(),point[1].toDouble()});
+        }
+    }
+    if (o.contains("stroke")) {
+        const auto stroke=o["stroke"].toObject();
+        if (!readNumbers(stroke,b,strokeNumbers)) return {};
+        for (auto flag:{"behind","aa","perfect","fill"}) if (!stroke[flag].isBool()) return {};
+        b.target=InkTarget(stroke["target"].toInt(-1));
+        b.blend=Blend(stroke["blend"].toInt(-1));
+        b.behind=stroke["behind"].toBool();
+        b.antialias=stroke["aa"].toBool();
+        b.pixelPerfect=stroke["perfect"].toBool();
+        b.autoFill=stroke["fill"].toBool();
+    }
     // Legacy brushes omit both fields. Missing or noninteger endpoints
     // decode as zero, so validBrush rejects incomplete ranges.
     if (o.contains("minSize") || o.contains("maxSize")) {
@@ -332,6 +438,17 @@ std::optional<Brush> decodeBrush(const QJsonObject &o) {
         b.dual.mode=DualMode(dual["mode"].toInt(-1));
         b.dual.size=dual["size"].toDouble();
     } else if (o.contains("wet") || o.contains("dual")) return {};
+    // Existing presets and replay traces stored wet controls even while
+    // Dual Brush paused them. Preserve that look until explicitly enabled.
+    if (o.contains("wetWithDual")) {
+        if (!o["wetWithDual"].isBool()) return {};
+        b.wetWithDual=o["wetWithDual"].toBool();
+    } else b.wetWithDual=!(b.dual.enabled && b.wet.wetness>0);
+    if (o.contains("smudge")) {
+        const auto smudge=o["smudge"].toObject();
+        if (!readNumbers(smudge,b.smudge,smudgeNumbers)) return {};
+        if (smudge.contains("blend")) b.smudge.blend=Blend(smudge["blend"].toInt(-1));
+    }
     if (!validBrush(b)) return {};
     return b;
 }

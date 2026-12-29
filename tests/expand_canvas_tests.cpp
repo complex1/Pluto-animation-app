@@ -142,6 +142,35 @@ void instancesAndVideo() {
     CHECK(opened && opened->doc.aperture()==movie.aperture() && opened->doc.image(0)==originalFrame);
 }
 
+void mixedArtwork() {
+    auto doc=Document::create(false,{200,146},12,"Host",4);
+    auto source=Document::create(false,{44,32},12,"Mark",3);
+    surface(source).importImage(pattern(source.size));
+    doc.symbols.append({"source",source,source.size,source.fps});
+    auto &parts=doc.layers.first().drawings.first().artwork;
+    parts.resize(3);
+    for (auto &part:parts) part.pixels.size=doc.size;
+    parts[0].instance.source="source";
+    parts[0].motion.tracks[PositionX].keys={{0,{1}},{3,{13}}};
+    auto &label=parts[1].title.emplace();
+    label.text="Pluto";
+    label.size=14;
+    label.box={5,4,50,48};
+    auto &shape=parts[2].vectorArt.emplace().shapes.emplaceBack();
+    shape.path.addRect(8,10,18,12);
+    shape.strokeGradient=Gradient{false,{8,10},{26,22},Qt::green,Qt::red};
+    parts[2].morph[{0,1}]={{0,{{26,10}}},{3,{{30,15}}}};
+    CHECK(doc.valid());
+    const auto original=doc;
+    QString error;
+    CHECK(expandCanvas(doc,{23,8,60,7},error));
+    const auto &out=doc.layers.first().drawings.first().artwork;
+    CHECK(out[1].title->box==QRectF(28,12,50,48));
+    CHECK(out[2].morph.first()[3].value==QPointF(53,23));
+    CHECK(out[2].vectorArt->shapes[0].strokeGradient->start==QPointF(31,18));
+    for (int i=0;i<4;++i) CHECK(doc.image(i)==original.image(i));
+}
+
 void editableGeometry() {
     auto doc=Document::create(false,{160,120});
     VectorShape shape;
@@ -222,6 +251,45 @@ void storedAperture() {
     rejected(invalid);
 }
 
+void cropAndBackground() {
+    auto doc=Document::create(false,{519,279},12,"Crop",10);
+    const auto original=pattern(doc.size);
+    surface(doc).importImage(original);
+    CHECK(doc.addScene("Twin",true));
+    QString error;
+    CHECK(expandCanvas(doc,{12,18,20,30},error));
+    CHECK(!cropCanvas(doc,{0,0,551,0},error));
+    CHECK(!cropCanvas(doc,{0,0,540,0},error));
+    CHECK(cropCanvas(doc,{12,18,20,30},error));
+    CHECK(!doc.expanded() && doc.image(0)==original);
+    CHECK(cropCanvas(doc,{257,5,13,24},error));
+    const auto expected=original.copy(257,5,249,250);
+    CHECK(doc.valid() && doc.image(0)==expected);
+    CHECK(doc.switchScene(0) && doc.image(0)==expected);
+
+    auto shot=Document::create(false,{180,100});
+    shot.background=Qt::red;
+    Layer camera{shot.nextId++,"Camera",true,false,{}};
+    camera.camera=true;
+    camera.motion.tracks[PositionX].base=65;
+    shot.layers.prepend(camera);
+    CHECK(shot.image(0).pixelColor(168,42)==Qt::red);
+    shot.infiniteBackground=false;
+    CHECK(shot.image(0).pixelColor(168,42).alpha()==0);
+    shot.layers[0].motion.tracks[Rotation].keys={{0,Key{8}},{10,Key{28}}};
+    const auto before=shot.cameraFrame(5);
+    CHECK(cropCanvas(shot,{10,15,35,4},error));
+    const auto position=shot.cameraFrame(5).map(QPointF(72,40));
+    CHECK(QLineF(position,before.map(QPointF(82,55))-QPointF(10,15)).length()<1e-6);
+    shot.includeBackgroundInSymbols=false;
+    Project project{shot,{},0};
+    QTemporaryDir temp;
+    const auto path=temp.filePath("crop.celproj");
+    CHECK(save(path,project,error));
+    const auto copy=load(path,error);
+    CHECK(copy && !copy->doc.infiniteBackground && !copy->doc.includeBackgroundInSymbols);
+}
+
 void guardrails() {
     auto doc=Document::create(false,{240,160});
     QString error;
@@ -257,8 +325,10 @@ int main(int argc,char **argv) {
         sparseTilesAndScenes();
         cameraAndHierarchy();
         instancesAndVideo();
+        mixedArtwork();
         editableGeometry();
         storedAperture();
+        cropAndBackground();
         guardrails();
         std::cout<<"Canvas expansion, tile sharing, all scenes, camera, parenting, symbols, footage, geometry and limits passed\n";
     } catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}

@@ -24,6 +24,34 @@ void ink(Session &session, int x, QColor color) {
     session.pixels().replay(stroke);
 }
 
+void toolHistory() {
+    Session s;
+    auto change=[&](QString name) {
+        auto next=s.project.doc;
+        next.name=name;
+        check(s.commit(std::move(next),s.target),"Edit refused");
+    };
+    change("Previous");
+    change("Future");
+    check(s.history(true),"Cannot set up redo branch");
+    s.saved=s.version;
+    s.beginToolHistory();
+    check(!s.history(true) && !s.history(false),"Crossed tool boundary");
+    change("Draft");
+    check(s.history(true) && !s.history(true),"Leaked project Undo");
+    s.endToolHistory();
+    check(!s.dirty() && s.history(false) && s.project.doc.name=="Future" &&
+          s.history(true),"Returning to entry destroyed project Redo");
+    s.beginToolHistory();
+    for (int i=0;i<70;++i) change(QString::number(i));
+    check(s.history(true) && s.project.doc.name=="68","Local Undo after history limit");
+    s.endToolHistory();
+    check(!s.history(false) && s.history(true) && s.project.doc.name=="Previous" && !s.dirty(),
+          "Local history overflow lost project entry");
+    check(s.history(true) && s.history(false) && s.history(false) &&
+          s.project.doc.name=="68" && !s.history(false),"Project history did not resume");
+}
+
 void entranceShot(QDir root) {
     Session session;
     auto &doc = session.project.doc;
@@ -129,6 +157,7 @@ int main(int argc, char **argv) {
     try {
         QTemporaryDir root;
         check(root.isValid(), "Cannot create test folder");
+        toolHistory();
         entranceShot(QDir(root.path()));
         std::cout << "36-frame entrance shot passed\n";
         return 0;

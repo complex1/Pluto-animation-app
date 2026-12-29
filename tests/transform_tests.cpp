@@ -203,6 +203,16 @@ void handleModes() {
     check(h.mode == TransformMode::Normal && h.pose.scaleX > 1 &&
           qFuzzyCompare(h.pose.scaleX, h.pose.scaleY), "Normal corner stretched the aspect ratio");
     h.reset(bounds);
+    check(h.press(view.map(bounds.topLeft())+QPointF(11,0),view,{}) && !h.moving(),
+          "Near miss on the corner moved the artwork");
+    h.cancel();
+    h.lockY=true;
+    h.snap=true;
+    h.pose.offset.setY(2.25);
+    pull({240,90},{252.6,122});
+    check(h.pose.offset==QPointF(13,2.25),"Snapping disturbed a locked fractional coordinate");
+    h.lockY=h.snap=false;
+    h.reset(bounds);
     h.mode = TransformMode::Free;
     pull({300, 130}, {320, 115});
     check(maps({300, 130}, {320, 115}) && maps({220, 70}, {200, 85}),
@@ -328,6 +338,27 @@ struct Workspace {
     }
 };
 
+void penNudge() {
+    Workspace w;
+    w.f.select();
+    const auto original=w.f.image(),mask=w.f.c.selectionMask();
+    w.open();
+    w.button("LockX")->click();
+    check(!w.field("X")->isEnabled() && !w.button("NudgeLeft")->isEnabled(),"X lock left axis controls active");
+    w.button("NudgeRight")->click();
+    w.button("NudgeUp")->click();
+    check(w.field("X")->value()==0 && w.field("Y")->value()==-1 && w.draft,"Axis nudge missed a pixel");
+    w.panel.history(true);
+    check(!w.draft && !w.panel.canUndo() && w.panel.canRedo(),"Nudge leaked outside local history");
+    w.button("LockX")->click();
+    w.button("LockY")->click();
+    w.button("NudgeDown")->click();
+    w.button("NudgeLeft")->click();
+    check(w.field("X")->value()==-1 && w.field("Y")->value()==0,"Y lock failed");
+    w.button("Cancel")->click();
+    check(!w.f.s.dirty() && w.f.image()==original && w.f.c.selectionMask()==mask,"Cancelled nudge altered pixels");
+}
+
 void groupTransforms() {
     Workspace w;
     auto &s=w.f.s;
@@ -346,6 +377,9 @@ void groupTransforms() {
     w.field("X")->setValue(-12);
     check(w.draft && w.draft->image(3).pixelColor(222,81)==Qt::green &&
           w.f.image()==original && !s.dirty(),"Group transform did not preview on the canvas");
+    w.panel.history(true);
+    check(w.panel.active() && !w.draft && w.panel.canRedo() && !s.dirty(),
+          "Group transform Undo changed the document");
     w.key(Qt::Key_Escape);
     check(!s.dirty() && !w.draft && !w.panel.active(),"Cancelled group edited the document");
     w.open();
@@ -399,6 +433,278 @@ void groupTransforms() {
     check(!art.panel.open(),"Group transform would overwrite locked pixels");
 }
 
+void framedGroupPerspective() {
+    Workspace w;
+    auto &s=w.f.s;
+    auto &doc=s.project.doc;
+    doc.layers[0].stack.depth=1;
+    Layer group{doc.nextId++,"Framed",true,false,{}};
+    group.stack.group=true;
+    group.stack.blend=Blend::PassThrough;
+    doc.layers.prepend(group);
+    // The source is outside the left edge of the aperture. A transform
+    // applied to the cropped image cannot recover the green mark.
+    doc.frameRect=QRect(315,26,210,196);
+    s.select({0,3});
+    auto source=GroupTransform::from(s);
+    check(doc.valid() && source,"Invalid expanded group fixture");
+    PixelPose pose;
+    pose.warp=QTransform(1,0,.0002,0,1,0,146,0,1);
+    auto expanded=source->preview(s,pose,true,false);
+    check(expanded && expanded->valid() && expanded->image(3)==expanded->stageImage(3).copy(doc.frameRect) &&
+          expanded->image(3)!=doc.image(3),"Expanded group was warped after the aperture crop");
+    Layer camera{doc.nextId++,"Camera",true,false,{}};
+    camera.camera=true;
+    camera.motion.tracks[PositionX].keys={{3,{7}},{9,{16}}};
+    camera.motion.tracks[PositionY].base=4;
+    doc.layers.append(camera);
+    w.open();
+    check(w.button("Perspective")->isEnabled(),"Camera disabled group perspective");
+    w.button("Cancel")->click();
+    auto cameraDraft=source->preview(s,pose,true,false);
+    check(cameraDraft && cameraDraft->valid() && cameraDraft->layers[0].effects.first().stageSpace,
+          "Group perspective did not retain stage coordinates");
+    for (int frame:{3,9}) {
+        const auto crop=doc.frameRect.translated(frame==3 ? 7 : 16,4);
+        check(cameraDraft->image(frame)==cameraDraft->stageImage(frame).copy(crop) &&
+              cameraDraft->image(frame)!=doc.image(frame),"Camera did not track the projected stage");
+    }
+    const auto &effects=cameraDraft->layers[0].effects;
+    check(!decodeEffects(encodeEffects(effects),23),"Legacy decoder silently ignored stage-space metadata");
+    Project project{*cameraDraft,{},0};
+    QTemporaryDir dir;
+    QString error;
+    check(dir.isValid() && save(dir.path(),project,error),"Failed to save perspective group");
+    auto loaded=load(dir.path(),error);
+    check(loaded && loaded->doc.layers[0].effects==effects && loaded->doc.image(9)==cameraDraft->image(9),
+          "Saving lost the camera group's stage coordinates");
+    w.f.c.bypassEffects=true;
+    w.open();
+    check(!w.button("Perspective")->isEnabled() && !source->preview(s,pose,true,true),
+          "Bypassing effects allowed an invisible group edit");
+    w.f.c.bypassEffects=false;
+    w.panel.sync();
+    check(w.button("Perspective")->isEnabled(),"Restoring effects left Perspective disabled");
+    w.button("Cancel")->click();
+    auto fx=makeEffect(Fx::Blur);
+    fx.enabled=false;
+    doc.layers[0].effects.fill(fx,MaxEffects);
+    w.open();
+    check(!w.button("Perspective")->isEnabled() && !source->preview(s,pose,true,false),
+          "Full group stack accepted another perspective");
+    w.field("X")->setValue(6);
+    check(w.draft && w.draft->valid() && w.draft->layers[0].effects.size()==MaxEffects &&
+          w.draft->stageImage(3)!=doc.stageImage(3),"Effect limit disabled ordinary group transforms");
+}
+
+void mixedGroupTransform() {
+    Workspace w;
+    auto &s=w.f.s;
+    auto &doc=s.project.doc;
+    const auto parts=[&]() -> QVector<Artwork> & {return doc.layers[0].drawings[0].artwork;};
+    parts()[0].stack.depth=1;
+    Artwork vector;
+    vector.pixels.size=doc.size;
+    vector.stack.depth=1;
+    VectorShape shape;
+    shape.path.addRect(62,65,30,22);
+    shape.fill=QColor(Qt::blue);
+    shape.stroke=Qt::transparent;
+    vector.vectorArt=VectorArt{{shape}};
+    vector.motion.tracks[PositionY].keys={{0,{0}},{3,{8}}};
+    parts().append(vector);
+    Artwork group;
+    group.pixels.size=doc.size;
+    group.stack.group=true;
+    parts().prepend(group);
+    s.select({0,3,0});
+    const auto ink=parts()[1].pixels.tiles;
+    const auto before=doc.image(3);
+    check(doc.valid() && before.pixelColor(65,77)==Qt::blue,"Invalid mixed group fixture");
+    w.open();
+    w.field("X")->setValue(35);
+    check(w.panel.apply() && doc.image(3).pixelColor(100,77)==Qt::blue &&
+          doc.image(3).pixelColor(269,83)==Qt::green && parts()[1].pixels.tiles==ink &&
+          parts()[2].vectorArt==vector.vectorArt && parts()[2].motion==vector.motion,
+          "Mixed transform omitted an editable child or changed its source");
+    check(s.history(true) && doc.image(3)==before,"Mixed transform could not undo");
+    parts()[0].motion.tracks[PositionX].keys={{0,{0}},{3,{6}}};
+    const auto motion=parts()[0].motion;
+    auto source=GroupTransform::from(s);
+    check(source && source->editable,"Animated artwork group lost editable transform");
+    PixelPose pose;
+    pose.warp=QTransform(1,0,.0002,0,1,0,0,0,1);
+    auto draft=source->preview(s,pose,true,false);
+    check(draft && draft->valid() && draft->image(3)!=doc.image(3),"Animated artwork warp missing");
+    const auto &art=draft->layers[0].drawings[0].artwork;
+    check(art[0].motion==motion && art[0].effects.size()==1 && art[0].effects[0].type==Fx::Perspective &&
+          art[1].pixels.tiles==ink && art[2].vectorArt==vector.vectorArt && art[2].motion==vector.motion &&
+          !source->preview(s,pose,true,true),"Warping a mixed group flattened child animation");
+}
+
+void artworkEffectCoordinates() {
+    Fixture f;
+    auto &doc=f.s.project.doc;
+    auto &layer=doc.layers[0];
+    layer.motion.tracks[Rotation].base=12;
+    layer.motion.tracks[ScaleX].base=72;
+    layer.motion.tracks[ScaleY].base=68;
+    auto &parts=layer.drawings[0].artwork;
+    parts[0].stack.depth=1;
+    Artwork group;
+    group.pixels.size=doc.size;
+    group.stack.group=true;
+    group.motion.tracks[PositionX].base=42;
+    parts.prepend(group);
+    doc.frameRect=QRect(35,21,420,200);
+    f.s.artworkScope=true;
+    f.c.fx.active=true;
+    f.c.fx.index=0;
+    for (int part:{0,1}) {
+        f.s.select({0,3,part});
+        parts[part].effects={makeEffect(part ? Fx::Warp : Fx::Perspective)};
+        for (bool camera:{false,true}) {
+            f.c.cameraPreview=camera;
+            auto map=worldTransform(doc,doc.size,0,3);
+            if (camera) map*=doc.cameraFrame(3).inverted();
+            map*=f.c.sceneTransform();
+            QPointF result;
+            f.c.effectMoved=[&](int handle,QPointF position,bool final,int,QPointF) {
+                if (handle==0 && final) result=position;
+            };
+            drag(f.c,map.map(QPointF{}),map.map(QPointF(54.4,15)));
+            check(QLineF(result,{10,5}).length()<.001,"Effect handles lost drawing or camera coordinates");
+        }
+        parts[part].effects.clear();
+    }
+}
+
+void renderedAlignment() {
+    Fixture f;
+    auto &doc=f.s.project.doc;
+    Layer neighbor{doc.nextId++,"Neighbor",true,false,{doc.blankDrawing(0,doc.length)}};
+    auto stripe=[&](QRect box) {
+        QImage image(f.size,QImage::Format_ARGB32_Premultiplied);
+        image.fill(0);
+        QPainter p(&image);
+        p.fillRect(box,Qt::blue);
+        p.end();
+        return image;
+    };
+    const QRect raw(345,50,20,60);
+    neighbor.drawings[0].artwork[0].pixels.importImage(stripe(raw));
+    doc.layers.append(neighbor);
+    const auto checkRendered=[&](const char *message) {
+        auto isolated=doc;
+        isolated.layers[0].visible=false;
+        isolated.background=QColor{};
+        const auto image=isolated.stageImage(3);
+        QRect ink;
+        for (int y=0;y<image.height();++y)
+            for (int x=0;x<image.width();++x)
+                if (qAlpha(image.pixel(x,y))) ink|=QRect(x,y,1,1);
+        const auto targets=f.c.alignmentTargets();
+        check(doc.valid() && !ink.isEmpty() && ink!=raw && targets.size()==2 && targets.last()==QRectF(ink),message);
+    };
+    doc.layers[1].effects={makeEffect(Fx::Stroke)};
+    checkRendered("Magnet ignored stroke filter alpha");
+    f.c.bypassEffects=true;
+    check(f.c.alignmentTargets().last()==QRectF(raw),"Bypass retained filtered targets");
+    f.c.bypassEffects=false;
+    doc.layers[1].effects.clear();
+    auto &puppet=doc.layers[1].drawings[0].artwork[0].puppet.emplace();
+    PuppetPinTrack pin;
+    pin.rest={351,75};
+    pin.x.base=351;
+    pin.y.base=75;
+    pin.x.keys={{0,{351}},{3,{426}}};
+    puppet.pins.append(pin);
+    checkRendered("Magnet missed a keyed Puppet displacement");
+    doc.layers[1].drawings[0].artwork[0].puppet.reset();
+    auto mesh=gridMesh(QRectF(325,32,62,95),1,1);
+    for (int i=0;i<mesh.vertices.size();++i) mesh.offsets[i][3]=PointKey{{-53,37}};
+    doc.layers[1].mesh=mesh;
+    checkRendered("Magnet missed a deformed mesh");
+    doc.layers[1].mesh.reset();
+    doc.layers[1].stack.clipped=true;
+    Layer mask{doc.nextId++,"Clip",true,false,{doc.blankDrawing(0,doc.length)}};
+    mask.stack.mask=Mask::Hide;
+    mask.drawings[0].artwork[0].pixels.importImage(stripe({354,42,42,36}));
+    doc.layers.append(mask);
+    checkRendered("Magnet included hidden mask pixels or clipped ink");
+    doc.layers[1].stack.depth=doc.layers[2].stack.depth=1;
+    Layer group{doc.nextId++,"Warped",true,false,{}};
+    group.stack.group=true;
+    auto warp=makeEffect(Fx::Warp);
+    for (int i=0;i<warp.params.size();i+=2) warp.params[i].base=-10;
+    group.effects={warp};
+    doc.layers.insert(1,group);
+    checkRendered("Magnet retained raw children beneath a warped group");
+    doc.layers[3].visible=false;
+    check(f.c.alignmentTargets().size()==1,"Invisible clips created a phantom target");
+}
+
+void alignmentAndGroupAccess() {
+    Workspace w;
+    auto &f=w.f;
+    auto &doc=f.s.project.doc;
+    Layer neighbor{doc.nextId++,"Neighbor",true,false,{doc.blankDrawing(0,doc.length)}};
+    QImage stripe(f.size,QImage::Format_ARGB32_Premultiplied);
+    stripe.fill(0);
+    {
+        QPainter p(&stripe);
+        p.fillRect(345,50,20,60,Qt::blue);
+    }
+    neighbor.drawings.first().artwork.first().pixels.importImage(stripe);
+    neighbor.motion.tracks[PositionX].base=15;
+    doc.layers.append(neighbor);
+    f.select();
+    f.c.rotate(12);
+    f.c.flip(true);
+    w.open();
+    const auto view=f.c.artworkTransform();
+    auto translate=[&](double x,double y) {
+        const QPointF at(240,90);
+        drag(f.c,view.map(at),view.map(at+QPointF(x,y)));
+    };
+    translate(57,-67);
+    check(w.field("X")->value()==57 && w.field("Y")->value()==-67,"Snap enabled without magnet");
+    w.button("Reset")->click();
+    w.button("Snap")->click();
+    translate(57,-67);
+    check(w.field("X")->value()==60 && w.field("Y")->value()==-70,
+          "Magnet missed the transformed sibling edge or canvas edge");
+    w.button("Reset")->click();
+    translate(10,48);
+    check(w.field("X")->value()==12 && w.field("Y")->value()==50,"Magnet missed the stage center");
+    w.button("Cancel")->click();
+    check(!f.s.dirty(),"Magnet altered source pixels");
+
+    for (auto &layer:doc.layers) layer.stack.depth=1;
+    Layer group{doc.nextId++,"Stack",true,false,{}};
+    group.stack.group=group.stack.collapsed=true;
+    group.stack.blend=Blend::PassThrough;
+    doc.layers.prepend(group);
+    f.s.select({0,3});
+    f.c.setMotionMode(true);
+    auto doubleClick=[&](QPointF at) {
+        const auto pos=f.c.sceneTransform().map(at);
+        QMouseEvent event(QEvent::MouseButtonDblClick,pos,pos,pos,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&f.c,&event);
+    };
+    doubleClick({165,89});
+    check(f.s.target.row==0 && !f.s.dirty(),"Transparent area selected a group child");
+    doubleClick({370,85});
+    check(f.s.target.row==2 && f.s.target.frame==3 && !doc.layers[0].stack.collapsed,
+          "Double-click missed the transformed child behind a transparent foreground");
+    f.s.select({0,3});
+    doc.layers[2].visible=false;
+    doubleClick({370,85});
+    check(f.s.target.row==0,"Hidden child became a selection target");
+    doubleClick({245,85});
+    check(f.s.target.row==1 && f.c.motionMode(),"Double-click failed to retain Motion mode");
+}
+
 void liveGestures() {
     Workspace w;
     auto &f = w.f;
@@ -444,6 +750,60 @@ void liveGestures() {
     check(f.c.history(true) && f.image() == source && f.c.selectionMask() == mask &&
           f.c.history(false) && f.image() == expected && f.c.selectionMask() == moved,
           "Undo or redo lost the live selection");
+}
+
+void liveHistory() {
+    Workspace w;
+    auto &f = w.f;
+    check(f.s.edit(ExposureEdit::Split) && f.s.edit(ExposureEdit::Clear) && f.s.history(true),
+          "Could not seed document history");
+    f.select();
+    const auto source = f.image(), mask = f.c.selectionMask();
+    const auto version = f.s.version;
+    bool undo = false, redo = false;
+    auto &panel = w.panel;
+    panel.historyChanged = [&] { undo = panel.canUndo(); redo = panel.canRedo(); };
+    w.open();
+    panel.history(true);
+    panel.history(false);
+    check(!undo && !redo && panel.active(), "New transform inherited history");
+    const auto view = f.c.artworkTransform();
+    const auto start = view.map(QPointF(235, 85));
+    check(panel.press(start, {}, {}), "Could not start transform history gesture");
+    for (int i = 1; i < 5; ++i) panel.move(start + QPointF(5 * i, 0), {}, {}, false);
+    check(!undo && w.draft, "Each drag preview became an Undo step");
+    panel.move(start + QPointF(20, 0), {}, {}, true);
+    check(undo && !redo && w.draft, "Completed drag did not enable Undo");
+    const auto moved = w.draft->image(3);
+    w.field("Angle")->setValue(35);
+    panel.history(true);
+    check(undo && redo && w.draft && w.draft->image(3) == moved && w.field("Angle")->value() == 0,
+          "Undo of a field edit lost the earlier drag");
+    panel.history(true);
+    check(!undo && redo && !w.draft && panel.active() && !w.button("Apply")->isEnabled(),
+          "Undo to identity closed Transform or left a preview");
+    w.button("Reset")->click();
+    panel.history(false);
+    check(undo && redo && w.draft && w.draft->image(3) == moved, "No-op Reset discarded redo");
+    w.key(Qt::Key_Down);
+    check(undo && !redo && w.field("Y")->value() == 1, "Nudge kept the old redo branch");
+    auto *filter = w.get<QComboBox>("Sampling");
+    filter->setCurrentIndex(1);
+    panel.history(true);
+    check(filter->currentIndex() == 0 && redo, "Undo did not restore sampling");
+    w.key(Qt::Key_Escape);
+    check(!panel.active() && !undo && !redo && !w.draft && f.image() == source &&
+          f.c.selectionMask() == mask && f.s.version == version && f.s.before.size() == 1 &&
+          f.s.after.size() == 1, "Cancel changed document history, pixels or selection");
+    w.open();
+    check(!panel.canUndo() && !panel.canRedo(), "Reopened transform inherited a prior session");
+    w.field("X")->setValue(12);
+    w.button("FlipX")->click();
+    panel.history(true);
+    check(!w.button("FlipX")->isChecked() && panel.apply() && !undo && !redo &&
+          f.s.before.size() == 2 && f.s.after.isEmpty() && f.c.history(true) &&
+          f.image() == source && f.c.selectionMask() == mask,
+          "Apply did not produce a single reversible document edit");
 }
 
 void liveControls() {
@@ -505,6 +865,70 @@ void liveControls() {
           "Whole artwork apply did not move every painted island");
 }
 
+void pastePreview() {
+    Workspace w;
+    auto &f=w.f;
+    auto &s=f.s;
+    check(f.c.copyPixels(), "Could not prime the pixel clipboard");
+    const auto previous=f.c.copiedPixels()->pixels.cacheKey();
+    auto view=f.c.viewState();
+    view.selection=rectangle(f.size,f.region,4);
+    f.c.restoreView(view);
+    const auto source=f.image(),mask=f.c.selectionMask();
+    const int coverage=mask.constScanLine(100)[220];
+    f.c.setInspector(&w.panel);
+    check(w.panel.openDuplicate() && w.draft && w.button("Apply")->isEnabled() &&
+          s.drawing()->artwork.size()==1 && w.draft->layers[0].at(3)->artwork.size()==2 &&
+          !s.dirty() && !w.panel.canUndo(), "Duplicate inserted a provisional child into the project");
+    w.field("X")->setValue(100);
+    const auto moved=w.draft->image(3);
+    w.field("Y")->setValue(70);
+    w.panel.history(true);
+    check(w.draft->image(3)==moved && s.before.isEmpty(), "Paste pose Undo escaped into the document");
+    const auto anchor=f.c.artworkTransform().map(QPointF(340,95));
+    check(w.panel.press(anchor,{},{}),"Duplicate drag rejected");
+    w.panel.move(anchor+QPointF(9,5),{},{},false);
+    w.key(Qt::Key_Escape);
+    check(w.panel.active() && w.draft && w.draft->image(3)==moved,"Escape discarded more than the current drag");
+    w.key(Qt::Key_Escape);
+    check(!w.panel.active() && !w.draft && s.before.isEmpty() && f.image()==source &&
+          f.c.selectionMask()==mask && f.c.copiedPixels()->pixels.cacheKey()==previous,
+          "Cancel retained a provisional copy or changed the clipboard");
+    f.c.setInspector(&w.panel);
+    check(w.panel.openDuplicate(),"Could not restart Duplicate");
+    w.field("X")->setValue(100);
+    check(w.panel.apply() && f.image()==moved && s.before.size()==1 && s.drawing()->artwork.size()==2 &&
+          f.image().pixelColor(220,100).alpha()==255 && f.image().pixelColor(320,100).alpha()==coverage &&
+          f.c.selectionMask().constScanLine(100)[320]==coverage &&
+          f.c.copiedPixels()->pixels.cacheKey()==previous && f.c.history(true) &&
+          f.image()==source && f.c.selectionMask()==mask && s.drawing()->artwork.size()==1,
+          "Duplicate did not preserve fractional coverage and one-step Undo");
+    QImage external(30,20,QImage::Format_RGBA8888);
+    external.fill(Qt::transparent);
+    check(!PixelClip::fromImage(external),"Blank clipboard input accepted");
+    external.fill(Qt::yellow);
+    external.setDevicePixelRatio(2.);
+    const auto clip=PixelClip::fromImage(external);
+    check(clip && clip->pixels.size()==QSize(32,22) && !qAlpha(clip->pixels.pixel(0,0)),
+          "Clipboard input lacks a transparent sampling border");
+    for (bool merge:{true,false}) {
+        f.c.setInspector(&w.panel);
+        check(w.panel.openPaste(*clip,merge) && w.draft && w.draft->image(3).pixelColor(271,149)==Qt::yellow &&
+              f.image()==source && s.before.isEmpty(),"Paste did not preview at the canvas center");
+        const auto result=w.draft->image(3);
+        check(w.panel.apply() && f.image()==result && s.drawing()->artwork.size()==(merge?1:2) &&
+              s.before.size()==1 && f.c.history(true) && f.image()==source && f.c.selectionMask()==mask,
+              "Paste commit diverged from preview, target or Undo");
+    }
+    s.project.doc.layers[0].locked=true;
+    f.c.setInspector(&w.panel);
+    check(!w.panel.openPaste(*clip,true) && !w.panel.openDuplicate() && !s.dirty(),"Paste bypassed target lock");
+    s.project.doc.layers[0].locked=false;
+    check(s.edit(ExposureEdit::Delete) && !s.drawing() && w.panel.openPaste(*clip,false) &&
+          !s.drawing() && w.panel.apply() && s.drawing()->begin==3 && s.drawing()->end==4 &&
+          f.c.history(true) && !s.drawing(), "Paste into an empty frame did not preserve timing");
+}
+
 void inlineActions() {
     Workspace w;
     auto &f = w.f;
@@ -515,6 +939,34 @@ void inlineActions() {
     pose.reset(f.region);
     auto controls = [&] { return pose.actions(f.c.artworkTransform(), f.c.rect()); };
     const auto initial = controls();
+    check(initial.hit(initial.mode.center())==TransformActions::Mode &&
+          w.panel.cursorAt(initial.mode.center(),{})==Qt::PointingHandCursor,
+          "On-canvas mode selector is inaccessible");
+    for (const auto mode:{"Free","Perspective","Normal"}) {
+        drag(f.c,initial.mode.center(),initial.mode.center());
+        auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        check(menu && menu->objectName()=="transformModeMenu","Mode selector did not open");
+        for (auto *action:menu->actions()) if (action->text()==mode) action->trigger();
+        menu->close();
+        check(w.button(mode)->isChecked() && !w.draft && !f.s.dirty(),"On-canvas mode switch changed the draft");
+    }
+    w.field("X")->setValue(-240);
+    pose.pose.offset={-240,0};
+    const auto trim=pose.actions(f.c.artworkTransform(),f.c.rect(),true);
+    check(w.draft && !trim.warning.isEmpty() && w.get<QLabel>("Status")->text().contains("trimmed") &&
+          w.panel.cursorAt(trim.apply.center(),{})==Qt::PointingHandCursor,"Missing clipping warning by Apply");
+    QImage overlay(f.c.size(),QImage::Format_ARGB32_Premultiplied);
+    overlay.fill(0);
+    QPainter p(&overlay);
+    p.setClipRect(f.c.artworkTransform().mapRect(QRectF({},f.size)));
+    w.panel.overlay(p,{});
+    p.end();
+    int hatches=0;
+    for (int x=10;x<20;++x) for (int y=110;y<130;++y) hatches+=qAlpha(overlay.pixel(x,y))>0;
+    check(hatches>0 && hatches<200,"Off-page hatch missing or opaque");
+    w.button("Reset")->click();
+    pose.pose.offset={};
+    check(w.get<QLabel>("Status")->text().isEmpty(),"Clipping warning persisted on a clean pose");
     for (QRect area : {QRect(0,0,233,f.c.height()),QRect(336,0,256,f.c.height())}) {
         const auto visible=pose.actions(f.c.artworkTransform(),area);
         check(QRectF(area).contains(visible.panel),"Action controls hidden behind the drawer");
@@ -587,6 +1039,9 @@ void liveWarp() {
     check(w.draft && w.draft->image(3) != skewed && f.image() == source && f.c.selectionMask() == mask &&
           f.s.before.isEmpty() && !QApplication::activeModalWidget(), "Corner preview leaked into the document");
     const auto expected = w.draft->image(3);
+    w.panel.history(true);
+    check(w.draft && w.draft->image(3) == skewed, "Undo of a perspective move lost the skew");
+    w.panel.history(false);
     w.button("Free")->click();
     w.button("Normal")->click();
     check(w.draft && w.draft->image(3) == expected && w.panel.apply() &&
@@ -605,6 +1060,81 @@ void liveWarp() {
     w.button("Reset")->click();
     check(!w.draft && !w.button("Apply")->isEnabled() && f.image() == expected,
           "Reset did not clear perspective");
+}
+
+void transformOnions() {
+    // Keep both neighbors visible before, during and after each pen gesture.
+    enum Mode { Selection, Whole, Motion };
+    for (Mode mode:{Selection,Whole,Motion}) {
+        Workspace w;
+        auto &f=w.f;
+        auto &canvas=f.c;
+        auto &doc=f.s.project.doc;
+        doc.background=Qt::white;
+        auto &row=doc.layers[0];
+        check(row.split(2,doc.nextId++) && row.split(6,doc.nextId++),"Split onion drawings");
+        for (int i=0;i<3;++i) {
+            QImage ink(f.size,QImage::Format_ARGB32_Premultiplied);
+            ink.fill(Qt::transparent);
+            QPainter painter(&ink);
+            if (i==0) {
+                painter.fillRect(50,90,20,20,Qt::red);
+                painter.fillRect(250,104,20,20,Qt::red);
+            } else if (i==1) painter.fillRect(f.region,Qt::red);
+            else painter.fillRect(420,90,20,20,Qt::red);
+            painter.end();
+            row.drawings[i].artwork[0].pixels.importImage(ink);
+        }
+        canvas.onion=true;
+        canvas.previous={Qt::blue,1,1.};
+        canvas.next={Qt::green,1,1.};
+        canvas.onions.before.registration.translate(12,0);
+        const auto clean=f.image();
+        if (mode==Motion) {
+            canvas.autoKey=false;
+            canvas.setMotionMode(true);
+        } else {
+            if (mode==Selection) f.select();
+            w.open();
+        }
+        const auto view=canvas.sceneTransform();
+        auto visible=[&](int x,int y) {
+            QImage image(canvas.size(),QImage::Format_ARGB32_Premultiplied);
+            canvas.render(&image);
+            return image.pixelColor(view.map(QPoint(x,y)));
+        };
+        auto neighbors=[&]{return visible(72,100)==Qt::blue && visible(430,100)==Qt::green;};
+        check(neighbors(),"Missing onion skins before the drag");
+        QPointingDevice pen{"Test stylus",155,QInputDevice::DeviceType::Stylus,QPointingDevice::PointerType::Pen,
+            QInputDevice::Capability::Position|QInputDevice::Capability::Pressure,1,1};
+        auto send=[&](QEvent::Type type,QPointF point) {
+            auto pos=view.map(point);
+            const bool up=type==QEvent::TabletRelease;
+            QTabletEvent event(type,&pen,pos,pos,up?0.:.6,0,0,0,0,0,Qt::NoModifier,
+                               Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+            QApplication::sendEvent(&canvas,&event);
+        };
+        const auto start=mode==Whole?QPointF(300,130):QPointF(240,90);
+        const auto end=mode==Whole?QPointF(340,160):QPointF(270,90);
+        send(QEvent::TabletPress,start);
+        send(QEvent::TabletMove,end);
+        check(visible(312,114)==Qt::red && f.image()==clean && !f.s.dirty(),"Pose did not preview independently");
+        check(neighbors() && visible(272,114)==Qt::blue,"Front onion skins disappeared or moved during transform");
+        canvas.onions.behind=true;
+        check(neighbors() && visible(272,114)==Qt::red,"Behind onion skins disappeared or covered the draft");
+        canvas.onion=false;
+        check(visible(72,100)==Qt::white,"Disabled onion rendered during drag");
+        canvas.onion=true;
+        if (mode==Motion) {
+            w.key(Qt::Key_Escape);
+        } else {
+            send(QEvent::TabletRelease,end);
+            check(w.draft && neighbors() && !f.s.dirty(),"Onions disappeared before Apply");
+            w.button("Cancel")->click();
+        }
+        if (mode==Selection) canvas.clearSelection(); // Remove the dimming outside a restored selection.
+        check(neighbors() && f.image()==clean && !f.s.dirty(),"Cancel changed the original pose or references");
+    }
 }
 
 void tabletDrag() {
@@ -662,11 +1192,20 @@ int main(int argc, char **argv) {
         projectiveSampling();
         handleModes();
         clipboard();
+        framedGroupPerspective();
+        mixedGroupTransform();
+        artworkEffectCoordinates();
+        renderedAlignment();
+        alignmentAndGroupAccess();
         liveGestures();
+        liveHistory();
         liveControls();
+        pastePreview();
         inlineActions();
         groupTransforms();
+        penNudge();
         liveWarp();
+        transformOnions();
         tabletDrag();
         liveGuards();
         std::cout << "Normal, Free, Skew, Perspective, soft masks, pivot, clipboard, locks, undo and preview passed.\n";

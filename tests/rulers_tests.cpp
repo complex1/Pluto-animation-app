@@ -16,6 +16,11 @@ constexpr std::array kinds{Kind::Straight,Kind::Curve,Kind::Ellipse,Kind::Parall
 bool near(QPointF a,QPointF b,double epsilon=1.e-5) {return QLineF(a,b).length()<epsilon;}
 
 void validation() {
+    const Ruler box{Kind::Rectangle,{100,80},{180,80},{100,30}};
+    CHECK(validRuler(box));
+    CHECK(near(rulerPoint(box,{120,31},{120,37}),{120,30}));
+    CHECK(near(rulerPoint(box,{174,90},{174,90}),{180,90}));
+    CHECK(near(rulerPoint(box,{174,90},{200,180}),{180,130}));
     const double inf=std::numeric_limits<double>::infinity();
     for (auto kind:kinds) {
         for (auto page:{QSize(1,1),QSize(128,16384),QSize(1920,1080),QSize(120,800)})

@@ -1,6 +1,8 @@
 #pragma once
 #include "canvas_inspector.h"
 #include "spacing_math.h"
+#include <QPointer>
+#include <QSet>
 
 class QSlider;
 class QLabel;
@@ -9,6 +11,7 @@ class QPushButton;
 class QComboBox;
 
 namespace cel {
+class CurveGraph;
 class LiveSpacing final : public CanvasInspector {
 public:
     explicit LiveSpacing(Session &);
@@ -22,14 +25,17 @@ public:
     Qt::CursorShape cursorAt(QPointF,const QTransform &) const override;
     int activePath() const {return index;}
     void removeMark();
+    void attach(QWidget *canvas);
+    void showBar(bool visible);
+    bool eventFilter(QObject *,QEvent *) override;
     std::function<void(int)> focusPath,createDrawings;
     std::function<void()> repaintCanvas;
 
 private:
-    enum class Mode { Freehand, Line, Points, Move };
-    enum class Drag { None, Draw, Point, Path, Opacity };
+    enum class Mode { Draw, Edit };
+    enum class Drag { None, Draw, Point, Path, Opacity, Box, Curve };
     Session &s;
-    Mode mode=Mode::Freehand;
+    Mode mode=Mode::Draw;
     Drag drag=Drag::None;
     int index=-1,mark=-1,scene=-1;
     bool creating=true,busy=false;
@@ -38,11 +44,25 @@ private:
     quint64 version=0;
     SpacingGuide draft;
     QPushButton *create,*addPath,*visibility,*lock,*labels,*erasePath,*regenerate,*add,*remove,*previous,*next;
-    QPushButton *modes[4],*kinds[3],*colors[5];
+    QPointer<QWidget> bar;
+    QPushButton *drawButton=nullptr,*editButton=nullptr,*lineButton=nullptr,*assign=nullptr,*deletePoints=nullptr;
+    QPushButton *overflow=nullptr;
+    QSpinBox *barFrame=nullptr;
+    QComboBox *quickEase=nullptr;
+    CurveGraph *graph;
+    QSet<int> selected,prior;
+    int selectedFrame=-1;
+    QRectF box;
+    bool straight=false;
+    void layoutBar();
+    void distribute(int);
+    void clearPoints();
+    void selectPoints(QSet<int>,int primary);
+    QPushButton *kinds[3],*colors[5];
     QComboBox *paths,*ease;
     QSpinBox *first,*last,*step,*when,*hold;
     QSlider *opacity;
-    QLabel *alpha,*hint,*counter;
+    QLabel *hint,*counter;
     QWidget *markPane,*rangePane;
     const SpacingGuide &guide() const {return s.project.doc.spacing;}
     const SpacingPath *path() const;
@@ -52,7 +72,6 @@ private:
     void newPath();
     void selectPath(int);
     void choose(int point);
-    void setMode(Mode);
     bool generate(SpacingPath &);
     void setRange(bool fromStart);
     void setFrame(int);

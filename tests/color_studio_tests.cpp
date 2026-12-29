@@ -46,6 +46,12 @@ struct Studio {
         send(QEvent::MouseButtonRelease,b);
         QApplication::processEvents();
     }
+    void swatch(int from,int to, bool recent=false) {
+        const auto position=[recent](int id){
+            return QPointF((id%10+.5)/10.,(id/10+.5)/(recent?1.:3.));
+        };
+        point(recent?"colorRecents":"colorSwatches",position(from),position(to));
+    }
     void setHex(QString text) {
         auto *field=find<QLineEdit>("colorHex");
         field->setText(text);field->setModified(true);field->editingFinished();
@@ -59,10 +65,40 @@ QJsonObject read(const QString &name) {
     QFile file(name);CHECK(file.open(QIODevice::ReadOnly));
     return QJsonDocument::fromJson(file.readAll()).object();
 }
+void compactPalette() {
+    Studio ui;
+    ui.find<QComboBox>("colorPalette")->setCurrentIndex(0);
+    ui.click("colorPaletteTab");
+    auto *grid=ui.find<QWidget>("colorSwatches");
+    auto *recent=ui.find<QWidget>("colorRecents");
+    auto checkSquare=[](QWidget *widget,QColor expected) {
+        const auto image=widget->grab().toImage();
+        QRect bounds;
+        for (int y=0;y<image.height();++y)
+            for (int x=0;x<image.width();++x)
+                if (image.pixelColor(x,y)==expected) bounds|=QRect(x,y,1,1);
+        const int side=qRound(10*image.devicePixelRatio());
+        CHECK(bounds.size()==QSize(side,side));
+    };
+    checkSquare(grid,QColor("#FFF8E9"));
+    ui.swatch(9,9);
+    CHECK(ui.primary==QColor("#C9E992"));
+    ui.swatch(10,10);
+    CHECK(ui.primary==QColor("#D6B894"));
+    checkSquare(recent,ui.primary);
+    checkSquare(ui.find<QPushButton>("colorPrimary"),ui.primary);
+    ui.window.setColors(QColor("#C0FFEE"),Qt::black);
+    ui.swatch(24,24);
+    CHECK(ui.window.paints().size()==25 && ui.window.paints().last().color==QColor("#C0FFEE"));
+    ui.find<QComboBox>("colorPalette")->setCurrentIndex(2);
+    ui.swatch(29,29);
+    CHECK(ui.primary==QColor("#111D2C"));
+    ui.save("compact-palette");
+}
 void picker() {
     Studio ui;
     auto &dialog=ui.window;
-    CHECK(!dialog.isWindow() && !dialog.isModal() && ui.find<QPushButton>("colorPrimary")->height()>=46);
+    CHECK(!dialog.isWindow() && !dialog.isModal() && ui.find<QPushButton>("colorPrimary")->height()==28);
     CHECK(dialog.width()==272);
     CHECK(ui.find<QScrollArea>("colorScroll")->horizontalScrollBar()->maximum()==0);
     bool picked=false,closed=false;
@@ -116,7 +152,7 @@ void picker() {
     ui.click("colorCompact");
     CHECK(ui.find<QLineEdit>("colorHex")->isVisible());
     for (int i=0;i<12;++i) dialog.setColors(QColor(i,40,70,27),QColor(Qt::red),true);
-    ui.point("colorRecents",{.95,.5},{.95,.5});
+    ui.swatch(9,9,true);
     CHECK(ui.primary==QColor(2,40,70,27));
 }
 void embedded() {
@@ -203,13 +239,14 @@ void palettes(const QString &folder) {
         CHECK(list->currentIndex()==3);
         ui.window.setColors(QColor(26,42,58,74),QColor(90,106,122,138));
         ui.click("colorAdd");ui.click("colorPair");
-        ui.point("colorSwatches",{.55,.84},{.05,.17});
+        ui.click("colorEditSwatch");
+        ui.swatch(25,0);
         CHECK(ui.window.exportPalette(path,why));
         const auto values=read(path)["swatches"].toArray();
         CHECK(values.size()==26 && values.last()=="#1A2A3A4A");
         CHECK(values.first().toArray()==QJsonArray({"#1A2A3A4A","#5A6A7A8A"}));
         ui.window.setColors(Qt::white,Qt::black);
-        ui.point("colorSwatches",{.05,.17},{.05,.17});
+        ui.swatch(0,0);
         CHECK(ui.primary==QColor(26,42,58,74) && ui.secondary==QColor(90,106,122,138));
         list->setCurrentIndex(1);
         CHECK(!ui.find<QPushButton>("colorAdd")->isEnabled());
@@ -221,7 +258,7 @@ void palettes(const QString &folder) {
         Studio next;
         auto *list=next.find<QComboBox>("colorPalette");
         CHECK(list->count()==5 && list->currentIndex()==4);
-        next.point("colorRecents",{.05,.5},{.05,.5});
+        next.swatch(0,0,true);
         CHECK(next.primary==QColor(26,42,58,74));
         CHECK(next.window.exportPalette(folder+"/roundtrip.celpalette",why));
         CHECK(read(folder+"/roundtrip.celpalette")["swatches"]==read(path)["swatches"]);
@@ -240,6 +277,75 @@ void palettes(const QString &folder) {
         invalid["swatches"]=QJsonArray{QJsonArray{"#123456","bogus"}};reject(invalid);
     }
 }
+void penSwatches() {
+    Studio ui;
+    auto *scroll=ui.find<QScrollArea>("colorScroll")->verticalScrollBar();
+    auto *chips=ui.find<QWidget>("colorSwatches");
+    CHECK(chips->width()>=200 && chips->height()==66);
+    CHECK(ui.find<QWidget>("colorRecents")->height()==22);
+    ui.dock.resize(272,390);
+    QApplication::processEvents();
+    CHECK(ui.find<QPushButton>("colorManage")->menu());
+    CHECK(ui.find<QSpinBox>("colorOpacity")->height()==26);
+    ui.find<QAction>("paletteNew")->trigger();
+    ui.click("colorPaletteConfirm");
+    ui.window.setColors(Qt::blue,Qt::green);
+    ui.click("colorAdd");
+    ui.click("colorPair");
+    ui.window.setColors(Qt::red,Qt::yellow);
+    scroll->setValue(scroll->maximum());
+    CHECK(scroll->value()>0);
+    ui.swatch(0,10);
+    CHECK(scroll->value()<scroll->maximum() && !ui.calls && ui.window.paints().first().color==Qt::blue);
+    ui.click("colorPaletteTab");
+    CHECK(!ui.find<QWidget>("colorField")->isVisible() && scroll->value()==0);
+    CHECK(chips->isVisible() && !ui.find<QSpinBox>("colorOpacity")->isVisible());
+    auto select=[&](int index,QString name) {
+        ui.swatch(index,index);
+        auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        CHECK(menu && menu->objectName()=="swatchActions" && !QApplication::activeModalWidget());
+        for (auto *action:menu->actions()) if (action->text()==name) {
+            CHECK(action->isEnabled());
+            action->trigger();
+            menu->close();
+            QApplication::processEvents();
+            return;
+        }
+        CHECK(false);
+    };
+    ui.click("colorEditSwatch");
+    select(0,"Replace with active color");
+    CHECK(ui.window.paints().first().color==Qt::red && !ui.calls);
+    std::optional<Gradient> paint;
+    bool pair=false;
+    ui.window.applyGradient=[&](const Gradient &g,bool p){paint=g;pair=p;};
+    ui.click("colorEditSwatch");
+    select(1,"Apply gradient to vector");
+    CHECK(pair && paint && paint->first==Qt::blue && paint->last==Qt::green);
+    const Gradient full{true,{10,20},{125,90},Qt::red,Qt::green,{{.37,Qt::yellow}}};
+    CHECK(ui.window.saveGradient(full));
+    select(2,"Apply gradient to vector");
+    CHECK(!pair && paint==full && !ui.calls);
+    select(2,"Use ink pair");
+    CHECK(ui.calls==1 && ui.primary==Qt::red && ui.secondary==Qt::green);
+    ui.click("colorWheel");
+    CHECK(ui.find<QWidget>("colorField")->isVisible() && ui.find<QSpinBox>("colorOpacity")->isVisible());
+    auto enter=[&](QString finish){
+        ui.point("colorOpacity",{.5,.5},{.5,.5});
+        auto *pad=QApplication::activePopupWidget();
+        CHECK(pad && pad->objectName()=="penPad");
+        for (const auto &name:QStringList{"pen4","pen2",finish}) {
+            auto *button=pad->findChild<QPushButton *>(name);
+            CHECK(button && button->isEnabled());
+            button->click();
+        }
+        QApplication::processEvents();
+    };
+    enter("penCancel");
+    CHECK(ui.primary.alpha()==255 && ui.calls==1);
+    enter("penApply");
+    CHECK(ui.primary.alpha()==107 && ui.calls==2);
+}
 }
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
@@ -249,8 +355,8 @@ int main(int argc,char **argv) {
         CHECK(folder.isValid());
         QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,folder.path());
         QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,folder.path());
-        embedded();picker();palettes(folder.path());
-        std::cout<<"Color selection, HSV continuity, opacity, compact picker, recents, palettes and sharing passed\n";
+        embedded();picker();palettes(folder.path());penSwatches();compactPalette();
+        std::cout<<"Color selection, HSV continuity, opacity, compact picker, recents, pen palette edits, gradient taps and sharing passed\n";
     } catch(const std::exception &e) {
         std::cerr<<e.what()<<"\n";return 1;
     }

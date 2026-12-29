@@ -1,4 +1,5 @@
 #include "rig.h"
+#include "composite.h"
 #include <QSet>
 #include <QPolygonF>
 #include <cmath>
@@ -36,12 +37,16 @@ bool validRigs(const Scene &scene) {
     return true;
 }
 
-QImage layerTexture(const Document &doc,int row,int local,bool includeReferences) {
+static QImage layerTextureAt(const Document &doc,int row,int local,bool includeReferences,int playhead) {
     if (row<0 || row>=doc.layers.size() || local<0) return {};
     auto layer=doc.layers.at(row);
     if (layer.stack.group || stackGuide(layer)) return {};
     // An isolated source includes the drawing stack, glyphs, morph or nested
     // symbol. Compositing opacity, clipping and motion happen outside the mesh.
+    // The isolated mesh texture has no camera. Sample animated drawing
+    // children while their host transform and camera are still available.
+    if (const auto *drawing=layer.at(local);drawing && needsArtworkSampling(drawing))
+        layer.drawings={sampledDrawing(doc,*drawing,local,row,playhead)};
     layer.stack={};
     layer.binding={};
     layer.skeleton.reset();
@@ -61,6 +66,10 @@ QImage layerTexture(const Document &doc,int row,int local,bool includeReferences
     isolated.symbols=doc.symbols;
     isolated.layers.append(std::move(layer));
     return isolated.stageImage(local,includeReferences);
+}
+
+QImage layerTexture(const Document &doc,int row,int local,bool includeReferences) {
+    return layerTextureAt(doc,row,local,includeReferences,local);
 }
 
 namespace {
@@ -148,7 +157,7 @@ MeshPatch RigPass::apply(int index,Layer &layer,int local,QTransform &output,QSi
     const auto area=QPolygonF(points).boundingRect().intersected(QRectF({},size)).toAlignedRect();
     if (area.isEmpty()) return {};
     for (auto &p : points) p-=area.topLeft();
-    const auto source=layerTexture(doc,index,local,includeReferences);
+    const auto source=layerTextureAt(doc,index,local,includeReferences,frame);
     if (source.isNull()) return {};
     return {area.topLeft(),warpMesh(source,mesh,points,area.size())};
 }

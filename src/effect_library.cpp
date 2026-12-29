@@ -1,4 +1,5 @@
 #include "effect_library.h"
+#include "pen_text.h"
 #include "ui_theme.h"
 #include <QtWidgets>
 #include <algorithm>
@@ -317,6 +318,7 @@ struct EffectLibrary::Panel {
         top->addWidget(heading);top->addStretch();top->addWidget(matches);top->addSpacing(5);
         box->addLayout(top);
         search->setObjectName("fxLibrarySearch");
+        penText(search);
         search->setClearButtonEnabled(true);
         search->setPlaceholderText("Find an effect…");
         search->setAccessibleName("Search effect library");

@@ -15,7 +15,7 @@ def main():
     parser.add_argument("--qt", type=Path, default=os.environ.get("QTDIR"),
                         help="Qt desktop kit root (defaults to QTDIR or CMake discovery)")
     parser.add_argument("--vcpkg", type=Path, default=os.environ.get("VCPKG_ROOT") if os.name == "nt" else None,
-                        help="vcpkg installation with zlib installed")
+                        help="vcpkg installation with zlib and sqlite3 installed")
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build" / "dev")
     parser.add_argument("-j", "--jobs", type=int, default=4)
     parser.add_argument("--samples", action="store_true", help="Also unpack the bundled sample projects")
@@ -28,6 +28,7 @@ def main():
             parser.error(f"{command} is missing. Install CMake 3.22 or newer. See docs/SETUP.md")
     out = args.build_dir.resolve()
     env = os.environ.copy()
+    runtime_paths = []
     configure = ["cmake", "-S", ROOT, "-B", out, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"]
     if os.name == "nt":
         configure += ["-G", "Visual Studio 17 2022", "-A", "x64"]
@@ -36,7 +37,7 @@ def main():
         if not (qt / "lib/cmake/Qt6/Qt6Config.cmake").is_file():
             parser.error(f"Qt6Config.cmake missing under {qt}. Select the desktop kit directory.")
         configure.append(f"-DCMAKE_PREFIX_PATH={qt.as_posix()}")
-        env["PATH"] = str(qt / "bin") + os.pathsep + env["PATH"]
+        runtime_paths.append(str(qt / "bin"))
     if args.vcpkg:
         vcpkg = args.vcpkg.expanduser().resolve()
         toolchain = vcpkg / "scripts/buildsystems/vcpkg.cmake"
@@ -44,14 +45,15 @@ def main():
             parser.error(f"vcpkg toolchain not found at {toolchain}")
         configure.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain.as_posix()}")
         if os.name == "nt":
-            env["PATH"] += os.pathsep + str(vcpkg / "installed/x64-windows/bin")
+            runtime_paths.append(str(vcpkg / "installed/x64-windows/bin"))
+    env["PATH"] = os.pathsep.join([*runtime_paths, env["PATH"]])
 
     subprocess.run(configure, check=True, env=env)
     subprocess.run(["cmake", "--build", out, "--config", "Release", "--target", "Pluto",
                     "--parallel", str(args.jobs)], check=True, env=env)
     if not args.no_test:
         subprocess.run(["ctest", "--test-dir", out, "-C", "Release", "--output-on-failure",
-                        "--no-tests=error", "-R", "^(editor_smoke|drawer_workspace)$"],
+                        "--no-tests=error", "-R", "^(editor_smoke|drawer_workspace|home_workspace)$"],
                        check=True, env=env)
     if args.samples:
         subprocess.run([sys.executable, ROOT / "tools/unpack_samples.py"], check=True)

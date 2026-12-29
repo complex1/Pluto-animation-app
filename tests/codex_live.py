@@ -103,3 +103,7 @@ if __name__ == "__main__":
         finally:
             app.terminate()
             app.wait(timeout=10)
+        subprocess.run([sys.argv[1], "--self-test", "connection"],
+                       env=dict(env, PLUTO_TEST_CONNECTION="1"), check=True, timeout=15)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            assert client.connect_ex(str(home / ".pluto-codex/live.sock")) != 0

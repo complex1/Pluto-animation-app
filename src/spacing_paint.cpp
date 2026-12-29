@@ -32,7 +32,7 @@ void point(QPainter &p,QPointF at,SpacingKind kind,QColor color,bool active,bool
 }
 
 void paintSpacing(QPainter &p,const SpacingGuide &guide,int frame,const QTransform &stage,
-                  int selectedPath,int selectedPoint) {
+                  int selectedPath,int selectedPoint,const QSet<int> &selection) {
     if (!guide.visible || guide.opacity<=0 || guide.paths.isEmpty()) return;
     p.save();
     p.resetTransform();
@@ -60,8 +60,8 @@ void paintSpacing(QPainter &p,const SpacingGuide &guide,int frame,const QTransfo
             const auto &mark=path.points.at(index);
             const auto pos=stage.map(curve.position(mark));
             if (!visible.adjusted(-10,-10,10,10).contains(pos)) continue;
-            const bool active=index==current;
-            const bool selected=selectedPath==i && selectedPoint==index;
+            const bool active=current>=0 && mark.frame==path.points[current].frame;
+            const bool selected=selectedPath==i && (selectedPoint==index || selection.contains(index));
             if (!mark.offset.isNull()) {
                 p.setPen(QPen(guide.color,1,Qt::DashLine));
                 p.drawLine(stage.map(curve.at(mark.distance)),pos);
@@ -69,10 +69,14 @@ void paintSpacing(QPainter &p,const SpacingGuide &guide,int frame,const QTransfo
             const auto color=mark.kind==SpacingKind::Key ? gold :
                              mark.kind==SpacingKind::Breakdown ? lilac : guide.color;
             point(p,pos,mark.kind,color,active,selected);
+            if (selectedPath==i && selection.contains(index)) {
+                p.setPen(QPen(lilac,2));
+                p.setBrush(Qt::NoBrush);
+                p.drawEllipse(pos,11,11);
+            }
             if (!guide.labels || (!focus && !active)) continue;
             auto &list=active || selected ? primary : mark.kind==SpacingKind::Inbetween ? others : poses;
-            if (list.size()<512) list.append({pos,mark.frame,index+1<count ? path.points[index+1].frame-1 :
-                                               path.last,color,active});
+            if (list.size()<512) list.append({pos,mark.frame,spacingHoldEnd(path,index),color,active});
         }
     }
     // Give active and key poses first choice of space. Keep marks usable

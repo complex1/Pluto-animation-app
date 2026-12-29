@@ -1,4 +1,5 @@
 #pragma once
+#include "effect_inspection.h"
 #include "motion_handles.h"
 #include "preview_cache.h"
 #include "onion.h"
@@ -15,7 +16,7 @@
 namespace cel {
 class CanvasInspector;
 
-enum class Tool { Pen, Eraser, Picker, Hand, Fill, Select, Figure };
+enum class Tool { Pen, Eraser, Picker, Hand, Fill, Select, Figure, Smudge };
 enum class FigureStyle { Outline, Fill, Both };
 
 struct Ghosts {
@@ -38,22 +39,38 @@ public:
     bool addRuler(RulerKind kind);
     bool removeRuler();
     void setRulerMode(bool editing);
+    bool navigationHand=false,angleSnapRuler=false;
+    int motionAxis=0;
+    bool motionSnap=false;
     bool editingRulers() const {return rulerMode;}
     int activeRuler() const;
     void selectRuler(int index);
     bool cancelRulerDrag();
+    std::optional<Ruler> rulerPreview;
+    bool freehandOnce=false,symmetryPaused=false;
+    int lensLock=-1;
+    int drawingAxis() const {return guideAxis;}
+    bool freeStroke=false;
+    std::function<void(QPointF)> constraintCue;
+    std::optional<RulerKind> snappedKind() const {
+        if(strokeRuler) return strokeRuler->kind;
+        return {};
+    }
     bool showBones=false,restArtwork=false,bypassEffects=false;
+    int effectDivisor=1;
     // The inspector owns the temporary document. The canvas takes a
     // copy-on-write snapshot so no repaint can outlive the gesture.
     struct EffectView {
         bool active=false,picking=false,draft=false;
         int index=-1,comparison=0; // Result, split, original
+        int property=-1;
+        EffectInspection inspect;
         double split=.5;
         std::optional<Document> preview;
     } fx;
     std::function<void(int,QPointF,bool,int,QPointF)> effectMoved;
     std::function<void(QColor)> effectPicked;
-    std::function<void()> cancelEffect;
+    std::function<void()> cancelEffect,returnToEffect;
     void cancelEffectDrag();
     void endEffects();
 
@@ -75,15 +92,31 @@ public:
     FigureKind figureKind=FigureKind::Rectangle;
     FigureStyle figureStyle=FigureStyle::Outline;
     int figureSides=6;
+    bool figureAngleSnap=false,figureRegular=false;
     bool figureActive() const { return figure.has_value(); }
     bool bendingArc() const { return figure && figure->placingBend; }
     void cancelFigure();
-    bool pressureShape=false,wholePathEraser=false;
+    bool pressureShape=false,wholePathEraser=false,trimEraser=false;
+    std::optional<QPointF> eraseHover;
+    bool restoreVectorCuts(int index);
+    bool vectorRegions=true,mergeRegions=false,recolorConnected=false;
+    bool vectorAllLayers=false;
+    int vectorCloseGap=0;
+    QVector<QLineF> vectorGaps;
+    quint64 vectorGapGeneration=0;
+    bool selectVectorPoints=false;
+    bool previewVectorCut();
+    bool editVectorSelection(QPointF offset,bool remove=false);
+    bool vectorPressure() const;
+    void previewPush(const Stroke &stroke,bool reset);
     int penSize = 16, eraserSize = 35, strength = 100, smoothing = 0;
     double pressureExponent = 1;
     bool linearBlend = false;
     QColor color{"#26243c"},secondary{"#fdf8ed"};
     Brush brush{};
+    // A single pen gesture may override the output without changing the
+    // workspace brush, its saved preset or any later strokes.
+    std::optional<Brush> nextStroke;
     FillOptions fillOptions;
     SelectionOptions selectionOptions;
     WandOptions wandOptions;
@@ -93,7 +126,11 @@ public:
     int polygonCorners() const { return int(polygon.size()); }
     void closePolygon();
     void removeCorner();
-    bool selectingPixels() const { return selecting || polygonActive() || picker.active(); }
+    bool canAdjustOutline() const;
+    bool canRefineWand() const;
+    bool beginSelectionEdit();
+    bool editingSelection() const { return selectionEdit.has_value(); }
+    bool selectingPixels() const { return selecting || polygonActive() || picker.active() || editingSelection(); }
     bool autoKey = true, anchorFirst = true, cameraPreview = false;
     std::function<void(int)> propertySelected;
     void setMotionMode(bool enabled);
@@ -104,20 +141,28 @@ public:
     bool motionMode() const { return motion; }
     // A pinned layer editor can stay visible while the brush owns input.
     bool drawingWithDrawer = false;
-    void cancelMotion();
+    bool cancelMotion();
     bool configureFill();
+    bool canRetryFill() const;
+    bool previewFillRetry(const FillOptions &settings);
+    bool applyFillRetry();
+    bool cancelFillRetry();
+    bool retryingFill() const {return retryOptions.has_value();}
+    QPoint lastFillPoint() const;
+    int previewBackdrop=1; // Checker, white or black. View only.
     std::optional<int> pendingFillThreshold() const {
         if (filling) return previewThreshold;
         return {};
     }
     bool configureSelection();
-    bool canEditPixels(QPointF point) const;
+    bool canEditPixels(QPointF point,bool editingPuppet=false) const;
     const PixelSelection &pixelSelection() const {return selection;}
     bool hasSelection() const { return !selection.mask.isNull(); }
     const QImage &selectionMask() const { return selection.mask; }
     bool hasPixelClipboard() const { return pixelClipboard.has_value(); }
+    const std::optional<PixelClip> &copiedPixels() const {return pixelClipboard;}
     bool history(bool back) { return s.history(back, &selection); }
-    bool commitPixelTransform(Document next, PixelSelection mapped);
+    bool commitPixelTransform(Document next, PixelSelection mapped, std::optional<Selection> destination={});
     bool copyPixels(bool cut = false);
     bool clearSelectedPixels();
     bool pastePixels(bool merge = false);
@@ -158,7 +203,8 @@ public:
     // into the symbol, sampled by the brush or included in an export.
     QImage context;
     QTransform contextToStage;
-    bool showContext=true;
+    bool showContext=true,lightSurround=false,alwaysShade=true;
+    int contextOpacity=34,cameraDarkness=32;
     void resetView();
     void focusArtwork();
     void rotate(int degrees);
@@ -176,15 +222,19 @@ public:
     bool autoFit() const { return !manualScale; }
     bool acceptsNavigation() const;
     bool acceptsExternalEdit() const {
-        return acceptsNavigation() && !editingShape() && !polygonActive() && !activePreview() && !sampleReceiver;
+        return acceptsNavigation() && !editingShape() && !selectingPixels() && !activePreview() && !sampleReceiver;
     }
     QSize navigationSize() const;
     QImage navigatorPreview(QSize pixels) const;
+    QImage framingPreview(QSize box) const;
     void releasePreviews(bool seeking=false);
     qint64 previewBytes() const {return previews.bytes();}
     void updateCursor();
     QTransform sceneTransform() const;
     QTransform artworkTransform() const;
+    QTransform artworkTransform(const Document &doc, Selection destination) const;
+    QVector<QRectF> alignmentTargets() const;
+    std::function<void(int)> motionChildSelected;
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -214,6 +264,7 @@ private:
     };
     std::optional<EffectDrag> effectDrag;
     QVector<QPointF> effectPoints() const;
+    QRectF splitReturnRect() const;
     void effectEvent(bool start,bool stop,bool pen,QPointF point);
     void paintEffectView(QPainter &p,const Document &doc,bool through) const;
     void paintEffectHandles(QPainter &p) const;
@@ -244,7 +295,8 @@ private:
     struct FigureDraft {
         Selection target;
         quint64 revision;
-        bool pen,placingBend=false,pressed=true,constrain=false;
+        bool pen,placingBend=false,pressed=true,constrain=false,bendSet=false;
+        int endpoint=-1;
         QPointF start,end;
         std::optional<QPointF> bend;
         VectorShape shape;
@@ -254,6 +306,8 @@ private:
         QString error;
     };
     std::optional<FigureDraft> figure;
+    QWidget *arcActions=nullptr;
+    void showArcActions();
     QTimer figureTexture;
     bool currentFigure() const;
     void figureEvent(bool start,bool stop,bool pen,QPointF point,Qt::KeyboardModifiers modifiers);
@@ -280,6 +334,7 @@ private:
                       quint64 time,double pressure,double tx=0,double ty=0,std::optional<double> rotation={});
     void endShape(bool apply);
     void shapeKey(int key);
+    bool movingVectors=false;
     bool pendingStroke = false, selecting = false, filling = false;
     PixelSelection selection;
     std::optional<PixelClip> pixelClipboard;
@@ -288,6 +343,35 @@ private:
     QPolygonF polygon;
     QPointF polygonHover;
     PixelSelection wandPreview;
+    // Only the last shape or wand pick can be revised. Rebuild from the mask
+    // before that operation, never from the previous refinement.
+    struct RegionSource {
+        Selection target;
+        quint64 version;
+        qint64 maskKey;
+        SelectionOptions options;
+        WandOptions wand;
+        QPoint seed;
+        QRectF bounds;
+        PixelSelection base;
+    };
+    struct RegionEdit {
+        RegionSource source;
+        PixelSelection preview;
+        QRectF initial;
+        QPointF grab;
+        int handle=-1; // 0..3 corners, 4 moves the outline
+        bool equal=false;
+    };
+    std::optional<RegionSource> lastRegion;
+    std::optional<RegionEdit> selectionEdit;
+    QWidget *polygonBar=nullptr,*regionBar=nullptr;
+    void positionSelectionBar();
+    bool currentRegion() const;
+    void previewRegion();
+    void acceptRegion();
+    void regionGesture(bool start,bool stop,bool pen,QPointF point,Qt::KeyboardModifiers modifiers);
+    void paintRegion(QPainter &) const;
     ColorPicker picker;
     CanvasInspector *inspector=nullptr;
     std::optional<Document> inspectorDraft;
@@ -299,6 +383,19 @@ private:
     QPoint seed;
     int previewThreshold = -1;
     std::optional<Document> fillPreview;
+    struct FillStamp {
+        QString project;
+        int scene;
+        Selection target;
+        quint64 revision,previous;
+        qint64 mask;
+        QPoint seed;
+        QColor paint;
+        bool linear;
+    };
+    std::optional<FillStamp> lastFill;
+    std::optional<FillOptions> retryOptions;
+    QWidget *visiblePickOffer=nullptr;
     QPointF pan, panStart;
     // Logical pixels per stage pixel, held across resizes and rotations.
     std::optional<double> manualScale;
@@ -310,10 +407,12 @@ private:
     void panEvent(bool start, bool stop, bool pen, QPointF point);
     void orient(int rotation, bool horizontal, bool vertical);
     mutable PreviewCache previews;
+    void renderDraft(QPainter &,const Document &,bool through,bool references,int divisor) const;
     void renderScene(QPainter &,const Document &,bool through,bool references) const;
     const Document *activePreview() const;
     Document previewDocument(const Document *preview) const;
     void paintVectorDraft(QPainter &p,const Document &doc) const;
+    int motionChildAt(QPointF screen) const;
     void motionEvent(bool start, bool stop, bool pen, QPointF point, Qt::KeyboardModifiers modifiers);
     void paintGhosts(QPainter &painter, const Document &doc, int row, int direction) const;
     void sample(bool start, bool stop, bool pen, quint64 time, QPointF pt, double pressure,

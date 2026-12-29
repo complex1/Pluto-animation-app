@@ -7,7 +7,7 @@
 class QPainter;
 
 namespace cel {
-enum class RulerKind { Straight, Curve, Ellipse, Parallel, Measure };
+enum class RulerKind { Straight, Curve, Ellipse, Parallel, Measure, Rectangle };
 struct Ruler {
     RulerKind kind=RulerKind::Straight;
     // Absolute stage pixels. Curve control = C. Ellipse center = A, with

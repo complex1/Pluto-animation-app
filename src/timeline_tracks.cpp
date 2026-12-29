@@ -1,4 +1,5 @@
 #include "timeline.h"
+#include "pen_text.h"
 #include "layer_move.h"
 #include "spacing_math.h"
 #include "ui_theme.h"
@@ -14,7 +15,9 @@
 
 namespace cel {
 namespace {
-const QColor accent(ui::accent), muted(ui::muted), ink(ui::text);
+const QColor &accent=ui::accentRole.color;
+const QColor &muted=ui::mutedRole.color;
+const QColor &ink=ui::textRole.color;
 
 int holdEnd(const SpacingPath &path,int index) {
     return index+1<path.points.size() ? path.points.at(index+1).frame-1 : path.last;
@@ -25,6 +28,7 @@ void Timeline::initTrackControls() {
     nameEditor=new QLineEdit(this);
     nameEditor->setObjectName("trackRename");
     nameEditor->setAccessibleName("Timeline layer name");
+    penText(nameEditor);
     nameEditor->setStyleSheet(ui::style("QLineEdit{background:@well;color:@text;border:1px solid @accent;"
                                      "border-radius:4px;padding:1px 4px;font-size:12px;}"));
     nameEditor->hide();
@@ -161,10 +165,13 @@ void Timeline::moveSpacing(QPointF pos) {
     auto &move=track.spacing;
     const auto &path=move.original;
     const int i=move.point;
-    const int lo=i>0 ? path.points.at(i-1).frame+1 : path.first;
+    int first=i;
+    while (first>0 && path.points[first-1].frame==path.points[i].frame) --first;
+    const int lo=first>0 ? path.points.at(first-1).frame+1 : path.first;
     const int hi=holdEnd(path,i);
     const int delta=qRound((pos.x()-track.start.x())/unit());
-    move.preview.points[i].frame=std::clamp(path.points.at(i).frame+delta,lo,hi);
+    for (int j=first;j<=i;++j)
+        move.preview.points[j].frame=std::clamp(path.points.at(i).frame+delta,lo,hi);
 }
 
 void Timeline::releaseSpacing(QPointF pos) {
@@ -337,6 +344,10 @@ bool Timeline::trackPress(QPointF pos,Qt::KeyboardModifiers mods) {
     }
     const int row=labelRow(pos);
     if (motion || row<0 || local.x()<32 || local.x()>=labelWidth-28) return false;
+    if (row==currentRow && local.x()>=labelWidth-58 && timelineClip(doc,row)) {
+        clipMenu(row,currentFrame,mapToGlobal(pos.toPoint()));
+        return true;
+    }
     const auto &l=doc.layers.at(row);
     if (l.stack.group && local.x()<50+std::min(l.stack.depth*9,45)) return false;
     marked.clear();
@@ -381,6 +392,10 @@ bool Timeline::trackMove(QPointF pos) {
     const auto local=pos-origin();
     if (track.handle==Handle::Idle) {
         if (drag.action!=Action::None) return false;
+        if (penSelecting && local.y()>=ruler) {
+            setCursor(local.x()>=labelWidth && local.y()>=trackTop() ? Qt::CrossCursor : Qt::ArrowCursor);
+            return true;
+        }
         if (onDivider(local)) {setCursor(Qt::SplitHCursor);return true;}
         if (onSpacing(local.y())) {
             setCursor(local.x()>=labelWidth && spacingHit(pos.x())>=0 ?
@@ -494,6 +509,8 @@ bool Timeline::trackTip(QPoint pos,QPoint global) {
     } else if (const int row=labelRow(pos);row>=0) {
         const auto &l=doc.layers.at(row);
         if (!motion && local.x()<32) text=l.visible?"Hide layer":"Show layer";
+        else if (!motion && row==currentRow && local.x()>=labelWidth-58 && local.x()<labelWidth-28 && timelineClip(doc,row))
+            text="Clip actions · Split, trim, restore or set exact timing";
         else if (local.x()>=labelWidth-25)
             text=stackLocked(doc.layers,stackParent(doc.layers,row))?"Locked by parent":l.locked?"Unlock layer":"Lock layer";
         else text=l.name+(motion?"\nDouble-click to rename":"\nDrag to reorder · Double-click to rename · Right-click for actions");
@@ -567,6 +584,7 @@ void Timeline::paintSpacing(QPainter &p,int y) const {
     for (int i=start;i<path.points.size();++i) {
         const auto &point=path.points.at(i);
         if (point.frame>last) break;
+        if (i+1<path.points.size() && path.points[i+1].frame==point.frame) continue;
         const int end=holdEnd(path,i);
         const auto color=point.kind==SpacingKind::Key ? ink :
                          point.kind==SpacingKind::Breakdown ? accent : guide.color;
@@ -617,6 +635,12 @@ void Timeline::paintOnionTicks(QPainter &p,int top) const {
             if (side->pinned && !i) {
                 p.drawPolygon(QPolygonF{{x-3.5,y-4},{x+3.5,y-4},{x,y}});
                 p.fillRect(QRectF(x-3.5,y-5,7,1),Qt::white);
+                const auto caption=QString::number(frame+1);
+                const auto span=p.fontMetrics().horizontalAdvance(caption)+8;
+                const double start=side==&onionBefore ? x-span+3 : x-3;
+                QRectF pin(start,top+1,span,ruler-10);
+                p.save();p.setPen(Qt::NoPen);p.setBrush(side->color);p.drawRoundedRect(pin,3,3);
+                p.setPen(side->color.lightness()>143?Qt::black:Qt::white);p.drawText(pin,Qt::AlignCenter,caption);p.restore();
             } else p.drawRoundedRect(QRectF(x-3,y-3,6,3),1.5,1.5);
         }
     }

@@ -18,18 +18,29 @@ QString ffmpegPath() {
     return path;
 }
 
-QByteArray waveHeader(qsizetype pcmBytes) {
+QByteArray waveHeader(qsizetype pcmBytes,int channels) {
+    if ((channels!=1 && channels!=2) || pcmBytes<0 || pcmBytes%(2*channels) || pcmBytes>0xffffffffLL-36) return {};
     QByteArray header;
     QDataStream stream(&header, QIODevice::WriteOnly);
     stream.setByteOrder(QDataStream::LittleEndian);
     stream.writeRawData("RIFF", 4);
     stream << quint32(36 + pcmBytes);
     stream.writeRawData("WAVEfmt ", 8);
-    stream << quint32(16) << quint16(1) << quint16(1) << quint32(SampleRate)
-           << quint32(2 * SampleRate) << quint16(2) << quint16(16);
+    stream << quint32(16) << quint16(1) << quint16(channels) << quint32(SampleRate)
+           << quint32(2 * channels * SampleRate) << quint16(2 * channels) << quint16(16);
     stream.writeRawData("data", 4);
     stream << quint32(pcmBytes);
     return header;
+}
+
+void reversePcm(QByteArray &pcm,int channels) {
+    if (channels!=1 && channels!=2) return;
+    const int stride=channels*2;
+    if (pcm.size()%stride) return;
+    // Reverse sample frames as a unit, preserving channel order and endianness.
+    auto *data=pcm.data();
+    for (qsizetype a=0,b=pcm.size()-stride;a<b;a+=stride,b-=stride)
+        std::swap_ranges(data+a,data+a+stride,data+b);
 }
 
 double AudioClip::gainAt(int index) const {
@@ -43,16 +54,17 @@ double AudioClip::gainAt(int index) const {
 }
 
 namespace {
-void sumClips(const Scene &scene,qint64 base,int size,double *block) {
+void sumClips(const Scene &scene,qint64 base,int size,double *block,int channels) {
     for (const auto &clip : scene.audio) {
         if (clip.muted || clip.start<0 || clip.start>=base+size || clip.start+clip.count<=base || clip.offset<0 ||
-            clip.count<=0 || clip.count>clip.pcm.size()/2-clip.offset) continue;
+            clip.count<=0 || clip.count>clip.samples()-clip.offset) continue;
         const auto first=std::max(base,clip.start);
         const int index=clip.offset+int(first-clip.start);
         const int stop=clip.offset+int(std::min<qint64>(clip.count,base+size-clip.start));
         if (index>=stop) continue;
-        const auto *source=clip.pcm.constData()+2*index;
-        auto *out=block+(first-base);
+        const int stride=2*clip.channels;
+        const auto *source=clip.pcm.constData()+stride*index;
+        auto *out=block+(first-base)*channels;
         // A straight line in dB is a geometric ramp in amplitude. Restart
         // at exact key positions, including on seeks into a trimmed clip.
         for (int at=index;at<stop;) {
@@ -61,8 +73,15 @@ void sumClips(const Scene &scene,qint64 base,int size,double *block) {
             const double db=clip.gainAt(at);
             double gain=std::pow(10.,db/20.);
             const double ratio=std::pow(10.,(clip.gainAt(end)-db)/(20.*(end-at)));
-            for (;at<end;++at,source+=2,gain*=ratio)
-                *out++ += gain*qFromLittleEndian<qint16>(source);
+            for (;at<end;++at,source+=stride,gain*=ratio) {
+                const double left=qFromLittleEndian<qint16>(source);
+                const double right=clip.channels==1 ? left : qFromLittleEndian<qint16>(source+2);
+                if (channels==1) *out+++=gain*(left+right)*.5;
+                else {
+                    *out+++=gain*left;
+                    *out+++=gain*right;
+                }
+            }
         }
     }
 }
@@ -70,13 +89,14 @@ void sumClips(const Scene &scene,qint64 base,int size,double *block) {
 // Resolve the audible subset of the symbol graph once per request. Cache
 // identical submixes for repeated placements within each small output block.
 struct Mixer {
-    struct Link { int row; const Symbol *symbol; };
+    struct Link { int row; const Symbol *symbol; const Instance *instance; int start,end; };
     QHash<const Scene *,QVector<Link>> routes;
     QHash<QString,const Symbol *> library;
     using Key=std::tuple<const Scene *,qint64,int>;
     std::map<Key,QVector<double>> scratch;
     bool references;
-    Mixer(const QVector<Symbol> &symbols,bool refs):references(refs) {
+    int channels;
+    Mixer(const QVector<Symbol> &symbols,bool refs,int output=1):references(refs),channels(output) {
         for (const auto &symbol : symbols) library.insert(symbol.id,&symbol);
     }
     bool resolve(const Scene &scene) {
@@ -85,14 +105,24 @@ struct Mixer {
         QVector<Link> rows;
         for (int i=0;i<scene.layers.size();++i) {
             const auto &row=scene.layers[i];
-            if (row.instance.source.isEmpty() || row.instance.mode==Playback::Freeze ||
-                !stackVisible(scene.layers,i)) continue;
+            if (!stackVisible(scene.layers,i)) continue;
             bool muted=false;
             for (int r=i;r>=0;r=stackParent(scene.layers,r))
                 muted |= scene.layers[r].audioMuted || (!references && scene.layers[r].referenceOnly);
-            const auto *symbol=library.value(row.instance.source);
-            if (!muted && symbol && symbol->fps>0 && symbol->scene.length>0 && resolve(symbol->scene))
-                rows.append({i,symbol});
+            if (muted) continue;
+            auto link=[&](const Instance &ref,int start,int end) {
+                if (ref.source.isEmpty() || ref.mode==Playback::Freeze) return;
+                const auto *symbol=library.value(ref.source);
+                if (symbol && symbol->fps>0 && symbol->scene.length>0 && resolve(symbol->scene))
+                    rows.append({i,symbol,&ref,start,end});
+            };
+            link(row.instance,0,MaxFrames);
+            for (const auto &drawing:row.drawings)
+                for (int a=0;a<drawing.artwork.size();++a) {
+                    const auto &ref=drawing.artwork[a].instance;
+                    if (!ref.source.isEmpty() && stackVisible(drawing.artwork,a))
+                        link(ref,drawing.begin,drawing.end);
+                }
         }
         routes[&scene]=rows;
         return !rows.isEmpty() || !scene.audio.isEmpty();
@@ -101,23 +131,29 @@ struct Mixer {
         if (depth>MaxSymbols) return;
         count=int(std::min<qint64>(count,frameSample(scene.length,fps)-base));
         if (count<=0) return;
-        sumClips(scene,base,count,out);
+        sumClips(scene,base,count,out,channels);
         const auto &links=routes.constFind(&scene).value();
         if (links.isEmpty()) return;
         for (int offset=0;offset<count;) {
             const qint64 now=base+offset;
             const int frame=int(((now+1)*fps-1)/SampleRate);
             const int n=std::min(count-offset,int(frameSample(frame+1,fps)-now));
-            for (const auto &[row,source] : links) {
-                const auto &ins=scene.layers[row].instance;
+            for (const auto &[row,source,placement,start,endFrame] : links) {
+                const auto &ins=*placement;
                 const int local=layerFrame(scene,row,frame,true);
+                if (local<start || local>=endFrame) continue;
                 const int rate=source->fps, length=source->scene.length;
                 // Frozen poses, custom Time cues and non-real-time frame
                 // matching have no continuous source sound clock.
                 if (local<ins.first() || local>=ins.outFrame || (ins.matchFrames && rate!=fps) ||
                     (!ins.time.isEmpty() && ins.time.firstKey()<=local)) continue;
+                // A clip can start before frame zero after dragging a
+                // trimmed tail left. Round its origin down on both sides
+                // of zero, as integer division alone truncates toward zero.
+                const auto origin=ins.origin();
+                const qint64 startSample=origin<0 ? -(qint64(-origin)*SampleRate+fps-1)/fps : frameSample(origin,fps);
                 const qint64 pos=now-frameSample(frame,fps)+frameSample(local,fps)
-                               -frameSample(ins.start,fps)+frameSample(ins.offset,rate);
+                               -startSample+frameSample(ins.offset,rate);
                 const int period=ins.mode==Playback::PingPong && length>1 ? 2*length-2 : length;
                 const bool loop=ins.mode==Playback::Loop || (ins.mode==Playback::PingPong && length>1);
                 for (int i=0;i<n;) {
@@ -139,14 +175,14 @@ struct Mixer {
                     // into the caller, preserving unclipped addition.
                     const Key key{&source->scene,sample,take};
                     auto it=scratch.find(key);
-                    if (it==scratch.end() && scratch.size()>=512) {
-                        sum(source->scene,rate,sample,take,out+offset+i,depth+1);
+                    if (it==scratch.end() && scratch.size()>=512U/unsigned(channels)) {
+                        sum(source->scene,rate,sample,take,out+(offset+i)*channels,depth+1);
                     } else {
                         if (it==scratch.end()) {
-                            it=scratch.try_emplace(key,take,0.).first;
+                            it=scratch.try_emplace(key,take*channels,0.).first;
                             sum(source->scene,rate,sample,take,it->second.data(),depth+1);
                         }
-                        for (int j=0;j<take;++j) out[offset+i+j]+=it->second[j];
+                        for (int j=0;j<take*channels;++j) out[(offset+i)*channels+j]+=it->second[j];
                     }
                     i+=take;
                 }
@@ -162,20 +198,22 @@ bool sceneHasSound(const Scene &scene,const QVector<Symbol> &symbols,bool refere
 }
 
 QByteArray mixSceneRange(const Scene &scene,const QVector<Symbol> &symbols,int fps,
-                         qint64 first,qint64 count,bool references) {
+                         qint64 first,qint64 count,bool references,int channels) {
+    if (channels!=1 && channels!=2) return {};
     if (fps<1 || fps>SampleRate || scene.length<=0 || first<0 || count<=0 || count>MaxClipSamples) return {};
-    QByteArray output(count*2,'\0');
+    QByteArray output(count*2*channels,'\0');
     const auto samples=std::min(count,frameSample(scene.length,fps)-first);
-    Mixer mixer(symbols,references);
+    Mixer mixer(symbols,references,channels);
     if (samples<=0 || !mixer.resolve(scene)) return output;
-    std::array<double,4096> block;
-    for (qint64 base=first;base<first+samples;base+=block.size()) {
-        const int size=int(std::min<qint64>(block.size(),first+samples-base));
-        std::fill_n(block.begin(),size,0.);
+    constexpr int chunk=4096;
+    std::array<double,2*chunk> block;
+    for (qint64 base=first;base<first+samples;base+=chunk) {
+        const int size=int(std::min<qint64>(chunk,first+samples-base));
+        std::fill_n(block.begin(),size*channels,0.);
         mixer.scratch.clear();
         mixer.sum(scene,fps,base,size,block.data());
-        auto *dest=output.data()+2*(base-first);
-        for (int i=0;i<size;++i)
+        auto *dest=output.data()+2*channels*(base-first);
+        for (int i=0;i<size*channels;++i)
             qToLittleEndian<qint16>(qRound(std::clamp(block[i],-32768.,32767.)),dest+2*i);
     }
     return output;

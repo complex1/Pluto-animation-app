@@ -1,4 +1,5 @@
 #include "figure_panel.h"
+#include "pen_value.h"
 #include "ui_theme.h"
 #include <QtWidgets>
 
@@ -37,12 +38,12 @@ QIcon icon(std::optional<FigureKind> kind={}) {
 
 QString hintFor(FigureKind kind) {
     switch (kind) {
-    case FigureKind::Arc:return "Drag a line, then click to bend";
-    case FigureKind::Line:return "Shift snaps to 45°";
+    case FigureKind::Arc:return "Set bend, then Apply";
+    case FigureKind::Line:return "Constrain to 45° steps";
     case FigureKind::Ellipse:return "Shift draws a circle";
     case FigureKind::Rectangle:return "Shift draws a square";
-    case FigureKind::Triangle:return "Shift draws an equilateral triangle";
-    case FigureKind::Polygon:return "Shift draws a regular polygon";
+    case FigureKind::Triangle:return "Regular draws an equilateral triangle";
+    case FigureKind::Polygon:return "Regular keeps all sides equal";
     default:return "Drag from corner to corner";
     }
 }
@@ -68,7 +69,7 @@ FigurePanel::FigurePanel(Canvas &c) : canvas(c) {
         b->setIcon(icon(k));
         b->setIconSize({21,21});
         b->setCheckable(true);
-        b->setFixedHeight(29);
+        b->setFixedHeight(36);
         b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
         b->setStyleSheet(ui::style("QPushButton{padding:0;border:1px solid transparent;background:@bar;border-radius:5px;}"
                                   "QPushButton:hover{background:@hover;}"
@@ -89,9 +90,22 @@ FigurePanel::FigurePanel(Canvas &c) : canvas(c) {
     sides->setSuffix(" sides");
     sides->setKeyboardTracking(false);
     sides->setAccessibleName("Polygon sides");
-    sides->setToolTip("Polygon sides   ·   Shift keeps the polygon regular");
-    sides->setFixedHeight(27);
+    sides->setToolTip("Tap to enter the number of sides");
+    sides->setFixedHeight(38);
+    penValue(sides);
     row->addWidget(sides);
+    constraint=new QPushButton;
+    constraint->setObjectName("figureConstraint");
+    constraint->setStyleSheet("QPushButton{padding:2px 5px;}");
+    constraint->setCheckable(true);
+    constraint->setMinimumHeight(36);
+    constraint->setFocusPolicy(Qt::NoFocus);
+    row->addWidget(constraint);
+    connect(constraint,&QPushButton::clicked,this,[this](bool checked){
+        if (canvas.figureKind==FigureKind::Line || canvas.figureKind==FigureKind::Arc)
+            canvas.figureAngleSnap=checked;
+        else canvas.figureRegular=checked;
+    });
     hint=new QLabel;
     hint->setStyleSheet(ui::style("color:@muted;font-size:11px;"));
     hint->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
@@ -101,7 +115,7 @@ FigurePanel::FigurePanel(Canvas &c) : canvas(c) {
     style->setObjectName("figureStyle");
     style->setAccessibleName("Shape paint");
     style->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
-    style->setFixedHeight(27);
+    style->setFixedHeight(36);
     style->setStyleSheet("QComboBox{padding:3px 6px;}");
     style->addItems({"Outline","Fill","Fill + outline"});
     style->setToolTip("Outline or fill uses the primary color. Fill + outline uses the secondary color inside.");
@@ -124,8 +138,13 @@ void FigurePanel::sync() {
     name->setVisible(kind!=FigureKind::Polygon);
     name->setText(figureName(kind));
     name->setToolTip(hintFor(kind));
+    const bool line=kind==FigureKind::Line || kind==FigureKind::Arc;
+    constraint->setVisible(line || kind==FigureKind::Polygon || kind==FigureKind::Triangle);
+    constraint->setText(line ? "Snap 45°" : "Regular");
+    constraint->setAccessibleName(line ? "Snap to 45 degree angles" : "Regular polygon");
+    constraint->setChecked(line ? canvas.figureAngleSnap : canvas.figureRegular);
     hint->setText(hintFor(kind));
-    hint->setVisible(!closedFigure(kind));
+    hint->setVisible(kind==FigureKind::Arc);
     style->setVisible(closedFigure(kind));
     style->setCurrentIndex(int(canvas.figureStyle));
 }
@@ -135,14 +154,12 @@ void FigurePanel::choose(FigureKind kind) {
     sync();
     if (selected) selected();
 }
-void FigurePanel::showMenu(QPoint global) {
-    QMenu menu;
+void FigurePanel::addChoices(QMenu &menu) {
     for (auto k:kinds) {
         auto *action=menu.addAction(icon(k),figureName(k));
         action->setCheckable(true);
         action->setChecked(canvas.figureKind==k);
         connect(action,&QAction::triggered,this,[this,k]{choose(k);});
     }
-    menu.exec(global);
 }
 }

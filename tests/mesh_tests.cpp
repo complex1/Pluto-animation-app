@@ -22,6 +22,27 @@ QImage artwork(QSize size) {
     p.drawEllipse(27,39,18,12);
     return source;
 }
+void regeneration() {
+    auto mesh=gridMesh({0,0,100,100},2,2);
+    mesh.offsets[4]={{0,{{0,0},Ease::Custom,{.21,.4,.7,1.2,true}}},{15,{{16,8}}}};
+    CHECK(validMesh(mesh));
+    const auto dense=regenerateMesh(mesh,{0,0,100,100},4,4);
+    CHECK(dense && dense->offsets.value(12)==mesh.offsets.value(4));
+    CHECK(dense->offsets.value(11).first().curve==mesh.offsets.value(4).first().curve);
+    for (int frame:{0,6,15}) {
+        const auto delta=pointAt(mesh.offsets.value(4),frame);
+        CHECK(QLineF(meshPose(*dense,frame).at(11),QPointF(25,50)+delta*.5).length()<1.e-6);
+    }
+    const auto sparse=regenerateMesh(mesh,{0,0,100,100},1,1);
+    CHECK(sparse && sparse->vertices.size()==5 && sparse->triangles.size()==4);
+    CHECK(sparse->offsets.value(4)==mesh.offsets.value(4));
+    mesh.vertices[4]={55,48};
+    const auto shifted=regenerateMesh(mesh,{0,0,100,100},3,3);
+    CHECK(shifted && shifted->vertices.last()==mesh.vertices.at(4));
+    CHECK(shifted->offsets.value(16)==mesh.offsets.value(4));
+    CHECK(decodeMesh(encodeMesh(*shifted))==shifted);
+    CHECK(!regenerateMesh(mesh,{0,0,100,100},63,63));
+}
 void raster() {
     const QSize size(192,144);
     auto source=artwork(size);
@@ -280,7 +301,7 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     app.setStyle(QStyleFactory::create("Fusion"));
     try {
-        raster();data();compositing();dialog();
+        regeneration();raster();data();compositing();dialog();
         std::cout<<"Mesh topology, warp, sampling, pose, schema, editing and history passed\n";
         return 0;
     } catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}

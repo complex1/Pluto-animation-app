@@ -108,6 +108,12 @@ struct View {
 };
 
 void passThrough() {
+    {
+        View v;
+        v.editing=true;v.sync();
+        v.drag({272,276},{302,276});
+        CHECK(v.commits==1 && v.image().opacity==50 && v.image().center==QPointF(.5,.5));
+    }
     View v;
     CHECK(v.layer.testAttribute(Qt::WA_TransparentForMouseEvents) && !v.layer.isWindow());
     CHECK(v.pixel(50,50)==Qt::white);
@@ -124,10 +130,11 @@ void passThrough() {
     CHECK(v.canvas.presses==3 && v.canvas.moves==5 && v.canvas.releases==3);
     v.pen({360,240},{300,200});
     CHECK(v.image().center==QPointF(.5,.5) && v.commits==2);
-    v.image().locked=true;v.sync();
+    v.pen({224,276},{224,276});
+    CHECK(v.image().locked && v.commits==3);
     v.drag({300,200},{400,200});
     v.wheel({300,200},1);
-    CHECK(v.commits==2 && v.canvas.presses==4 && v.canvas.wheels==2);
+    CHECK(v.commits==3 && v.canvas.presses==4 && v.canvas.wheels==2);
     v.editing=false;v.sync();
     v.drag({300,150},{360,190});
     CHECK(v.canvas.presses==5 && v.canvas.releases==5);

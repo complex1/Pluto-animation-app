@@ -1,4 +1,8 @@
 #include "timeline.h"
+#include "frame_rate.h"
+#include <QBuffer>
+#include <QContextMenuEvent>
+#include <QTemporaryDir>
 #include "ui_theme.h"
 #include <QApplication>
 #include <QMenu>
@@ -283,6 +287,90 @@ void animatedRipple() {
     for (int f=11; f<=13; ++f) check(scene.image(f)==before.image(f),"A split disturbed the linear move");
 }
 
+void puppetTiming() {
+    auto doc=blank(2);
+    const int id=add(doc,0,2,8);
+    PuppetPinTrack pin{{8,6},{8,{}},{6,{}},{}};
+    pin.rotation.keys={{2,{0,Ease::EaseIn}},{5,{30}},{7,{50}}};
+    auto &drawing=doc.layers[0].drawings[0];
+    drawing.artwork[0].puppet.emplace().pins.append(pin);
+    doc.layers[0].motion.tracks[Opacity].keys[2]={48};
+    const auto baseline=doc.layers[0].motion;
+    auto frames=[](const Document &scene,int row,int frame) {
+        const auto *d=scene.layers[row].at(frame);
+        return d && d->artwork[0].puppet ? puppetFrames(*d->artwork[0].puppet) : QVector<int>{};
+    };
+    const auto copy=retime(doc,{id},{E::Duplicate});
+    check(copy.next && frames(*copy.next,0,2)==QVector<int>{2,5,7} &&
+          frames(*copy.next,0,8)==QVector<int>{8,11,13} && copy.next->layers[0].motion==baseline,
+          "Drawing copy moved the original Puppet or the layer's independent motion");
+    const auto paste=retime(doc,{},{E::Paste,10,1},DrawingBlock::capture(doc,{id}));
+    check(paste.next && frames(*paste.next,1,10)==QVector<int>{10,13,15} &&
+          paste.next->layers[1].at(10)->artwork[0].puppet->pins[0].rotation.keys.value(10).ease==Ease::EaseIn,
+          "Pasted pins lost their relative times or easing");
+    const auto stretch=retime(doc,{id},{E::Stretch,5});
+    check(stretch.next && frames(*stretch.next,0,2)==QVector<int>{2,8,12} &&
+          !retime(doc,{id},{E::Stretch,-5}).next,"Puppet stretch lost endpoints or overwrote keys");
+    const auto ripple=retime(doc,{},{E::Insert,5,0,true});
+    check(ripple.next && frames(*ripple.next,0,2)==QVector<int>{2,5,7} &&
+          frames(*ripple.next,0,6)==QVector<int>{3,6,8},"Magnetic split shifted the wrong pins");
+    Session session;
+    session.project.doc=doc;
+    session.select({0,2});
+    check(session.edit(ExposureEdit::Clear) && !session.artwork()->puppet &&
+          session.history(true) && session.artwork()->puppet,"Clear or Undo lost Puppet state");
+}
+
+void mixedTiming() {
+    auto doc=blank();
+    auto source=Document::create(false,doc.size,doc.fps,"Blink",6);
+    doc.symbols.append({"face",source,doc.size,doc.fps});
+    auto pose=doc.blankDrawing(2,8);
+    const int id=pose.id;
+    pose.artwork.resize(3);
+    for (auto &part:pose.artwork) part.pixels.size=doc.size;
+    auto &group=pose.artwork[0];
+    group.stack.group=true;
+    group.motion.tracks[PositionX].keys={{2,{0}},{7,{4}}};
+    auto &label=pose.artwork[1];
+    label.stack.depth=1;
+    label.title.emplace().text="A";
+    label.title->size=7;
+    label.title->box={1,1,12,10};
+    label.title->trimStart.keys={{3,{0}},{7,{20}}};
+    label.reveal={2,6};
+    auto &clip=pose.artwork[2].instance;
+    clip.source="face";
+    clip.start=2;
+    check(placeTime(clip,{"Blink",0,3,false},3,doc.fps,doc.fps),"Symbol action fixture");
+    doc.layers.first().drawings={pose};
+    check(doc.valid(),"Mixed timing fixture");
+    const auto copy=retime(doc,{id},{E::Duplicate});
+    check(copy.next.has_value(),"Cannot duplicate mixed drawing");
+    const auto &parts=copy.next->layers.first().drawings.last().artwork;
+    check(parts[0].motion.tracks[PositionX].keys.contains(13) && parts[1].title->trimStart.keys.contains(9) &&
+          parts[1].reveal.start==8 && parts[2].instance.start==8 && parts[2].instance.time.value(11).endpoint,
+          "Mixed drawing keys did not follow the copy");
+    const auto stretch=retime(doc,{id},{E::Stretch,5});
+    check(stretch.next.has_value(),"Cannot stretch mixed drawing");
+    const auto &extended=stretch.next->layers.first().drawings.first().artwork;
+    check(extended[1].reveal.duration==11 && extended[2].instance.time.value(8).endpoint,
+          "Mixed drawing lost reveal or symbol timing");
+    const auto separated=retime(doc,{id},{E::Separate});
+    check(separated.next && separated.next->layers[1].motion==group.motion &&
+          separated.next->layers[2].at(2)->artwork[0].title==label.title &&
+          separated.next->layers[3].at(2)->artwork[0].instance==clip &&
+          !separated.next->layers[3].at(8),"Separate lost typed content, exposure boundaries or group motion");
+    const auto cleared=retime(doc,{id},{E::Clear});
+    check(cleared.next && !cleared.next->layers.first().at(2)->artwork[1].special() &&
+          !cleared.next->layers.first().at(2)->artwork[2].special(),"Clear left typed sources");
+    Session session;
+    session.project.doc=doc;
+    session.select({0,2,1});
+    check(session.edit(ExposureEdit::Clear) && !session.artwork()->special() &&
+          session.history(true) && session.artwork()->title.has_value(),"Single child clear or Undo failed");
+}
+
 void groups() {
     auto doc = blank(2);
     const int pose = add(doc, 0, 1, 6, Qt::green);
@@ -318,6 +406,205 @@ void groups() {
           "Collapsed descendants stayed editable");
 }
 
+void textClips() {
+    Session session;
+    auto &doc=session.project.doc;
+    doc=blank();
+    doc.size={96,48};
+    auto &layer=doc.layers.first();
+    auto &title=layer.title.emplace();
+    title.text="Pluto";
+    title.size=18;
+    title.fill=Qt::red;
+    title.box={2,2,92,42};
+    layer.reveal.start=2;
+    layer.motion.tracks[Opacity].keys={{2,{70}},{9,{100}}};
+    check(doc.valid(),"Invalid title fixture");
+    const auto visible=doc.stageImage(4),blankFrame=doc.stageImage(0);
+    check(visible!=blankFrame,"Title did not render");
+    Timeline panel(doc);
+    panel.resize(156+Frames*20+12,160);
+    panel.select=[&](int row,int frame) {
+        session.select({row,frame});
+        panel.sync(row,frame);
+    };
+    panel.commit=[&](Document next,int row,int frame) {
+        check(session.commit(std::move(next),{row,frame}),"Invalid title gesture");
+        panel.sync(row,frame);
+    };
+    panel.select(0,0);
+    auto mouse=[&](QEvent::Type type,int x) {
+        const QPointF p(156+x,43);
+        QMouseEvent event(type,p,p,p,type==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&panel,&event);
+    };
+    auto gesture=[&](int x,int delta) {
+        mouse(QEvent::MouseButtonPress,x);
+        mouse(QEvent::MouseMove,x+20*delta);
+        check(!panel.grab().isNull(),"Clip preview failed");
+        mouse(QEvent::MouseButtonRelease,x+20*delta);
+    };
+    gesture(Frames*20-4,10-Frames);
+    check(doc.layers.first().clip==ClipSpan{2,10} && session.before.size()==1 &&
+        doc.stageImage(9)!=blankFrame && doc.stageImage(10)==blankFrame,"Right trim did not hide the title");
+    gesture(2*20+4,-1);
+    check(doc.layers.first().clip==ClipSpan{1,10} && doc.stageImage(1)!=blankFrame,"Left trim did not extend the title");
+    gesture(4*20+10,3);
+    check(doc.layers.first().clip==ClipSpan{4,13} && doc.stageImage(7)==visible &&
+        doc.layers.first().motion.tracks[Opacity].keys.contains(5),"Title drag lost opacity timing");
+    panel.select(0,8);
+    // The context menu keeps the playhead in place while offering an
+    // independent split at the pointer. End trims include the shown frame.
+    const QPoint here(166+20*9,43);
+    QContextMenuEvent menuEvent(QContextMenuEvent::Mouse,here,here);
+    QApplication::sendEvent(&panel,&menuEvent);
+    auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    check(menu && session.target.frame==8,"Right-click moved the playhead");
+    auto command=[&](QString name) -> QAction * {
+        for (auto *action:menu->actions()) if (action->text()==name) return action;
+        return nullptr;
+    };
+    check(command("Split at frame 10") && command("Trim end to playhead") &&
+        command("Set duration…"),"Title menu lacks clip controls");
+    command("Trim end to playhead")->trigger();
+    menu->close();
+    check(doc.layers[0].clip==ClipSpan{4,9},"Context end trim excluded the current frame");
+    check(session.history(true),"Could not undo context trim");
+    panel.select(0,8);
+    panel.splitClip();
+    check(doc.layers.size()==2 && doc.layers[0].clip==ClipSpan{4,8} && doc.layers[1].clip==ClipSpan{8,13} &&
+        doc.layers[0].id!=doc.layers[1].id && doc.layers[0].title==doc.layers[1].title &&
+        doc.stageImage(7)==visible && doc.stageImage(8)!=blankFrame && doc.stageImage(13)==blankFrame,
+        "Split title lost content or visibility");
+    check(session.history(true) && doc.layers.size()==1 && doc.layers.first().clip==ClipSpan{4,13} &&
+        session.history(false) && doc.layers.size()==2,"Text split undo/redo");
+    panel.select(1,8);
+    check(!clipSplitWarning(doc,1,8).isEmpty() && clipSplitWarning(doc,1,9).isEmpty(),"Split warning");
+    panel.requestNumber=[](QString,int value,int,int,auto accept){accept(value-1);};
+    panel.setClipField(true);
+    check(doc.layers[1].clip==ClipSpan{8,12} && session.history(true),"Exact duration failed");
+    doc.layers[1].locked=true;
+    check(!retimeClip(doc,1,ClipEdit::Move,13).next,"Moved a locked title");
+    QString message;
+    auto faster=changeFrameRate(doc,doc.fps*2,true,message);
+    check(faster && faster->layers.at(1).clip==ClipSpan{16,26},"Rate change did not preserve title duration");
+    QTemporaryDir tmp;
+    check(tmp.isValid() && save(tmp.path(),session.project,message),"Could not save clip visibility");
+    auto restored=load(tmp.path(),message);
+    check(restored && restored->doc.layers.at(1).clip==ClipSpan{8,13} &&
+        restored->doc.stageImage(13)==blankFrame,"Restored text lost its out point");
+}
+
+void videoClips() {
+    auto source=blank();
+    source.length=8;
+    source.fps=10;
+    auto &video=source.layers[0].video.emplace();
+    video.size=source.size;
+    for (int i=0;i<source.length;++i) {
+        QImage image(source.size,QImage::Format_ARGB32_Premultiplied);
+        image.fill(QColor(i*30,255-i*20,100));
+        QByteArray data;
+        QBuffer buffer(&data);
+        check(buffer.open(QIODevice::WriteOnly) && image.save(&buffer,"PNG"),"Could not encode video fixture");
+        video.frames.append(data);
+    }
+    auto raw=retimeClip(source,0,ClipEdit::LeftEdge,3);
+    check(raw.next && raw.next->valid() && raw.next->image(4)==source.image(4) &&
+         raw.next->image(2)!=source.image(2),"Raw video trimmed destructively");
+    auto moved=retimeClip(*raw.next,0,ClipEdit::Move,0);
+    check(moved.next && moved.next->image(0)==source.image(3) &&
+        !retimeClip(*moved.next,0,ClipEdit::RightEdge,6).next,"Raw clip ignored source offset or limits");
+    auto doc=blank();
+    doc.fps=24;
+    const int n=int(frameSample(source.length,source.fps));
+    QByteArray pcm(n*2,0);
+    for (int i=0;i<n;++i) pcm[2*i]=char(i%119+1);
+    source.audio.append({"Sound",pcm,0,0,n});
+    doc.symbols.append({"movie",source,source.size,source.fps});
+    doc.symbols.first().video=true;
+    doc.layers.first().instance={"movie",3,0,Playback::Once};
+    check(doc.valid() && timelineClip(doc,0)->span==ClipSpan{3,23},"Invalid mixed-rate movie fixture");
+    Session session;
+    session.project.doc=doc;
+    Timeline panel(session.project.doc);
+    panel.resize(156+Frames*20+12,180);
+    panel.select=[&](int row,int frame) {
+        session.select({row,frame});
+        panel.sync(row,frame);
+    };
+    panel.commit=[&](Document next,int row,int frame) {
+        check(session.commit(std::move(next),{row,frame}),"Video drag was invalid");
+        panel.sync(row,frame);
+    };
+    panel.select(0,4);
+    // The linked soundtrack has its own display lane above the placement.
+    auto drag=[&](int first,int last) {
+        const auto send=[&](QEvent::Type type,int x) {
+            const QPointF p(156+x,43+36);
+            QMouseEvent event(type,p,p,p,type==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                              type==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(&panel,&event);
+        };
+        send(QEvent::MouseButtonPress,first);
+        send(QEvent::MouseMove,last);
+        send(QEvent::MouseButtonRelease,last);
+    };
+    drag(23*20-3,17*20-3);
+    drag(3*20+3,5*20+3);
+    drag(8*20+10,10*20+10);
+    check(session.before.size()==3 && timelineClip(session.project.doc,0)->span==ClipSpan{7,19,2} &&
+        session.project.doc.image(7)==doc.image(5) && session.project.doc.image(19)!=doc.image(17),
+        "Linked video was routed to Time cues instead of clip gestures");
+    drag(-44,-44);
+    auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    check(menu && menu->objectName()=="timelineClipActions","Selected video has no pen menu");
+    for (auto *action:menu->actions()) if (action->text()=="Restore source length") action->trigger();
+    menu->close();
+    check(session.before.size()==4 && timelineClip(session.project.doc,0)->span==ClipSpan{5,25} &&
+          session.project.doc.image(7)==doc.image(5),"Restoring video changed its source phase or split Undo");
+    auto cut=retimeClip(doc,0,ClipEdit::Split,8);
+    check(cut.next && cut.next->valid() && cut.next->mix(doc.fps)==doc.mix(doc.fps),"Split reset audio phase");
+    for (int frame=0;frame<24;++frame)
+        check(cut.next->stageImage(frame)==doc.stageImage(frame),"Split changed a picture");
+    auto trim=retimeClip(doc,0,ClipEdit::LeftEdge,8);
+    check(trim.next && trim.next->image(7)!=doc.image(7) && trim.next->image(8)==doc.image(8),
+        "Left trim restarted movie");
+    auto clip=retimeClip(*trim.next,0,ClipEdit::Move,0);
+    check(clip.next && clip.next->valid() && clip.next->mixRange(doc.fps,0,100)==
+        doc.mixRange(doc.fps,frameSample(8,doc.fps),100),"Dragging past source zero shifted movie audio");
+    for (int f=0;f<15;++f) check(clip.next->image(f)==doc.image(f+8),"Movie drag lost fractional phase");
+    Project project{*clip.next,{},0};
+    QTemporaryDir tmp;
+    QString message;
+    check(tmp.isValid() && save(tmp.path(),project,message),"Could not save a trimmed mixed-rate video");
+    auto restored=load(tmp.path(),message);
+    check(restored && restored->doc.mix(doc.fps)==clip.next->mix(doc.fps) &&
+        restored->doc.layers.first().instance==clip.next->layers.first().instance,"Mixed-rate placement drift after save");
+}
+
+void holdShortcuts() {
+    Session s;
+    auto &doc=s.project.doc;
+    doc=blank();
+    const int pose=add(doc,0,1,2),next=add(doc,0,4,5);
+    Timeline timeline(doc);
+    timeline.sync(0,1);
+    QString message;
+    timeline.notice=[&](const QString &text){message=text;};
+    timeline.commit=[&](Document changed,int row,int frame){
+        check(s.commit(std::move(changed),{row,frame}),"Hold commit failed");
+        timeline.sync(row,frame);
+    };
+    timeline.setHold(2);
+    check(at(doc,0,2,pose) && s.before.size()==1 && s.history(true) && !at(doc,0,2,pose),"Hold undo failed");
+    timeline.sync(0,1);
+    timeline.requestNumber=[](QString,int,int,int,auto accept){accept(4);};
+    timeline.setHold();
+    check(!message.isEmpty() && at(doc,0,4,next) && s.before.isEmpty(),"Occupied hold changed the next pose");
+}
+
 void widget() {
     Session s;
     auto &doc = s.project.doc;
@@ -348,6 +635,9 @@ void widget() {
         const auto point = cell(row,frame) - QPointF(0,8);
         return image.pixelColor((point*image.devicePixelRatio()).toPoint());
     };
+    const QColor thumb=celColor(0,2);
+    timeline.setThumbnails(false);
+    check(thumb!=celColor(0,2),"Thumbnail toggle did not change the exposure preview");
     check(celColor(0,2)==QColor(ui::celFill) && celColor(1,3)==QColor(ui::celFill),
           "Unselected cels do not share the timeline fill");
     auto drag = [&](QPointF from, QPointF to, Qt::KeyboardModifiers modifiers = Qt::NoModifier) {
@@ -355,9 +645,26 @@ void widget() {
         send(QEvent::MouseMove, to, modifiers);
         send(QEvent::MouseButtonRelease, to, modifiers);
     };
+    timeline.setPenSelect(true);
+    drag(cell(0,1),cell(0,1));
+    drag(cell(1,10),cell(1,10));
+    check(timeline.selectedDrawings()==QSet<int>{a,obstacle},"Disjoint pen picks lost a drawing");
+    drag(cell(1,10),cell(1,10));
+    drag(cell(0,1),cell(0,1));
+    check(timeline.selectedDrawings().isEmpty(),"Last pen pick fell back to playhead");
+    drag(cell(0,1),cell(1,4));
+    check(timeline.selectedDrawings()==QSet<int>{a,b} && s.before.isEmpty(),"Sweep retimed occupied cells");
+    send(QEvent::MouseButtonPress,cell(1,10));
+    timeline.cancelInteraction();
+    send(QEvent::MouseButtonRelease,cell(1,10));
+    timeline.setPenSelect(false);
+    check(timeline.selectedDrawings()==QSet<int>{a,b},"Cancelled sweep or Done lost the picked drawings");
+    timeline.resetSelection();
+    timeline.select(0,0);
     drag(cell(0,1),cell(1,4),Qt::ShiftModifier);
     check(celColor(0,2)==QColor(ui::selected) && celColor(1,3)==QColor(ui::selected),
           "Cross-row selection did not highlight both cels");
+    timeline.setThumbnails(true);
     drag(cell(0,2),cell(0,8));
     check(!message.isEmpty() && s.before.isEmpty() && at(doc,1,10,obstacle), "Blocked drag changed history");
     drag(cell(0,2),cell(0,6));
@@ -442,6 +749,12 @@ void widget() {
     menu->aboutToShow();
     action("Group playback…")->trigger();
     check(playbackEdits==2,"The group playback menu is disconnected");
+    timeline.select(1,11);
+    menu->aboutToShow();
+    auto *original=timeline.findChild<QAction *>("groupOriginal");
+    check(original && original->isVisible() && original->text().contains("F2"),"Reverse repeat did not identify its source");
+    original->trigger();
+    check(s.target.row==1 && s.target.frame==1,"Edit original moved to the wrong cell");
     // The repeat is a preview of the original. Edits in a later pass
     // would otherwise create invisible keys or independent drawings.
     timeline.select(1,8);
@@ -494,9 +807,14 @@ int main(int argc, char **argv) {
         magnetic();
         animatedTiming();
         animatedRipple();
+        puppetTiming();
+        mixedTiming();
         longScene();
         longWidget();
         groups();
+        textClips();
+        videoClips();
+        holdShortcuts();
         widget();
         std::cout << "Timeline batch, ripple, track separation and widget checks passed\n";
         return 0;

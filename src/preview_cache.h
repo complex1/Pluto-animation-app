@@ -38,7 +38,7 @@ private:
         QSize stage;
         QRect camera;
         QColor background;
-        bool through,playing;
+        bool through,playing,infiniteBackground;
         bool operator==(const Context &) const=default;
     };
     std::optional<Context> state;

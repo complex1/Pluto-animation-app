@@ -1,4 +1,5 @@
 #include "shortcut_panel.h"
+#include "pen_text.h"
 #include "ui_theme.h"
 #include "shortcut_map.h"
 #include "workspace_icons.h"
@@ -131,6 +132,7 @@ ShortcutPanel::ShortcutPanel(ShortcutMap &shortcuts,QWidget *parent):QWidget(par
     };
     search=new QLineEdit;
     search->setObjectName("shortcutSearch");
+    penText(search);
     search->setPlaceholderText("Search commands or keys");
     search->setAccessibleName(search->placeholderText());
     search->setClearButtonEnabled(true);
@@ -349,6 +351,28 @@ void ShortcutPanel::focusSearch() {
     cancel();
     search->setFocus(Qt::ShortcutFocusReason);
     search->selectAll();
+}
+
+bool ShortcutPanel::focusCommand(const QString &id) {
+    const int target=map.indexOf(id);
+    if (target<0) return false;
+    cancel();
+    {
+        const QSignalBlocker group(category),query(search);
+        category->setCurrentIndex(0);
+        modified->setChecked(false);
+        search->setText(id);
+    }
+    filter(false);
+    // Other command names can contain the same word, for instance
+    // Select, Select all and Selection settings.
+    for (int i=0;i<list->count();++i) if (list->item(i)->data(Command).toInt()==target) {
+        list->setCurrentRow(i);
+        list->scrollToItem(list->currentItem());
+        record->setFocus(Qt::ShortcutFocusReason);
+        return true;
+    }
+    return false;
 }
 
 bool ShortcutPanel::cancel() {

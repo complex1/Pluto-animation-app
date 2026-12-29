@@ -42,6 +42,7 @@ async def verify(home, env):
             "redo",
             "analyze_character",
             "prepare_character",
+            "preview_character_cues",
             "cue_character",
         }
 
@@ -150,6 +151,29 @@ async def verify(home, env):
             cues=changes + [{"frame": 90, "mouth": "U"}],
         )
         assert (await call("status"))["token"] == restored["token"]
+        twin = await call("apply_edits", token=restored["token"], actions=[
+            {"op": "place_symbol", "symbol": "Scout", "name": "Friend", "frame": 1},
+            {"op": "key_layer", "layer": "Friend", "x": 118, "frame": 1},
+        ])
+        args = dict(name="Scout", cues=changes, frame=8, token=twin["token"], instance="Friend")
+        before_pair = await call("status")
+        shared = await call("preview_character_cues", **args)
+        assert shared["previewOnly"] and shared["plan"]["placementCount"] == 2
+        assert shared["plan"]["needsSharedConfirmation"]
+        assert len(shared["plan"]["affectedHere"]) == 2 and len(shared["plan"]["cutouts"]) == 15
+        await call("cue_character", **args, fail=True)
+        single = await call("preview_character_cues", **args, make_unique=True)
+        assert single["image"] != shared["image"] and single["plan"]["affectedPlacements"] == 1
+        assert not single["plan"]["needsSharedConfirmation"]
+        assert before_pair == await call("status")
+        committed = await call("cue_character", **args, make_unique=True)
+        assert committed["image"] == single["image"]
+        updated = await call("status")
+        assert len(updated["symbols"]) == 4
+        assert next(row for row in updated["symbols"] if row["name"] == "Scout")["layers"] == scout["layers"]
+        first_undo = await call("undo", token=committed["token"])
+        assert (await call("status"))["symbols"] == before_pair["symbols"]
+        restored = await call("undo", token=first_undo["token"])
         talk = await call("cue_character", name="Scout", cues=changes, frame=8, token=restored["token"])
         poses = [(await call("preview", frame=i))["image"] for i in (1, 6, 8, 12, 14)]
         assert poses[2] == talk["image"] and len(set(poses)) == 4
@@ -185,7 +209,7 @@ async def verify(home, env):
         assert not next(row for row in (await call("status"))["layers"] if row["name"] == "Robin · Rig")[
             "ik"
         ]
-        print("14 MCP tools, 9 actions, single-image rigs, independent cues, persistence and undo passed")
+        print("15 MCP tools, 9 actions, single-image rigs, independent cues, persistence and undo passed")
 
 
 if __name__ == "__main__":

@@ -9,6 +9,8 @@ struct VideoInfo {
     bool hasAudio=false;
     QString codec;
     int audioDurationMs=0; // An audio-only import may extend beyond the last picture.
+    bool hasAlpha=false; // WebM declares an auxiliary alpha plane.
+    int audioChannels=1; // Stereo pair for stereo and multichannel sources.
 };
 struct VideoOptions {
     int fps=Rate;
@@ -16,6 +18,7 @@ struct VideoOptions {
     QSize fit{}; // Preserve aspect ratio without upscaling.
     bool includeAudio=true, audioOnly=false, place=true, referenceOnly=true;
     double opacity=.45;
+    bool preserveAlpha=false;
 };
 
 // A cancelled operation returns failure with an empty error and leaves the

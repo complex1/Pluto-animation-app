@@ -46,7 +46,9 @@ struct Batch {
             count += end - i;
             writable &= !stackLocked(items, i);
             changeState &= !stackLocked(items, stackParent(items, i));
-            allGroups &= items[i].stack.group;
+            if constexpr (std::is_same_v<T,Layer>)
+                allGroups &= items[i].stack.group || !items[i].instance.source.isEmpty();
+            else allGroups &= items[i].stack.group;
             allClipped &= items[i].stack.clipped;
             canClip &= items[i].stack.mask == Mask::Show;
             for (int j = i; j < end; ++j) {
@@ -94,9 +96,11 @@ struct Batch {
             allowed.insert(Edit::Remove);
         if (single) {
             allowed.insert(Edit::Rename);
-            if (base.group) allowed.insert(Edit::Ungroup);
+            // Removing a group would silently discard its effect stack,
+            // including for artwork groups nested inside a drawing.
+            if (base.group && items[first].effects.isEmpty()) allowed.insert(Edit::Ungroup);
             if constexpr (std::is_same_v<T,Layer>)
-                if (items[first].skeleton || !items[first].effects.isEmpty()) allowed.remove(Edit::Ungroup);
+                if (items[first].skeleton) allowed.remove(Edit::Ungroup);
             const int previous=previousPaint(items,first);
             const bool isMask = previous>=0 && items[previous].stack.clipped;
             if (!control && !base.clipped && (isMask || base.mask != Mask::Show))

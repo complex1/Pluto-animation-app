@@ -22,7 +22,7 @@ QImage blankTile(QSize size) {
 // Draw fill and solid outline together before applying the selection. A
 // feathered selection must not be applied twice where the two overlap.
 bool paintSolids(Surface &surface,const VectorShape &shape,const QVector<QTransform> &copies,
-                 const QImage &mask,bool locked,bool linear) {
+                 const QImage &mask,bool locked,bool linear,const Brush &brush) {
     VectorArt art;
     QVector<QRect> bounds;
     for (const auto &copy:copies) {
@@ -44,7 +44,7 @@ bool paintSolids(Surface &surface,const VectorShape &shape,const QVector<QTransf
         if (locked && original.isNull()) continue;
         // Most drag previews can use Qt's source-over renderer directly.
         // Do not spend a second pass blending a full 4K shape by hand.
-        if (mask.isNull() && !locked && !linear) {
+        if (mask.isNull() && !locked && !linear && !brush.behind && brush.blend==Blend::Normal) {
             auto result=original.isNull() ? blankTile(tile.size()) : original.copy();
             if (result.isNull()) return false;
             QPainter painter(&result);
@@ -76,7 +76,9 @@ bool paintSolids(Surface &surface,const VectorShape &shape,const QVector<QTransf
                 if (!alpha) continue;
                 const int i=x-tile.x();
                 const QRgb before=base ? base[i] : 0;
-                const auto after=blended(before,qUnpremultiply(pixel)|0xff000000u,alpha,
+                const auto color=qUnpremultiply(pixel)|0xff000000u;
+                const auto paint=brush.behind ? color : brushBlendColor(before,color,brush.blend,locked);
+                const auto after=blended(before,paint,alpha,brush.behind ? PaintMode::Behind :
                                          PaintMode::Front,locked,linear);
                 if (before==after) continue;
                 if (result.isNull()) {
@@ -104,7 +106,7 @@ bool paintFigure(Surface &dst,const VectorShape &figure,const Stroke &ink,
     if (figure.fill.alpha() || (outline && !textured)) {
         auto solid=figure;
         if (!outline || textured) solid.width=0;
-        if (!paintSolids(next,solid,copies,mask,locked,ink.linearBlend)) return false;
+        if (!paintSolids(next,solid,copies,mask,locked,ink.linearBlend,ink.brush)) return false;
     }
     if (textured) {
         const auto points=figureSamples(figure.path,2.);

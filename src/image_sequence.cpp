@@ -30,7 +30,7 @@ bool needsMatte(ImageFormat format) {
 
 struct SampleFrame {
     int scene, local, number; // zero-based local frame, one-based source number
-    int row=-1;
+    int row=-1,held=0;
 };
 
 // Trim in timeline space before visiting a held exposure. A repeating group
@@ -61,7 +61,10 @@ void collectDrawings(QVector<SampleFrame> &list,const Scene &scene,int index,int
         if (!repeats) {
             for (const auto &drawing:layer.drawings) {
                 if (drawing.begin>=stop) break;
-                if (drawing.end>begin) add(std::max(begin,drawing.begin));
+                if (drawing.end>begin) {
+                    add(std::max(begin,drawing.begin));
+                    list.last().held=std::min(stop,drawing.end)-list.last().local-1;
+                }
             }
         } else {
             QBitArray seen(layer.drawings.size());
@@ -175,6 +178,12 @@ ImagePlan describe(const Document &doc,const ImageOptions &opt,const Batch &batc
     }
     plan.firstName=fileName(doc,opt,batch,0);
     plan.lastName=fileName(doc,opt,batch,batch.count-1);
+    const auto example=[&](int index){
+        const auto sample=batch.at(opt,index);
+        plan.examples.append({fileName(doc,opt,batch,index),sample.number,sample.scene,sample.local+1,sample.held});
+    };
+    for (int i=0;i<std::min(batch.count,3);++i) example(i);
+    if (batch.count>3) example(batch.count-1);
     if (QFile::encodeName(plan.firstName).size()>255 || QFile::encodeName(plan.lastName).size()>255)
         plan.error="Use a shorter sequence name.";
     else if (opt.directory.isEmpty() || !QFileInfo(opt.directory).isDir())
@@ -202,9 +211,7 @@ QImage render(Document doc,SampleFrame sample,const ImageOptions &opt,QSize size
             row.stack.blend=Blend::Normal;
         }
     }
-    auto image=opt.nearest && size!=doc.outputSize() ?
-        doc.image(sample.local).scaled(size,Qt::IgnoreAspectRatio,Qt::FastTransformation) :
-        doc.imageAtSize(sample.local,size);
+    auto image=exportFrame(doc,sample.local,size,opt.nearest?1:opt.sampling);
     if (image.isNull() || !needsMatte(opt.format)) return image;
 
     QImage flat(size,QImage::Format_RGB32);
@@ -285,6 +292,11 @@ bool save(QFile &file,const QImage &image,const ImageOptions &opt,QString &error
 
 ImagePlan imagePlan(const Document &doc,const ImageOptions &options) {
     return describe(doc,options,Batch(doc,options));
+}
+
+int sequenceSourceFrame(const Document &doc,const ImageOptions &options,int index) {
+    const Batch batch(doc,options);
+    return index>=0 && index<batch.count ? batch.at(options,index).number : 0;
 }
 
 QImage sequencePreview(const Document &doc,const ImageOptions &options,int index,QSize previewSize,QString *name) {

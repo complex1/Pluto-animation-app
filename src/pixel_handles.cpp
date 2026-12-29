@@ -54,21 +54,28 @@ PixelHandles::Geometry PixelHandles::geometry(const QTransform &view) const {
 
 PixelHandles::Grip PixelHandles::Geometry::hit(QPointF point, TransformMode mode) const {
     // A pivot dragged onto a corner must still be retrievable.
-    if (QLineF(point, pivot).length() <= 7) return {Part::Pivot};
-    if (QLineF(point, knob).length() <= 8) return {Part::Rotate};
+    // Pick the nearest grip, including where the larger pen targets overlap.
+    Grip best{Part::Move};
+    double nearest=13.;
+    auto test=[&](QPointF at,Part part,int i=0) {
+        const auto distance=QLineF(point,at).length();
+        if (distance<nearest) {nearest=distance;best={part,i};}
+    };
+    if (QLineF(point,pivot).length()<=8.) test(pivot,Part::Pivot);
+    test(knob,Part::Rotate);
     for (int i = 0; i < 4; ++i) {
-        if (mode != TransformMode::Skew && QLineF(point, box[i]).length() <= 8)
-            return {mode == TransformMode::Perspective ? Part::Perspective : Part::Scale, i};
-        if ((mode == TransformMode::Free || mode == TransformMode::Skew) &&
-            QLineF(point, midpoint(i)).length() <= 8)
-            return {mode == TransformMode::Skew ? Part::Skew : Part::Edge, i};
+        if (mode != TransformMode::Skew)
+            test(box[i],mode == TransformMode::Perspective ? Part::Perspective : Part::Scale,i);
+        if (mode == TransformMode::Free || mode == TransformMode::Skew)
+            test(midpoint(i),mode == TransformMode::Skew ? Part::Skew : Part::Edge,i);
     }
-    return {Part::Move};
+    return best;
 }
 
-TransformActions PixelHandles::actions(const QTransform &view, QRect viewport) const {
+TransformActions PixelHandles::actions(const QTransform &view, QRect viewport, bool clipped) const {
     const auto g = geometry(view);
-    return {g.box, g.knob, g.pivot, viewport};
+    static const QString names[]{"Normal","Free","Skew","Perspective"};
+    return {g.box, g.knob, g.pivot, viewport,names[static_cast<int>(mode)],clipped};
 }
 
 void PixelHandles::paint(QPainter &p, const QTransform &view) const {
@@ -222,12 +229,15 @@ void PixelHandles::move(QPointF point, const QTransform &view, Qt::KeyboardModif
                 pose.repivot(snap ? QPointF(destination.toPoint()) : destination);
             } else if (drag.part == Part::Move) {
                 auto delta = position - anchor;
-                if (shift) {
+                if (shift && !lockX && !lockY) {
                     if (std::abs(delta.x()) > std::abs(delta.y())) delta.setY(0);
                     else delta.setX(0);
                 }
+                if (lockX) delta.setX(0);
+                if (lockY) delta.setY(0);
                 pose.offset += delta;
-                if (snap) pose.offset = pose.offset.toPoint();
+                if (snap && delta.x()!=0) pose.offset.setX(qRound(pose.offset.x()));
+                if (snap && delta.y()!=0) pose.offset.setY(qRound(pose.offset.y()));
             } else if (drag.part == Part::Rotate) {
                 if (position != center && anchor != center)
                     pose.rotation += QLineF(center, anchor).angle() - QLineF(center, position).angle();

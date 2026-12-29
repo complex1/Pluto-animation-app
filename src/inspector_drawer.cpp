@@ -1,6 +1,7 @@
 #include "inspector_drawer.h"
 #include "workspace_icons.h"
 #include <QLabel>
+#include <QToolTip>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QVBoxLayout>
@@ -59,6 +60,15 @@ InspectorDrawer::InspectorDrawer(QWidget *parent) : QFrame(parent) {
         else if (closeRequested) closeRequested();
     });
     body->addWidget(bar);
+    target=new QPushButton;
+    target->setObjectName("drawerTarget");
+    target->setFixedHeight(26);
+    target->setStyleSheet(ui::style("QPushButton{text-align:left;padding:0 10px;color:@text;background:@panel;border:0;}QPushButton:hover{background:@hover;}"));
+    target->hide();
+    connect(target,&QPushButton::clicked,this,[this]{
+        QToolTip::showText(target->mapToGlobal(QPoint(0,target->height())),target->toolTip(),target);
+    });
+    body->addWidget(target);
     scroll=new QScrollArea;
     scroll->setObjectName("drawerScroll");
     scroll->setFrameShape(QFrame::NoFrame);
@@ -90,6 +100,13 @@ void InspectorDrawer::usePageClose(QWidget *page,const char *buttonId) {
     }
 }
 
+void InspectorDrawer::setTarget(const QString &name,const QString &detail) {
+    target->setText(target->fontMetrics().elidedText(name,Qt::ElideMiddle,std::max(200,width()-26)).replace("&","&&"));
+    const auto text=(pinned()?QString("Pinned"):QString("Floating"))+" · "+detail;
+    target->setAccessibleName(text);
+    target->setToolTip(text.toHtmlEscaped().replace("\n","<br>"));
+    target->show();
+}
 void InspectorDrawer::setTitle(const QString &name) {
     title->setText(name);
     setAccessibleName(name);

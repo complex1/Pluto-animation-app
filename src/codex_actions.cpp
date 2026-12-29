@@ -72,7 +72,7 @@ int rowOf(const Scene &scene,const QJsonValue &reference) {
 }
 Layer newLayer(Scene &scene,const QJsonObject &o) {
     const auto name=nameOf(o);
-    require(scene.layers.size()<MaxLayers,"This timeline already has 32 layers.");
+    require(scene.layers.size()<MaxLayers,"This timeline already has 128 layers.");
     for (const auto &row:std::as_const(scene.layers))
         require(row.name!=name,"Name already in use on this timeline: "+name);
     return {scene.nextId++,name,true,false,{}};
@@ -495,6 +495,7 @@ QJsonObject codexSceneInfo(const Document &doc) {
     for (const auto &symbol:doc.symbols) {
         auto entry=describe(symbol.scene,symbol.size,symbol.fps);
         entry["id"]=symbol.id;
+        entry["placements"]=symbolops::uses(doc,symbol.id);
         symbols.append(entry);
     }
     info["symbols"]=symbols;

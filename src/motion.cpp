@@ -1,4 +1,6 @@
+#include "artwork_space.h"
 #include "model.h"
+#include "key_intent.h"
 #include <QEasingCurve>
 #include <algorithm>
 #include <cmath>
@@ -43,7 +45,23 @@ double keyProgress(const Key &key, int elapsed, int span) {
     const double t = double(elapsed / step * step) / span;
     if (key.ease == Ease::Custom) return key.curve.value(t);
     const auto shape = curves.at(int(key.ease)).shape;
-    return shape == QEasingCurve::Linear ? t : QEasingCurve(shape).valueForProgress(t);
+    const auto &c=key.curve;
+    if (shape==QEasingCurve::Linear || c.strength==0.) return t;
+    QEasingCurve preset(shape);
+    if (!c.tuned()) return preset.valueForProgress(t);
+    if (!c.valid()) return t;
+    if (key.ease==Ease::Back) preset.setOvershoot(preset.overshoot()*c.amplitude);
+    if (key.ease==Ease::Bounce) preset.setAmplitude(c.amplitude);
+    if (key.ease==Ease::Elastic) {
+        preset.setPeriod(c.period);
+        preset.setAmplitude(std::max(1.,c.amplitude));
+    }
+    double eased=preset.valueForProgress(t);
+    // Qt clamps elastic amplitudes below one. Fade the spring toward the
+    // underlying exponential settling curve for subtler motion.
+    if (key.ease==Ease::Elastic && c.amplitude<1.)
+        eased=std::lerp(QEasingCurve(QEasingCurve::OutExpo).valueForProgress(t),eased,c.amplitude);
+    return std::lerp(t,eased,c.strength);
 }
 namespace {
 int earlierKey(const QMap<int,Key> &keys, int frame, int count) {
@@ -86,9 +104,34 @@ double channelMin(int c) { return properties.at(c).minimum; }
 double channelMax(int c) { return properties.at(c).maximum; }
 double channelDefault(int c) { return properties.at(c).initial; }
 
+QJsonArray EaseCurve::encode() const {
+    QJsonArray tuple{x1,y1,x2,y2,overshoot};
+    if (tuned()) {
+        tuple.append(strength);
+        tuple.append(amplitude);
+        tuple.append(period);
+    }
+    return tuple;
+}
+
+std::optional<EaseCurve> EaseCurve::decode(const QJsonArray &tuple,int schema) {
+    if (tuple.size()!=5 && (schema<23 || tuple.size()!=8)) return {};
+    if (!tuple[4].isBool()) return {};
+    for (int i=0;i<tuple.size();++i) if (i!=4 && !tuple[i].isDouble()) return {};
+    EaseCurve c{tuple[0].toDouble(),tuple[1].toDouble(),tuple[2].toDouble(),tuple[3].toDouble(),tuple[4].toBool()};
+    if (tuple.size()==8) {
+        c.strength=tuple[5].toDouble();
+        c.amplitude=tuple[6].toDouble();
+        c.period=tuple[7].toDouble();
+    }
+    if (!c.valid()) return {};
+    return c;
+}
+
 bool EaseCurve::valid() const {
     const double low=overshoot ? -2. : 0., high=overshoot ? 3. : 1.;
-    return x1>=0 && x1<=1 && x2>=0 && x2<=1 &&
+    return strength>=0 && strength<=1 && amplitude>=0 && amplitude<=3 && period>=.05 && period<=2 &&
+           x1>=0 && x1<=1 && x2>=0 && x2<=1 &&
            y1>=low && y1<=high && y2>=low && y2<=high;
 }
 
@@ -395,7 +438,7 @@ bool Motion::loopTogether(const QVector<int> &channels,int frame,int previousKey
 bool Motion::setValue(int channel, int frame, double v, bool autoKey, bool anchorFirst) {
     if (!inBounds(channel,frame) || !allowed(channel,v) || value(channel,frame)==v) return false;
     auto &track = tracks[channel];
-    if (autoKey || track.keys.size()>=2) {
+    if (keyAtPlayhead(channel,track.keys.size(),autoKey)) {
         if (track.keys.isEmpty() && frame>0 && anchorFirst) setKey(channel,0);
         setKey(channel,frame);
         track.keys[frame].value = v;
@@ -416,14 +459,7 @@ static QTransform sampleWorld(const Scene &scene,QSize size,int row,int frame,in
             transform*=modifiedMotion(layer.motion,layer.effects,local,fps).matrix(size,local);
             // Parallax lives in stage space, after the complete parent chain.
             // Only camera translation participates. Zoom and roll are unchanged.
-            for (const auto &fx : layer.effects) if (fx.enabled && fx.type==Fx::Parallax) {
-                const int camera=scene.cameraRow();
-                if (camera<0) continue;
-                const auto &m=scene.layers[camera].motion;
-                const int origin=int(fx.value(1,local))-1;
-                compensation+=QPointF(m.value(PositionX,frame)-m.value(PositionX,origin),
-                                      m.value(PositionY,frame)-m.value(PositionY,origin))*fx.value(0,local)/100.;
-            }
+            compensation+=cameraParallax(scene,layer.effects,local,frame);
         } else if (!layer.motion.empty()) transform *= layer.motion.matrix(size,std::max(0,layerFrame(scene,i,frame)));
         if (!layer.parentOffset.isIdentity()) transform *= layer.parentOffset;
     }

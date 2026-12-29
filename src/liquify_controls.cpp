@@ -1,4 +1,5 @@
 #include "liquify_controls.h"
+#include "pen_value.h"
 #include "ui_theme.h"
 #include "workspace_icons.h"
 #include <QtWidgets>
@@ -153,6 +154,12 @@ LiquifyControls::LiquifyControls(QWidget *parent):QWidget(parent) {
     frames=label("Range","font-size:11px;color:@accent;");
     target->addWidget(layer);
     target->addWidget(frames);
+    split=new QPushButton(workspaceIcon(Glyph::Split),"Split here");
+    split->setObjectName("liquifySplit");
+    split->setToolTip("Start a new drawing here and keep the earlier frames untouched");
+    split->hide();
+    target->addWidget(split);
+    connect(split,&QPushButton::clicked,this,[this]{if (splitRequested) splitRequested();});
     message=label("Warning","color:@playhead;");
     message->setWordWrap(true);
     root->addWidget(message);
@@ -186,9 +193,8 @@ LiquifyControls::LiquifyControls(QWidget *parent):QWidget(parent) {
     modes->button(int(defaults.mode))->setChecked(true);
     connect(modes,&QButtonGroup::idClicked,this,refresh);
 
-    auto *parameters=new QGridLayout;
+    auto *parameters=new QVBoxLayout;
     stack->addLayout(parameters);
-    parameters->setColumnStretch(1,1);
     parameters->setSpacing(7);
     auto parameter=[&](int row,QString name,int low,int high,double initial,QString tip) {
         auto *slider=new QSlider(Qt::Horizontal);
@@ -199,17 +205,22 @@ LiquifyControls::LiquifyControls(QWidget *parent):QWidget(parent) {
         slider->setToolTip(tip);
         slider->setRange(low,high);
         field->setObjectName(id);
-        field->setAccessibleName(name);
+        const auto label=row==1 ? QString("Strength") : name;
+        field->setAccessibleName(label);
         field->setToolTip(tip);
         field->setRange(low,high);
         field->setSuffix(name=="Size"?" px":"%");
-        field->setFixedWidth(67);
         field->setAlignment(Qt::AlignRight);
         field->setButtonSymbols(QSpinBox::NoButtons);
         field->setKeyboardTracking(false);
-        parameters->addWidget(new QLabel(name),row,0);
-        parameters->addWidget(slider,row,1);
-        parameters->addWidget(field,row,2);
+        parameters->addWidget(penRow(label,field,slider,row==0));
+        penPreview(field,[this,row,refresh](double value){
+            previewBrush=settings();
+            if (row==0) previewBrush->diameter=value;
+            if (row==1) previewBrush->intensity=value;
+            if (row==2) previewBrush->hardness=value;
+            refresh();
+        },[this,refresh]{previewBrush.reset();refresh();});
         connect(slider,&QSlider::valueChanged,field,&QSpinBox::setValue);
         connect(field,&QSpinBox::valueChanged,slider,&QSlider::setValue);
         field->setValue(qRound(initial));
@@ -247,6 +258,8 @@ LiquifyControls::LiquifyControls(QWidget *parent):QWidget(parent) {
     original=action(footer,"Original",Glyph::Eye,"Hold to compare","Hold to show original artwork");
     footer->setStretchFactor(original,1);
     reset=action(footer,"Reset",Glyph::Reset,"Reset","Restore the original pixels for this drawing");
+    cancel=action(footer,"Cancel",Glyph::Close,"Cancel stroke","Discard the pending Liquify stroke");
+    connect(cancel,&QPushButton::clicked,this,[this]{if (cancelRequested) cancelRequested();});
     connect(original,&QPushButton::pressed,this,[this]{if (compare) compare(true);});
     connect(original,&QPushButton::released,this,[this]{if (compare) compare(false);});
     connect(reset,&QPushButton::clicked,this,[this]{if (resetRequested) resetRequested();});
@@ -267,6 +280,11 @@ void LiquifyControls::setFilter(LiquifyFilter value) {
 void LiquifyControls::resizeBrush(int direction) {
     if (diameter->isEnabled())
         diameter->setValue(diameter->value()+direction*std::max(1,diameter->value()/10));
+}
+
+void LiquifyControls::setSplitFrame(int frame) {
+    split->setVisible(frame>0);
+    if (frame>0) split->setText(QString("Split here  ·  F%1").arg(frame+1));
 }
 
 void LiquifyControls::fitLabels() {
@@ -291,6 +309,9 @@ void LiquifyControls::sync(QString target,QString range,QString warning,bool wri
     message->setText(warning);
     message->setVisible(!warning.isEmpty());
     brush->setEnabled(writable && !busy);
+    cancel->setVisible(busy);
+    original->setVisible(!busy);
+    reset->setVisible(!busy);
     original->setEnabled(original->isDown() || (changed && !busy));
     reset->setEnabled(changed && writable && !busy);
 }

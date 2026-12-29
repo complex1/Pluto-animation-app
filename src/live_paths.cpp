@@ -1,4 +1,9 @@
+#include "inline_curve.h"
 #include "live_paths.h"
+#include "anchor_bar.h"
+#include "pen_value.h"
+#include "slider_style.h"
+#include "style_control.h"
 #include "ui_theme.h"
 #include "rig.h"
 #include "workspace_icons.h"
@@ -201,6 +206,8 @@ template<class T> T *field(QBoxLayout *bar,const QString &name,const QString &la
     f->setKeyboardTracking(false);
     f->setButtonSymbols(QAbstractSpinBox::NoButtons);
     f->setAlignment(Qt::AlignCenter);
+    f->setMinimumHeight(36);
+    penValue(f);
     bar->addWidget(f,1);
     return f;
 }
@@ -238,6 +245,18 @@ struct LivePaths::Panel {
     int index=-1,layer=-1,scene=-1,lastFrame=-1;
     quint64 revision=0;
     QSet<int> selected;
+    QButtonGroup *pointMode;
+    QPushButton *precision;
+    QWidget *coordinates;
+    mutable AnchorBar bar;
+    int pendingMenu=-1;
+    QPushButton *scope;
+    QWidget *scopeActions;
+    QLabel *scopeHint;
+    StyleControl trimStart,trimEnd,cornerSize;
+    QPushButton *restoreCuts=nullptr;
+    QComboBox *alignment;
+    QCheckBox *snapAnchors;
     Ease ease=Ease::EaseInOut;
     VectorShape brush;
     QColor inkColor{"#35296b"};
@@ -254,6 +273,7 @@ struct LivePaths::Panel {
         quint64 version;
     };
     std::optional<Draft> draft;
+    InlineCurve *inlineCurve=nullptr;
     QComboBox *layers,*links,*caps,*joins,*curve;
     QSpinBox *pathNumber,*destination;
     QDoubleSpinBox *x,*y,*width,*radius;
@@ -266,32 +286,32 @@ struct LivePaths::Panel {
     const Document &doc() const {return s.project.doc;}
     int frame() const {return std::max(0,s.sourceFrame());}
     QTransform matrix(const QTransform &view) const {
-        return worldTransform(doc(),doc().size,s.target.row,s.target.frame)*view;
+        return s.graphicSpace()*view;
     }
     bool validDraft() const {
         return draft && draft->row==s.target.row && draft->frame==s.target.frame &&
-            draft->version==s.version && s.row().id==layer && scene==doc().activeScene;
+            draft->version==s.version && s.graphicRow().id==layer && scene==doc().activeScene;
     }
     const Layer &rowData() const {
-        return validDraft() ? draft->doc.layers.at(draft->row) : s.row();
+        return validDraft() ? draft->doc.layers.at(draft->row) : s.graphicRow();
     }
     int count() const {
-        return s.row().vectorArt ? int(s.row().vectorArt->shapes.size()) : 0;
+        return s.graphicRow().vectorArt ? int(s.graphicRow().vectorArt->shapes.size()) : 0;
     }
     bool active() const {
-        return layer==s.row().id && scene==doc().activeScene && index>=0 && index<count();
+        return layer==s.graphicRow().id && scene==doc().activeScene && index>=0 && index<count();
     }
     bool deformed() const {
         return s.row().mesh || (s.row().binding.mode!=BindMode::Off && rigOwner(doc(),s.target.row)>=0);
     }
     bool editable() const {
-        return layer==s.row().id && scene==doc().activeScene && s.row().vectorArt && s.atSource() &&
-            !stackLocked(doc().layers,s.target.row) && stackVisible(doc().layers,s.target.row) &&
-            !deformed() && worldTransform(doc(),doc().size,s.target.row,s.target.frame).isInvertible();
+        return layer==s.graphicRow().id && scene==doc().activeScene && s.graphicRow().vectorArt && s.atSource() &&
+            !s.targetLocked() && s.graphicVisible() &&
+            !deformed() && s.graphicSpace().isInvertible();
     }
-    bool topology() const {return !morph && s.row().morph.isEmpty();}
+    bool topology() const {return !morph && s.graphicRow().morph.isEmpty();}
     bool creating() const {return mode!=Mode::Select && mode!=Mode::Add;}
-    const VectorShape &shape() const {return s.row().vectorArt->shapes.at(index);}
+    const VectorShape &shape() const {return s.graphicRow().vectorArt->shapes.at(index);}
     const VectorShape &styled() const {
         return !active() || (creating() && !extending && !compound->isChecked()) ?
             brush : rowData().vectorArt->shapes.at(index);
@@ -306,10 +326,14 @@ struct LivePaths::Panel {
     }
     void warn(QString text) {if (ui.notice) ui.notice(text);}
     void repaint() {
-        if (ui.preview) ui.preview(validDraft()?&draft->doc:nullptr);
+        if (!ui.preview) return;
+        if (!validDraft()) {ui.preview(nullptr);return;}
+        const auto preview=s.restoreGraphic(draft->doc);
+        ui.preview(&preview);
     }
     void clearPen() {pen.clear();prefix={};extending=false;}
     void clearDrag() {
+        pendingMenu=-1;
         draft.reset();
         drag=Drag::None;
         samples.clear();
@@ -317,7 +341,7 @@ struct LivePaths::Panel {
         weight->setSliderDown(false);
     }
     bool cancel() {
-        if (draft || drag!=Drag::None) {
+        if (draft || drag!=Drag::None || pendingMenu>=0) {
             if (drag==Drag::Place && !pen.isEmpty()) pen.removeLast();
             clearDrag();
         } else if (!pen.isEmpty()) clearPen();
@@ -330,7 +354,7 @@ struct LivePaths::Panel {
         if (updating || draft || !editable()) return false;
         if (ui.prepare) ui.prepare();
         if (!editable()) return false;
-        draft=Draft{doc(),s.target.row,s.target.frame,s.version};
+        draft=Draft{s.graphicDraft(),s.target.row,s.target.frame,s.version};
         drag=kind;
         return true;
     }
@@ -339,7 +363,7 @@ struct LivePaths::Panel {
     bool apply(int nextIndex=-1) {
         if (!validDraft()) {cancel();return false;}
         const auto &v=draft->doc.layers.at(draft->row);
-        const bool changed=v.vectorArt!=s.row().vectorArt || v.morph!=s.row().morph;
+        const bool changed=v.vectorArt!=s.graphicRow().vectorArt || v.morph!=s.graphicRow().morph;
         const bool valid=(v.vectorArt->shapes.isEmpty() || validVector(*v.vectorArt)) &&
                          validMorph(*v.vectorArt,v.morph);
         auto nextDoc=std::move(draft->doc);
@@ -348,7 +372,7 @@ struct LivePaths::Panel {
         bool ok=false;
         if (changed && valid && ui.commit) {
             QScopedValueRollback<bool> guard(committing,true);
-            ok=ui.commit(std::move(nextDoc));
+            ok=ui.commit(s.restoreGraphic(std::move(nextDoc)));
             if (ok && nextIndex>=0) {
                 index=nextIndex;
                 selected.clear();
@@ -386,16 +410,18 @@ struct LivePaths::Panel {
             const int firstFrame=v.reveal.reverse ? 0 : v.reveal.start;
             if (keys.isEmpty() && frame()>firstFrame)
                 keys.insert(firstFrame,{shape().path.elementAt(id),ease});
-            const auto curve=keys.contains(frame()) ? keys.value(frame()).ease : ease;
-            keys.insert(frame(),{pos,curve});
+            auto k=keys.value(frame(),{pos,ease});
+            k.value=pos;
+            keys.insert(frame(),k);
         } else v.vectorArt->shapes[index].path.setElementPositionAt(id,pos.x(),pos.y());
     }
     void shift(Layer &v,QPointF delta,bool whole,Qt::KeyboardModifiers mods) const {
         if (delta.isNull()) return;
-        const auto path=posed(s.row(),frame());
+        const auto path=posed(s.graphicRow(),frame());
         if (whole && !morph) {
             auto &dest=v.vectorArt->shapes[index];
             dest.path.translate(delta);
+            if (dest.strokeGradient) {dest.strokeGradient->start+=delta;dest.strokeGradient->end+=delta;}
             if (dest.gradient) {dest.gradient->start+=delta;dest.gradient->end+=delta;}
             return;
         }
@@ -426,15 +452,15 @@ struct LivePaths::Panel {
     bool keyed() const {
         if (!active()) return false;
         for (int i:targets()) {
-            auto it=s.row().morph.constFind({index,i});
-            if (it!=s.row().morph.cend() && it->contains(frame())) return true;
+            auto it=s.graphicRow().morph.constFind({index,i});
+            if (it!=s.graphicRow().morph.cend() && it->contains(frame())) return true;
         }
         return false;
     }
     void setKey(bool entire) {
         if (!morph || !active() || (!entire && selected.isEmpty())) return;
         edit([&](Layer &v){
-            const auto path=posed(s.row(),frame());
+            const auto path=posed(s.graphicRow(),frame());
             for (int id:targets(entire)) write(v,id,path.elementAt(id));
         });
     }
@@ -458,7 +484,7 @@ struct LivePaths::Panel {
     }
     bool jump(int direction) {
         if (!morph || !ui.seek || !active()) return false;
-        auto frames=morphFrames(s.row().morph);
+        auto frames=morphFrames(s.graphicRow().morph);
         if (direction<0) std::reverse(frames.begin(),frames.end());
         for (int to:frames) if ((to-frame())*direction>0 && layerFrame(doc(),s.target.row,to)==to) {
             ui.seek(to);
@@ -468,7 +494,7 @@ struct LivePaths::Panel {
     }
     void retime() {
         const int to=destination->value()-1;
-        if (!morph || !active() || to==frame() || morphFrames(s.row().morph).contains(to)) return;
+        if (!morph || !active() || to==frame() || morphFrames(s.graphicRow().morph).contains(to)) return;
         if (layerFrame(doc(),s.target.row,to)!=to) {
             warn("Move the pose to a source frame.");
             return;
@@ -478,7 +504,7 @@ struct LivePaths::Panel {
         }) && ui.seek) ui.seek(to);
     }
     void freezeAtFrame() {
-        if (!active() || !morph || s.row().morph.isEmpty()) return;
+        if (!active() || !morph || s.graphicRow().morph.isEmpty()) return;
         if (edit([&](Layer &v){
             v.vectorArt=v.vectorAt(frame());
             v.morph.clear();
@@ -487,7 +513,7 @@ struct LivePaths::Panel {
     void selectAnchor() {
         selected.clear();
         if (!active()) return;
-        for (auto it=s.row().morph.lowerBound({index,0});it!=s.row().morph.cend() && it.key().first==index;++it) {
+        for (auto it=s.graphicRow().morph.lowerBound({index,0});it!=s.graphicRow().morph.cend() && it.key().first==index;++it) {
             for (const auto &c:contours(shape().path)) for (const auto &n:c.nodes)
                 if (n.owns(it.key().second)) {selected.insert(n.anchor);return;}
         }
@@ -507,7 +533,7 @@ struct LivePaths::Panel {
         if (draft) cancel();
         clearPen();
         compound->setChecked(false);
-        morph=animate || !s.row().morph.isEmpty();
+        morph=animate || !s.graphicRow().morph.isEmpty();
         mode=Mode::Select;
         if (selected.isEmpty()) selectAnchor();
         sync();
@@ -542,11 +568,14 @@ struct LivePaths::Panel {
         auto v=shape();
         const QPointF d(12,12);
         v.path.translate(d);
+        if (v.strokeGradient) {v.strokeGradient->start+=d;v.strokeGradient->end+=d;}
         if (v.gradient) {v.gradient->start+=d;v.gradient->end+=d;}
         edit([&](Layer &l){l.vectorArt->shapes.insert(index+1,v);},index+1);
     }
     void modify(Modify op) {
         if (!active() || !topology()) return;
+        if (!shape().hiddenSegments.isEmpty() && (op==Modify::Delete || op==Modify::Toggle))
+            return warn("Restore cuts before changing the segment count.");
         auto parts=contours(shape().path);
         if (parts.isEmpty()) return;
         if (op==Modify::Toggle) {
@@ -594,6 +623,7 @@ struct LivePaths::Panel {
     }
     bool insertNode(QPointF point,const QTransform &view) {
         if (!active() || !topology()) return false;
+        if (!shape().hiddenSegments.isEmpty()) {warn("Restore cuts before adding nodes.");return false;}
         auto parts=contours(shape().path);
         double best=10,t=0;
         int part=-1,segment=-1;
@@ -624,9 +654,9 @@ struct LivePaths::Panel {
 
     int hit(QPointF pos,const QTransform &view) const {
         if (!active() || !eye->isChecked()) return -1;
-        const auto path=posed(s.row(),frame());
+        const auto path=posed(s.graphicRow(),frame());
         int best=-1;
-        double distance=9;
+        double distance=13;
         auto test=[&](int id) {
             if (id<0) return;
             const auto d=QLineF(pos,view.map(QPointF(path.elementAt(id)))).length();
@@ -668,11 +698,75 @@ struct LivePaths::Panel {
         sync();
         repaint();
     }
+    QPointF snapToRuler(QPointF screen,const QTransform &stage,const QTransform &view) const {
+        if (snapAnchors->isChecked()) {
+            QPointF best;
+            double distance=9;
+            for (int i=0;i<doc().layers.size();++i) {
+                const auto &layer=doc().layers.at(i);
+                const int local=layerFrame(doc(),i,s.target.frame);
+                if (!layer.vectorArt || !stackVisible(doc().layers,i) || local<0 ||
+                    layer.reveal.at(local)<=0 || layer.mesh) continue;
+                const auto matrix=worldTransform(doc(),doc().size,i,s.target.frame)*stage;
+                const auto art=layer.vectorAt(local);
+                for (int j=0;j<art.shapes.size();++j) {
+                    if (i==s.target.row && j==index && drag==Drag::Point) continue;
+                    const auto &p=art.shapes.at(j).path;
+                    for (int n=0;n<p.elementCount();++n) {
+                        if (p.elementAt(n).isCurveTo()) n+=2;
+                        const auto point=matrix.map(QPointF(p.elementAt(n)));
+                        const auto d=QLineF(point,screen).length();
+                        if (d<distance) {best=point;distance=d;}
+                    }
+                }
+            }
+            if (distance<9) return view.inverted().map(best);
+        }
+        if (doc().rulers.isEmpty() || !stage.isInvertible()) return view.inverted().map(screen);
+        const auto raw=stage.inverted().map(screen);
+        const int i=snapRuler(doc().rulers,raw,10./std::max(.001,std::hypot(stage.m11(),stage.m12())));
+        if (i<0) return view.inverted().map(screen);
+        const auto pos=rulerPoint(doc().rulers.at(i),raw,raw);
+        return view.inverted().map(stage.map(pos));
+    }
+    void options(bool handles) {
+        auto *menu=new QMenu(&ui);
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        if (handles) {
+            for (int i=0;i<links->count();++i) {
+                auto *a=menu->addAction(links->itemText(i),&ui,[this,i]{links->setCurrentIndex(i);});
+                a->setCheckable(true);a->setChecked(links->currentIndex()==i);
+            }
+        } else {
+            auto action=[&](QString name,QPushButton *button){
+                menu->addAction(name,button,&QPushButton::click)->setEnabled(button->isEnabled());
+            };
+            action("Open or close contour",closePath);
+            action("Insert anchor",tools[int(Mode::Add)]);
+            action("Delete selected points",deleteNode);
+            action("Duplicate path",duplicate);
+        }
+        menu->popup(QCursor::pos());
+    }
     bool press(QPointF pos,const QTransform &stage,Qt::KeyboardModifiers mods) {
         if (!editable() || draft) return false;
+        const int action=bar.hit(pos);
+        if (action>=0 && eye->isChecked()) {
+            if (mode==Mode::Pen && pen.size()>=2) finishPen(action==1);
+            else if (mode==Mode::Select && active() && !selected.isEmpty()) {
+                if (morph && action<2) setKey(action==1);
+                else if (morph) {
+                    scope->setChecked(true);
+                    if (auto *scroll=ui.findChild<QScrollArea *>()) scroll->ensureWidgetVisible(scopeActions);
+                } else if (action<2) modify(action==0?Modify::Smooth:Modify::Corner);
+                else pendingMenu=action;
+            }
+            bar.cells.clear();
+            return true;
+        }
         const auto view=matrix(stage);
         if (!view.isInvertible()) return false;
-        down=view.inverted().map(pos);
+        down=(mode==Mode::Pen || creating()) ? snapToRuler(pos,stage,view) : view.inverted().map(pos);
         if (mode==Mode::Add) return insertNode(pos,view);
         if (mode==Mode::Pen) {
             if (pen.size()>=2 && QLineF(view.map(pen.first().p),pos).length()<=8) {
@@ -697,12 +791,17 @@ struct LivePaths::Panel {
         if (id>=0) {
             if (mods.testFlag(Qt::ShiftModifier)) {
                 if (!selected.remove(id)) selected.insert(id);
+            } else if (pointMode->checkedId()==2) {
+                selected.remove(id);
+            } else if (pointMode->checkedId()==1) {
+                selected.insert(id);
             } else if (!selected.contains(id)) selected={id};
             if (selected.contains(id)) begin(Drag::Point);
             sync();repaint();
             return true;
         }
-        const auto art=s.row().vectorAt(frame());
+        if (pointMode->checkedId()!=0 && active()) return true;
+        const auto art=s.graphicRow().vectorAt(frame());
         const int picked=shapeAt(art,pos,view);
         selected.clear();
         if (picked>=0) {
@@ -716,16 +815,22 @@ struct LivePaths::Panel {
         return picked>=0;
     }
     void move(QPointF pos,const QTransform &stage,Qt::KeyboardModifiers mods,bool final) {
+        if (pendingMenu>=0 && final) {
+            const bool handles=pendingMenu==2;
+            pendingMenu=-1;
+            if (editable() && active() && !morph) options(handles);
+            return;
+        }
         if (drag==Drag::None || drag==Drag::Width) return;
         const auto view=matrix(stage);
         if (!validDraft() || !editable() || !view.isInvertible()) {cancel();return;}
-        const QPointF at=view.inverted().map(pos);
+        const QPointF at=(drag==Drag::Point || drag==Drag::Draw) ? snapToRuler(pos,stage,view) : view.inverted().map(pos);
         const double distance=QLineF(pos,view.map(down)).length();
         auto delta=at-down;
         const auto kind=drag;
         // Calculate each sample from the committed layer to avoid accumulating
         // roundoff or applying the interpolation repeatedly.
-        edited()=s.row();
+        edited()=s.graphicRow();
         int newIndex=-1;
         if (kind==Drag::Place) {
             auto &n=pen.last();
@@ -756,7 +861,7 @@ struct LivePaths::Panel {
                 }
             }
             if (!path.isEmpty()) {newIndex=count();add(path);}
-        } else if (distance>.01) shift(edited(),delta,kind==Drag::Shape,mods);
+        } else if (distance>(kind==Drag::Point?5.:.01)) shift(edited(),delta,kind==Drag::Shape,mods);
         if (!final) {refreshPosition();repaint();return;}
         const bool ok=apply(newIndex);
         if (kind==Drag::Place) {
@@ -771,6 +876,8 @@ struct LivePaths::Panel {
         sync();repaint();
     }
     void draw(QPainter &p,const QTransform &stage) const {
+        bar.visible=ui.actionViewport ? ui.actionViewport() : QRect{};
+        bar.cells.clear();
         if (!editable() || !eye->isChecked()) return;
         const auto view=matrix(stage);
         p.save();
@@ -794,16 +901,20 @@ struct LivePaths::Panel {
             p.setPen(QPen(pathColor,1.12));p.drawPath(path);
         };
         if (mode==Mode::Pen && !pen.isEmpty()) {
+            QVector<QPointF> avoid;
             outline(view.map(Contour{pen}.path()));
             for (int i=0;i<pen.size();++i) {
                 const auto &n=pen.at(i);
                 const auto pt=view.map(n.p);
+                avoid<<pt<<view.map(n.in)<<view.map(n.out);
                 if (!i || i==pen.size()-1) {
                     tangent(pt,view.map(n.in),false);
                     tangent(pt,view.map(n.out),true);
                 }
                 marker(pt,i==pen.size()-1);
             }
+            if (!draft && pen.size()>=2)
+                bar.draw(p,view.map(pen.last().p),{"Finish","Close"},avoid);
         } else if (drag==Drag::Draw && validDraft()) {
             const auto &v=rowData().vectorArt->shapes;
             if (v.size()>count()) outline(view.map(v.last().path));
@@ -811,7 +922,7 @@ struct LivePaths::Panel {
             const auto &v=rowData();
             if (morph && ghost->isChecked()) {
                 int before=-1,after=-1;
-                for (int f:morphFrames(s.row().morph)) {
+                for (int f:morphFrames(s.graphicRow().morph)) {
                     if (f<frame()) before=f;
                     else if (f>frame()) {after=f;break;}
                 }
@@ -819,18 +930,25 @@ struct LivePaths::Panel {
                     if (f<0) continue;
                     p.setBrush(Qt::NoBrush);
                     p.setPen(QPen(QColor(f<frame()?"#c6ff8bac":"#c57caaff"),1.4,Qt::DashLine));
-                    p.drawPath(view.map(posed(s.row(),f)));
+                    p.drawPath(view.map(posed(s.graphicRow(),f)));
                 }
             }
             const auto path=posed(v,frame());
+            QVector<QPointF> avoid;
             outline(view.map(path));
             auto point=[&](int i){return view.map(QPointF(path.elementAt(i)));};
             for (const auto &c:contours(shape().path)) for (const auto &n:c.nodes) {
                 const auto pt=point(n.anchor);
+                avoid<<pt;
                 if (selected.contains(n.anchor) || selected.contains(n.incoming) || selected.contains(n.outgoing)) {
-                    for (int j:{n.incoming,n.outgoing}) if (j>=0) tangent(pt,point(j),selected.contains(j));
+                    for (int j:{n.incoming,n.outgoing}) if (j>=0) {avoid<<point(j);tangent(pt,point(j),selected.contains(j));}
                 }
                 marker(pt,selected.contains(n.anchor),v.morph.contains({index,n.anchor}));
+            }
+            if (!draft && mode==Mode::Select && !selected.isEmpty()) {
+                const auto at=point(*std::min_element(selected.cbegin(),selected.cend()));
+                bar.draw(p,at,morph ? QStringList{QString("Key selection (%1)").arg(selected.size()),"Key path","More"}
+                                     : QStringList{"Smooth","Corner","Handles","More"},avoid);
             }
         }
         p.restore();
@@ -880,6 +998,8 @@ struct LivePaths::Panel {
         const bool single=active() && selected.size()==1 && !creating();
         const auto n=selected.size();
         position->setText(single?"POINT":n>1 ? QString("%1 SELECTED").arg(n):"POINTS");
+        precision->setEnabled(single);
+        coordinates->setVisible(single && precision->isChecked());
         x->setEnabled(single);y->setEnabled(single);
         if (single) {
             const auto id=*selected.cbegin();
@@ -896,7 +1016,7 @@ struct LivePaths::Panel {
     void sync() {
         if (updating || committing) return;
         QScopedValueRollback<bool> guard(updating,true);
-        const bool changed=layer!=s.row().id || scene!=doc().activeScene;
+        const bool changed=layer!=s.graphicRow().id || scene!=doc().activeScene;
         const bool external=revision!=s.version || changed || lastFrame!=s.target.frame;
         if (external) {
             if (draft) {clearDrag();repaint();}
@@ -905,12 +1025,12 @@ struct LivePaths::Panel {
             revision=s.version;
             lastFrame=s.target.frame;
         }
-        if (!s.row().morph.isEmpty()) morph=true;
+        if (!s.graphicRow().morph.isEmpty()) morph=true;
         if (changed || !active()) {
-            layer=s.row().id;
+            layer=s.graphicRow().id;
             scene=doc().activeScene;
             index=count()-1;
-            if (morph && !s.row().morph.isEmpty()) index=s.row().morph.firstKey().first;
+            if (morph && !s.graphicRow().morph.isEmpty()) index=s.graphicRow().morph.firstKey().first;
             selectAnchor();
             if (changed) mode=(count() || morph) ? Mode::Select:Mode::Pen;
         }
@@ -940,13 +1060,13 @@ struct LivePaths::Panel {
         morphTab->setChecked(morph);
         morphTab->setEnabled(count()>0);
         pathTab->setChecked(!morph);
-        pathTab->setEnabled(s.row().vectorArt && s.row().morph.isEmpty());
-        pathTab->setToolTip(s.row().morph.isEmpty() ? "Edit path geometry" :
+        pathTab->setEnabled(s.graphicRow().vectorArt && s.graphicRow().morph.isEmpty());
+        pathTab->setToolTip(s.graphicRow().morph.isEmpty() ? "Edit path geometry" :
                             "Freeze the animation before changing the point count");
-        eye->setEnabled(bool(s.row().vectorArt));
+        eye->setEnabled(bool(s.graphicRow().vectorArt));
         const bool can=editable();
         geometry->setEnabled(can);
-        geometry->setVisible(s.row().vectorArt.has_value());
+        geometry->setVisible(s.graphicRow().vectorArt.has_value());
         drawing->setVisible(!morph);
         timing->setVisible(morph);
         points->setVisible(active() && !creating());
@@ -954,13 +1074,14 @@ struct LivePaths::Panel {
         penTools->setVisible(mode==Mode::Pen);
         rounding->setVisible(mode==Mode::Box);
         for (int i=0;i<int(tools.size());++i) tools[i]->setChecked(i==int(mode));
-        tools[int(Mode::Add)]->setEnabled(active());
+        const bool canSplit=active() && shape().hiddenSegments.isEmpty();
+        tools[int(Mode::Add)]->setEnabled(canSplit);
         compound->setEnabled(active() && pen.isEmpty());
         finish->setEnabled(pen.size()>=2);
         closePen->setEnabled(pen.size()>=2);
-        closePath->setEnabled(active());
+        closePath->setEnabled(canSplit);
         const bool hasPoints=active() && !selected.isEmpty();
-        smooth->setEnabled(hasPoints);corner->setEnabled(hasPoints);deleteNode->setEnabled(hasPoints);
+        smooth->setEnabled(hasPoints);corner->setEnabled(hasPoints);deleteNode->setEnabled(hasPoints && canSplit);
         up->setEnabled(index>=0 && index+1<count());
         downOrder->setEnabled(index>0);
         duplicate->setEnabled(active() && count()<MaxVectorShapes);
@@ -971,27 +1092,35 @@ struct LivePaths::Panel {
         paint->setEnabled(active() && !creating());
         const auto &v=styled();
         width->setValue(v.width);
+        alignment->setCurrentIndex(v.alignment);
+        trimStart.sync(v.trimStart,frame(),!editingBrush());
+        trimEnd.sync(v.trimEnd,frame(),!editingBrush());
+        cornerSize.sync(v.corners,frame(),!editingBrush());
+        restoreCuts->setVisible(!editingBrush() && !v.hiddenSegments.isEmpty());
         weight->setMaximum(std::max(640,qRound(v.width*10)));
         weight->setValue(qRound(v.width*10));
         caps->setCurrentIndex(v.cap==Qt::RoundCap?0:v.cap==Qt::FlatCap?1:2);
         joins->setCurrentIndex(v.join==Qt::RoundJoin?0:v.join==Qt::BevelJoin?1:2);
         if (morph) {
-            const auto frames=morphFrames(s.row().morph);
+            const auto frames=morphFrames(s.graphicRow().morph);
             const bool here=frames.contains(frame());
             first->setEnabled(!frames.isEmpty() && frames.first()<frame());
             next->setEnabled(!frames.isEmpty() && frames.last()>frame());
             freeze->setEnabled(!frames.isEmpty());
-            summary->setText(QString("%1 poses  ·  %2 tracks").arg(frames.size()).arg(s.row().morph.size()));
+            scopeHint->setText(QString("Delete clears frame %1 across all paths. Freeze keeps this pose and removes all %2 poses on this layer.").arg(frame()+1).arg(frames.size()));
+            summary->setText(QString("%1 poses  ·  %2 tracks").arg(frames.size()).arg(s.graphicRow().morph.size()));
             key->setEnabled(hasPoints);
             all->setEnabled(active());
             const bool hasKey=keyed();
             key->setIcon(workspaceIcon(hasKey?Glyph::Keyed:Glyph::Key,hasKey?pathColor:QColor(ui::text)));
             key->setText(hasKey?"Remove key":"Add key");
             curve->setEnabled(hasPoints);
+            inlineCurve->hide();
             for (int i:targets()) {
-                const auto it=s.row().morph.constFind({index,i});
-                if (it!=s.row().morph.cend() && it->contains(frame())) {
-                    ease=it->value(frame()).ease;break;
+                const auto it=s.graphicRow().morph.constFind({index,i});
+                if (it!=s.graphicRow().morph.cend() && it->contains(frame())) {
+                    ease=it->value(frame()).ease;
+                    inlineCurve->showKey(ease,it->value(frame()).curve);break;
                 }
             }
             curve->setCurrentIndex(int(ease));
@@ -1002,13 +1131,13 @@ struct LivePaths::Panel {
             drop->setEnabled(here);
         }
         QString msg;
-        if (!s.row().vectorArt) msg="Select a vector layer.";
-        else if (stackLocked(doc().layers,s.target.row)) msg="Unlock this layer or its parent to edit.";
-        else if (!stackVisible(doc().layers,s.target.row)) msg="Show this layer and its parents to edit.";
+        if (!s.graphicRow().vectorArt) msg="Select a vector layer.";
+        else if (s.targetLocked()) msg="Unlock this layer or its parent to edit.";
+        else if (!s.graphicVisible()) msg="Show this layer and its parents to edit.";
         else if (!s.atSource()) msg=frameEditWarning(doc(),s.target.row,s.target.frame);
         else if (deformed()) msg="Edit the undeformed source before binding.";
         else if (!can) msg="Restore a nonzero layer scale.";
-        else if (s.row().reveal.at(frame())==0) msg="The reveal hides the artwork here.";
+        else if (s.graphicRow().reveal.at(frame())==0) msg="The reveal hides the artwork here.";
         else if (mode==Mode::Pen) msg=pen.isEmpty()?"Click to place a point. Drag to curve.":
             "Return to finish. Click the first point to close.";
         else if (mode==Mode::Add) msg="Click an edge to add an anchor.";
@@ -1044,8 +1173,28 @@ struct LivePaths::Panel {
         radius->setRange(0,4096);
         radius->setSuffix(" px");
         auto *pointBox=section(box,points);
-        position=heading(pointBox,"POINT");
-        auto *xy=row(pointBox);
+        auto *modes=row(pointBox);
+        pointMode=new QButtonGroup(&ui);
+        for (const QString &name:QStringList{"Replace","Add","Subtract"}) {
+            auto *option=textButton(modes,"point"+name,name,name+" point selection");
+            option->setCheckable(true);
+            option->setFixedHeight(38);
+            pointMode->addButton(option,pointMode->buttons().size());
+        }
+        pointMode->button(0)->setChecked(true);
+        connect(pointMode,&QButtonGroup::idClicked,&ui,[this](int id){
+            if (id==0 && selected.size()>1) {
+                selected.clear();
+                sync();repaint();
+            }
+        });
+        auto *detail=row(pointBox);
+        position=heading(detail,"POINT");
+        precision=textButton(detail,"pointPrecision","X / Y","Edit the selected point's coordinates");
+        precision->setCheckable(true);
+        precision->setFixedHeight(36);
+        auto *xy=row(section(pointBox,coordinates));
+        connect(precision,&QPushButton::toggled,&ui,[this]{refreshPosition();});
         x=field<QDoubleSpinBox>(xy,"pathX","X in layer coordinates");
         y=field<QDoubleSpinBox>(xy,"pathY","Y in layer coordinates");
         for (auto *spin:{x,y}) {
@@ -1053,7 +1202,7 @@ struct LivePaths::Panel {
             spin->setPrefix(spin==x?"X   ":"Y   ");
             connect(spin,&QDoubleSpinBox::valueChanged,&ui,[this,spin](double value){
                 if (updating || !active() || selected.size()!=1) return;
-                const QPointF pos=posed(s.row(),frame()).elementAt(*selected.cbegin());
+                const QPointF pos=posed(s.graphicRow(),frame()).elementAt(*selected.cbegin());
                 offset(spin==x ? QPointF(value-pos.x(),0):QPointF(0,value-pos.y()));
             });
         }
@@ -1103,7 +1252,7 @@ struct LivePaths::Panel {
         auto *easing=row(column);
         easing->addWidget(new QLabel("Easing"));
         QStringList names;
-        for (int i=0;i<int(Ease::Custom);++i) names.append(easeName(Ease(i)));
+        for (int i=0;i<int(Ease::Count);++i) names.append(easeName(Ease(i)));
         curve=choice(easing,"morphEase","Outgoing easing for selected keys",names);
         connect(curve,&QComboBox::currentIndexChanged,&ui,[this](int i){
             if (updating || i<0) return;
@@ -1117,18 +1266,45 @@ struct LivePaths::Panel {
                 }
             });
         });
+        inlineCurve=new InlineCurve(column,"morphInlineCurve");
+        inlineCurve->changed=[this](EaseCurve c) {
+            if (updating || !keyed()) return;
+            const auto ids=targets();
+            edit([&](Layer &v){
+                for (int id:ids) {
+                    auto it=v.morph.find({index,id});
+                    if (it!=v.morph.end() && it->contains(frame())) (*it)[frame()].curve=c;
+                }
+            });
+        };
         auto *time=row(column);
         destination=field<QSpinBox>(time,"morphDestination","Destination frame for this layer pose");
         destination->setPrefix("F  ");
         movePose=textButton(time,"morphMove","Move pose","Move all keys on this frame to an empty frame");
-        drop=icon(time,"morphDelete",Glyph::Trash,"Delete all morph keys on this frame");
+        scope=new QPushButton("More · Layer actions");
+        scope->setObjectName("morphScope");scope->setCheckable(true);
+        column->addWidget(scope);
+        auto *actions=section(column,scopeActions);
+        scopeHint=new QLabel;
+        scopeHint->setWordWrap(true);
+        actions->addWidget(scopeHint);
+        drop=new QPushButton("Delete pose on this frame");
+        drop->setObjectName("morphDelete");
+        actions->addWidget(drop);
+        scopeActions->hide();
+        connect(scope,&QPushButton::toggled,scopeActions,&QWidget::setVisible);
         connect(destination,&QSpinBox::valueChanged,&ui,[this]{if (!updating) sync();});
         connect(movePose,&QPushButton::clicked,&ui,[this]{retime();});
         connect(drop,&QPushButton::clicked,&ui,[this]{eraseKeys(true);});
         freeze=new QPushButton("Freeze at this frame");
         freeze->setObjectName("morphFreeze");
         freeze->setToolTip("Keep this pose and clear all morph keys on the layer. Undo restores the animation.");
-        column->addWidget(freeze);
+        actions->addWidget(freeze);
+        auto *cancelScope=new QPushButton("Cancel");
+        cancelScope->setObjectName("morphCancelScope");actions->addWidget(cancelScope);
+        connect(cancelScope,&QPushButton::clicked,&ui,[this]{scope->setChecked(false);});
+        connect(freeze,&QPushButton::clicked,&ui,[this]{scope->setChecked(false);});
+        connect(drop,&QPushButton::clicked,&ui,[this]{scope->setChecked(false);});
         connect(freeze,&QPushButton::clicked,&ui,[this]{freezeAtFrame();});
     }
 
@@ -1141,21 +1317,26 @@ struct LivePaths::Panel {
         edit([&](Layer &v){fn(v.vectorArt->shapes[index]);});
     }
     void buildStyle(QVBoxLayout *box) {
+        snapAnchors=new QCheckBox("Snap to visible path anchors");
+        snapAnchors->setObjectName("pathSnapAnchors");
+        box->addWidget(snapAnchors);
         auto *column=section(box,style);
         auto *bar=row(column);
-        heading(bar,"STROKE");
+        bar->addWidget(new QLabel("Stroke width"));
+        weight=makePropertySlider();
+        weight->setObjectName("pathWeight");
+        weight->setAccessibleName("Stroke width");
+        weight->setRange(0,640);
+        bar->addWidget(weight,1);
         width=field<QDoubleSpinBox>(bar,"pathWidth","Stroke width");
+        styleSliderValue(width,84);
+        bar->setStretchFactor(width,0);
         width->setRange(0,MaxBrushSize);
         width->setSuffix(" px");
         width->setSingleStep(.5);
         connect(width,&QDoubleSpinBox::valueChanged,&ui,[this](double px){
             changeStyle([&](VectorShape &v){v.width=px;});
         });
-        weight=new QSlider(Qt::Horizontal);
-        weight->setObjectName("pathWeight");
-        weight->setAccessibleName("Stroke width");
-        weight->setRange(0,640);
-        column->addWidget(weight);
         connect(weight,&QSlider::sliderPressed,&ui,[this]{
             if (!updating && !editingBrush()) begin(Drag::Width);
         });
@@ -1178,6 +1359,37 @@ struct LivePaths::Panel {
         });
         connect(joins,&QComboBox::currentIndexChanged,&ui,[this](int i){
             changeStyle([&](VectorShape &v){v.join=i==0?Qt::RoundJoin:i==1?Qt::BevelJoin:Qt::MiterJoin;});
+        });
+        alignment=choice(row(column),"pathAlignment","Closed stroke alignment",{"Center","Inside","Outside"});
+        connect(alignment,&QComboBox::currentIndexChanged,&ui,[this](int i){
+            changeStyle([&](VectorShape &v){v.alignment=i;});
+        });
+        auto *detailsToggle=textButton(row(column),"pathTrimDetails","Trim && corners","Show trim and corner values");
+        detailsToggle->setCheckable(true);
+        detailsToggle->setFixedHeight(36);
+        QWidget *trimBox;
+        auto *trimColumn=section(column,trimBox);
+        trimBox->hide();
+        connect(detailsToggle,&QPushButton::toggled,trimBox,&QWidget::setVisible);
+        auto bind=[this,trimColumn](StyleControl &control,QString id,QString name,Track VectorShape::*member){
+            control.build(row(trimColumn),id,name,[this,member](bool toggle,double value){
+                changeStyle([&](VectorShape &v){StyleControl::set(v.*member,frame(),toggle,value);});
+            },member==&VectorShape::corners);
+            penValue(control.value);
+            control.value->setFixedHeight(36);
+            QObject::connect(control.timing,&QPushButton::clicked,&ui,[this,name]{
+                if (ui.propertyRequested) ui.propertyRequested(QString("Path %1 · ").arg(index+1)+name);
+            });
+        };
+        bind(trimStart,"pathTrimStart","Trim start",&VectorShape::trimStart);
+        bind(trimEnd,"pathTrimEnd","Trim end",&VectorShape::trimEnd);
+        bind(cornerSize,"pathCorners","Corners",&VectorShape::corners);
+        restoreCuts=new QPushButton("Restore cuts");
+        restoreCuts->setObjectName("pathRestoreCuts");
+        restoreCuts->setToolTip("Reveal all erased sections of this stroke and keep its point animation.");
+        column->addWidget(restoreCuts);
+        connect(restoreCuts,&QPushButton::clicked,&ui,[this]{
+            changeStyle([](VectorShape &v){v.hiddenSegments.clear();});
         });
         paint=new QPushButton("Fill, stroke && gradient");
         paint->setIcon(workspaceIcon(Glyph::Gradient));
@@ -1263,7 +1475,7 @@ void LivePaths::open(bool morph,bool drawing) {
     p.brush=VectorShape{};
     p.brush.stroke=p.inkColor;
     p.brush.width=std::clamp(std::min(p.doc().size.width(),p.doc().size.height())/120.,1.,12.);
-    p.links->setCurrentIndex(morph || !p.s.row().morph.isEmpty()?0:1);
+    p.links->setCurrentIndex(morph || !p.s.graphicRow().morph.isEmpty()?0:1);
     p.eye->setChecked(true);
     p.eye->setIcon(workspaceIcon(Glyph::Eye));
     p.sync();
@@ -1285,6 +1497,7 @@ bool LivePaths::toggleKey() {return panel->toggle();}
 bool LivePaths::jumpKey(int dir) {return panel->jump(dir);}
 Qt::CursorShape LivePaths::cursorAt(QPointF p,const QTransform &view) const {
     if (!panel->editable()) return Qt::ArrowCursor;
+    if (panel->bar.hit(p)>=0) return Qt::PointingHandCursor;
     if (panel->mode!=Mode::Select) return Qt::CrossCursor;
     if (panel->drag!=Drag::None) return Qt::ClosedHandCursor;
     return panel->hit(p,panel->matrix(view))>=0 ? Qt::OpenHandCursor:Qt::ArrowCursor;

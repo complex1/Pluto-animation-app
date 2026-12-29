@@ -1,5 +1,6 @@
 #pragma once
 #include "canvas.h"
+#include <QPointer>
 
 class QComboBox;
 class QPushButton;
@@ -12,11 +13,17 @@ class RulerBar final : public QWidget {
     QComboBox *list;
     QPushButton *edit,*draw,*show,*snap,*dimensions,*erase,*guides,*symmetry;
     void change(std::function<void(Ruler &)> fn);
+    QPointer<QWidget> formPanel;
+    int formIndex=-1;
+    quint64 formVersion=0;
+    void dismiss();
+    void hideEvent(QHideEvent *) override {dismiss();}
     void properties();
     void resizeEvent(QResizeEvent *) override;
 public:
     RulerBar(Session &,Canvas &);
     std::function<void()> prepare,openGuides,openSymmetry,closeBar;
+    std::function<bool()> resolveTransform;
     void sync();
     void create(RulerKind kind);
     void editing(bool enabled);

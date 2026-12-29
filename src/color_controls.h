@@ -32,6 +32,49 @@ inline void checker(QPainter &p,QRectF r) {
     q.end();
     p.fillRect(r,QBrush(checks));
 }
+// Draw in logical pixels. The extra space around each sample belongs to
+// the same color, so a pen can miss its edge without hitting the next one.
+inline constexpr int swatchSide=10, swatchPitch=22;
+inline constexpr QSize swatchSize{swatchSide,swatchSide};
+inline QIcon swatchIcon(QColor first,QColor second={}) {
+    const int width=second.isValid()?2*swatchSide+3:swatchSide;
+    QPixmap image(width*2,swatchSide*2);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    auto sample=[&](int x,QColor color){
+        const QRect square(QPoint(x,0),swatchSize);
+        if (color.alpha()!=255) checker(painter,square);
+        painter.fillRect(square,color);
+    };
+    sample(0,first);
+    if (second.isValid()) sample(width-swatchSide,second);
+    painter.end();
+    return QIcon(image);
+}
+inline QIcon gradientSwatchIcon(const QGradientStops &stops) {
+    QPixmap image(swatchSize*2);
+    image.setDevicePixelRatio(2);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    const QRect square(QPoint(),swatchSize);
+    checker(painter,square);
+    QLinearGradient ramp(0,0,swatchSide,0);
+    ramp.setStops(stops);
+    painter.fillRect(square,ramp);
+    painter.end();
+    return QIcon(image);
+}
+inline void paletteButton(QPushButton *button,QColor color) {
+    button->setIcon(swatchIcon(color));
+    button->setIconSize(swatchSize);
+    button->setFixedHeight(swatchPitch);
+    button->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setStyleSheet("QPushButton{background:transparent;border:0;padding:0;min-height:0;}"
+                          "QPushButton:hover,QPushButton:focus,QPushButton:pressed{background:rgba(128,128,128,55);}"
+                          "QPushButton:checked{border:1px solid rgba(160,160,160,180);border-radius:4px;}");
+}
 inline void ring(QPainter &p,QPointF at,double radius) {
     p.setBrush(Qt::NoBrush);
     p.setPen(QPen(QColor(12,15,20,210),4));

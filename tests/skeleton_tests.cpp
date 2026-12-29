@@ -222,6 +222,72 @@ void weights() {
     CHECK(skinTransform(s,pose,{20,40},{6}).isIdentity());
     CHECK(skinTransform(s,{},{}).isIdentity());
 }
+void drivenGoal() {
+    auto s=arm();
+    s.bones.append({12,0,"Goal",{130,45},{140,45}});
+    s.chains={{2,2,{}}};
+    s.chains[0].targetBone=12;
+    s.bones[1].maxStretch=1.2;
+    s.bones.last().translation={{0,{{0,0},Ease::Custom,{.1,.8,.3,1.}}},{10,{{15,20}}}};
+    CHECK(validSkeleton(s));
+    auto pose=solve(s,5);
+    CHECK(near(pose.at(2).tail,pose.last().tail,.01) && pose.last().tail.y()>55);
+    auto copy=decodeSkeleton(encodeSkeleton(s));
+    CHECK(copy && *copy==s);
+    s.chains[0].targetBone=9;
+    CHECK(!validSkeleton(s));
+    s.chains[0].targetBone=12;
+    s.bones[1].ignoreIK=true;
+    CHECK(validSkeleton(s) && chainIds(s,s.chains[0])==QVector<int>{2});
+    s.bones[2].ignoreIK=true;
+    CHECK(!validSkeleton(s));
+}
+
+void multiChain() {
+    Skeleton s;
+    s.bones={{1,0,"Root",{0,0},{50,0}},{2,1,"Left",{50,0},{100,0}},
+             {3,1,"Right",{50,0},{50,50}},{4,0,"Follower",{70,0},{110,0}},
+             {5,0,"Follower 2",{70,0},{110,0}}};
+    s.chains={{2,2,{50,50}},{3,2,{50,-50}},{4,1,{}},{5,1,{}}};
+    s.chains[2].targetBone=3;
+    s.chains[3].targetBone=4;
+    CHECK(validSkeleton(s) && usesSharedIK(s));
+    // Both branches meet at the same pivot. Reversing priorities protects
+    // the new first target even if the other goal is out of reach.
+    auto posed=solve(s,0);
+    CHECK(near(posed[1].tail,{50,50}) && near(posed[2].tail,{50,-50}));
+    CHECK(near(posed[0].tail,posed[1].head) && near(posed[0].tail,posed[2].head));
+    CHECK(near(posed[4].tail,posed[3].tail));
+    CHECK(availableIKDrivers(s,3).contains(3));
+    CHECK(!availableIKDrivers(s,1).contains(5));
+    CHECK(!availableIKDrivers(s,0).contains(3));
+    CHECK(decodeSkeleton(encodeSkeleton(s))==s);
+    s.chains[1].targetBone=5;
+    CHECK(!validSkeleton(s) && solve(s,0).isEmpty());
+    s.chains[1].targetBone=0;
+    s.chains[1].target={0,-100};
+    s.chains.move(1,0);
+    posed=solve(s,0);
+    CHECK(near(posed[2].tail,{0,-100}) && near(posed[0].tail,posed[1].head));
+    CHECK(near(posed[0].tail,{0,-50}) && near(posed[4].tail,posed[3].tail));
+    // Explicitly pinned ancestors always take precedence over child chains.
+    s.chains.append({1,1,{50,0}});
+    CHECK(validSkeleton(s));
+    CHECK(near(solve(s,0)[0].tail,{50,0}));
+    s.chains.last().targetBone=4;
+    CHECK(!validSkeleton(s));
+
+    Skeleton chain;
+    chain.bones={{10,0,"Tip",{0,0},{50,0}},{11,0,"Goal",{0,0},{50,0}}};
+    chain.chains={{10,1,{}},{11,1,{}}};
+    chain.chains[0].targetBone=11;
+    chain.chains[1].keys={{0,{{0,50},Ease::Linear}},{20,{{50,0}}}};
+    CHECK(validSkeleton(chain) && usesSharedIK(chain));
+    for (int f:{14,4,18,0,20,14}) {
+        const auto pose=solve(chain,f);
+        CHECK(near(pose.first().tail,pose.last().tail));
+    }
+}
 void storage() {
     auto s=arm();
     Key k{11,Ease::Custom};
@@ -249,10 +315,11 @@ void storage() {
     invalid([](Skeleton &b){b.bones[0].strength=-1;});
     invalid([](Skeleton &b){b.bones[0].translation.insert(MaxFrames,{});});
     invalid([](Skeleton &b){b.bones[0].rotation.keys.insert(-1,{});});
-    invalid([](Skeleton &b){b.chains.append({9,2,{0,0}});});
+    invalid([](Skeleton &b){b.chains.append({2,1,{0,0}});});
     invalid([](Skeleton &b){b.chains.first().count=3;});
     invalid([](Skeleton &b){b.chains.first().stretch=MaxIKStretch+.1;});
-    invalid([](Skeleton &b){b.chains.first().keys[0].ease=Ease::Custom;});
+    invalid([](Skeleton &b){b.chains.first().keys[0].ease=Ease::Count;});
+    invalid([](Skeleton &b){b.chains.first().keys[0].curve.x1=2.;});
     for (const auto &name : {"head","tail","rotation","translation","independent","strength"}) {
         auto malformed=encodeSkeleton(s);
         auto bones=malformed["bones"].toArray();
@@ -266,6 +333,7 @@ void storage() {
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     try {
+        drivenGoal(); multiChain();
         fk();plantedHand();limitsAndReach();longChains();variableChains();weights();storage();
         std::cout<<"Hierarchy, planted IK, limits, long chains, binding, random seeks and storage passed\n";
     } catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}

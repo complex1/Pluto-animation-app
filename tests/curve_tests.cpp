@@ -64,6 +64,91 @@ void curves() {
     CHECK(!m.valid());
 }
 
+void tunedPresets() {
+    Key key{0,Ease::EaseIn};
+    CHECK(key.curve.encode().size()==5 && close(keyProgress(key,5,10),.25));
+    key.curve.strength=.5;
+    CHECK(close(keyProgress(key,5,10),.375));
+    key.curve.strength=0;
+    CHECK(close(keyProgress(key,5,10),.5));
+    key.step=3;
+    CHECK(close(keyProgress(key,5,10),.3) && keyProgress(key,10,10)==1);
+    key.ease=Ease::Hold;
+    CHECK(keyProgress(key,5,10)==0);
+    key.step=1;
+    key.curve.strength=1;
+    for (auto preset:{Ease::Back,Ease::Bounce,Ease::Elastic}) {
+        key.ease=preset;
+        key.curve={};
+        const double original=keyProgress(key,5,10);
+        key.curve.amplitude=2;
+        CHECK(!close(keyProgress(key,5,10),original));
+        key.curve.period=.16;
+        CHECK(keyProgress(key,0,10)==0 && keyProgress(key,10,10)==1);
+    }
+    auto c=key.curve;
+    c.period=.3;
+    CHECK(!close(keyProgress(key,3,10),keyProgress(Key{0,Ease::Elastic,1,{},{},c},3,10)));
+    key.ease=Ease::Custom;
+    CHECK(close(keyProgress(key,3,10),EaseCurve{}.value(.3)));
+    key.ease=Ease::Elastic;
+    const auto encoded=key.curve.encode();
+    CHECK(encoded.size()==8 && EaseCurve::decode(encoded)==key.curve);
+    CHECK(!EaseCurve::decode(encoded,22));
+    for (int i:{5,6,7}) {
+        auto bad=encoded;
+        bad[i]=-1;
+        CHECK(!EaseCurve::decode(bad));
+        bad[i]=4;
+        CHECK(!EaseCurve::decode(bad));
+        bad[i]=false;
+        CHECK(!EaseCurve::decode(bad));
+    }
+    PointKey point{{2,3},key.ease,key.curve};
+    CHECK(readPointTuple(pointTuple(4,point))==point);
+    Skeleton rig;
+    auto &bone=rig.bones.emplaceBack(Bone{1,0,"Arm",{0,0},{24,0}});
+    bone.rotation.keys[0]=key;
+    bone.translation[0]=point;
+    CHECK(decodeSkeleton(encodeSkeleton(rig))==rig);
+    auto shadow=makeEffect(Fx::Shadow);
+    shadow.params[0].keys[0]=key;
+    shadow.colorKeys[0]={Qt::red,key.ease,key.curve};
+    const auto effects=encodeEffects({shadow});
+    CHECK(decodeEffects(effects)==Effects{shadow} && !decodeEffects(effects,16));
+
+    // Unmodified presets and custom graphs stay readable in standard files.
+    for (bool tune:{false,true}) {
+        Project project{Document::create(false),{},0};
+        auto &motion=project.doc.layers[0].motion;
+        motion.tracks[Rotation].keys={{0,key},{12,custom(75)}};
+        if (!tune) motion.tracks[Rotation].keys[0].curve=EaseCurve{};
+        QTemporaryDir dir;
+        QString error;
+        CHECK(dir.isValid() && save(dir.path(),project,error));
+        QFile manifest(dir.filePath("manifest.json"));
+        CHECK(manifest.open(QIODevice::ReadOnly));
+        const auto json=QJsonDocument::fromJson(manifest.readAll()).object();
+        CHECK(json["schema"].toInt()==(tune ? 23 : 16));
+        const auto copy=load(dir.path(),error);
+        CHECK(copy && copy->doc.layers[0].motion==motion);
+    }
+    // A tuned pin must upgrade the wrapper even with no layer motion.
+    Project puppet{Document::create(false),{},0};
+    auto &art=puppet.doc.layers[0].drawings[0].artwork[0];
+    auto &pin=art.puppet.emplace().pins.emplaceBack();
+    pin.rest={24,22};
+    pin.rotation.keys={{0,key},{12,{90}}};
+    QTemporaryDir output;
+    QString why;
+    CHECK(output.isValid() && save(output.path(),puppet,why));
+    QFile header(output.filePath("manifest.json"));
+    CHECK(header.open(QIODevice::ReadOnly));
+    CHECK(QJsonDocument::fromJson(header.readAll()).object()["schema"].toInt()==23);
+    const auto restored=load(output.path(),why);
+    CHECK(restored && restored->doc.layers[0].drawings[0].artwork[0].puppet==art.puppet);
+}
+
 void loops() {
     Motion m;
     auto &x=m.tracks[PositionX];
@@ -142,6 +227,8 @@ void rejectMalformedTiming(const QTemporaryDir &dir) {
         CHECK(!load(dir.path(),error));
     };
     auto key=keys.first().toArray();
+    key[6]=QJsonArray{.2,.9,.6,1.5,true,.8,2.,.15};
+    reject(0,key); // A tuned curve cannot be smuggled into the old schema.
     key[6]=QJsonArray{.2,.9,.6,1.5,false};
     reject(0,key); // Overshoot is disabled.
     key[6]=QJsonArray{.2,.9,1.01,1.5,true};
@@ -206,6 +293,7 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
         curves();
+        tunedPresets();
         loops();
         aligned();
         keysAndRendering();

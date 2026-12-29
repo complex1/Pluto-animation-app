@@ -11,6 +11,14 @@ namespace {
 #define CHECK(expr) do { if (!(expr)) throw std::runtime_error("Line " + std::to_string(__LINE__) + " " #expr); } while (false)
 
 void deadlines() {
+    const int bounce[]={3,4,5,4,3,2,3,4};
+    for (int i=0;i<8;++i) {
+        const auto step=silentPlayback(i*100,10,3,2,5,PreviewMode::Boomerang);
+        CHECK(!step.finished && step.frame==bounce[i]);
+        const auto once=silentPlayback(i*100,10,3,2,5,PreviewMode::Once);
+        CHECK(once.finished==(i>=3) && once.frame==std::min(5,3+i));
+        CHECK(silentPlayback(i*100,10,3,3,3,PreviewMode::Boomerang).frame==3);
+    }
     for (int fps=1;fps<=MaxFps;++fps) {
         qint64 clock=0;
         for (int i=0;i<fps*60;++i) {

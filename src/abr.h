@@ -4,7 +4,8 @@
 namespace cel {
 struct AbrPreset {
     Brush brush;
-    double width=16;
+    double width=16,strength=100;
+    QStringList warnings{};
 };
 struct AbrImport {
     QVector<AbrPreset> presets;

@@ -17,14 +17,22 @@ public:
     std::function<void()> prepare, changed, editSource;
     std::function<void(int)> chooseRow, seek;
     std::function<void(QString)> notice;
+    std::function<void(int,int,bool)> previewRange;
+    bool sceneMode=false;
     void sync(bool inSource);
     void addMarker();
     void applyMarker(int index);
+    QWidget *favoriteBar();
+    void syncFavorites(bool visible);
     void removeTime();
     QSize sizeHint() const override { return {285,580}; }
 
 private:
     Session &s;
+    QHash<QString,QVector<FrameMarker>> favorites;
+    QWidget *pins=nullptr;
+    QVector<QPushButton *> shortcuts;
+    void pin(int index);
     QComboBox *instances;
     QLabel *title, *frame, *sourceName, *count, *hint, *status, *sourceFrame;
     QPushButton *edit, *create, *rename, *erase, *previous, *next, *remove;

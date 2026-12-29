@@ -1,3 +1,5 @@
+#include "pen_value.h"
+#include "slider_style.h"
 #include "live_onion.h"
 #include "ui_theme.h"
 #include "canvas.h"
@@ -46,7 +48,6 @@ struct SideWidgets {
     QPushButton *tint,*pin;
     QSpinBox *frame,*count;
     QSlider *opacity;
-    QLabel *value;
 };
 
 QString number(int f) {return f<0 ? QString("—") : QString::number(f+1).rightJustified(2,'0');}
@@ -88,12 +89,18 @@ struct LiveOnion::Panel {
     QPushButton *eye,*original,*fade,*find,*modeButtons[3],*flips[3],*which[2];
     QPushButton *pinCount[2],*align,*autoMix,*pins[4];
     QComboBox *layers,*countBy,*path;
+    QPushButton *behind,*wrap,*linked,*more;
     SideWidgets controls[2];
     QWidget *traceBox,*assistBox;
     QDoubleSpinBox *fields[4];
     InlineColor *colors;
     QSlider *mix;
-    QLabel *percent,*hint;
+    QLabel *hint,*nextMark;
+    QFrame *actions;
+    QPushButton *prior,*following,*home,*back,*quickAlign,*snapTrace;
+    std::optional<QPointF> cursor;
+    void shortcuts();
+    void placeShortcuts();
 
     Panel(LiveOnion &owner,Session &session,Canvas &widget)
         :ui(owner),s(session),canvas(widget),view(widget.onions) { build(); }
@@ -186,9 +193,13 @@ void LiveOnion::Panel::build() {
         b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);r->addWidget(b,1);return b;
     };
     const auto slider=[](QBoxLayout *r,QString id,QString name) {
-        auto *w=new QSlider(Qt::Horizontal);
-        w->setObjectName("onion"+id);w->setRange(0,100);w->setMinimumWidth(38);
-        w->setAccessibleName(name);w->setToolTip(name);r->addWidget(w,1);return w;
+        auto *w=makePropertySlider();
+        w->setObjectName("onion"+id);w->setRange(0,100);
+        w->setAccessibleName(name);w->setToolTip(name);r->addWidget(w,1);
+        auto *readout=percentageReadout(w);
+        penValue(readout);
+        r->addWidget(readout);
+        return w;
     };
     auto *top=row(column);
     label(top,"ONION SKIN",true);top->addStretch();
@@ -208,6 +219,40 @@ void LiveOnion::Panel::build() {
     });
     find=tool(sourceBar,"Painted",Glyph::KeyBetween,"Pin the nearest painted poses, skipping blank drawings",
         [this]{painted();});
+    more=tool(sourceBar,"Additional",Glyph::Layers,"Include additional drawing layers",[this]{
+        QMenu menu;
+        const auto &doc=s.project.doc;
+        auto *clear=menu.addAction("Primary only");
+        menu.addSeparator();
+        for (int i=0;i<doc.layers.size();++i) {
+            const auto &layer=doc.layers.at(i);
+            if (!usable(doc,i)) continue;
+            auto *a=menu.addAction(QString("%1   %2").arg(i+1).arg(layer.name));
+            a->setCheckable(true);
+            a->setData(layer.id);
+            a->setChecked(i==canvas.onionRow() || view.extraLayers.contains(layer.id));
+            a->setEnabled(i!=canvas.onionRow());
+        }
+        auto *choice=menu.exec(more->mapToGlobal(more->rect().bottomLeft()));
+        if (!choice) return;
+        if (choice==clear) view.extraLayers.clear();
+        else if (choice->isChecked()) view.extraLayers.insert(choice->data().toInt());
+        else view.extraLayers.remove(choice->data().toInt());
+        canvas.onion=true;
+        update(true);
+    });
+    more->setCheckable(true);
+    auto *display=row(column);
+    behind=button(display,"Behind","Behind",[this]{view.behind=!view.behind;update();});
+    wrap=button(display,"Wrap","Wrap",[this]{view.wrap=!view.wrap;update();});
+    linked=button(display,"Link","Link α",[this]{
+        view.linked=!view.linked;
+        if (view.linked) ghost(1).opacity=ghost(0).opacity;
+        update();
+    });
+    behind->setToolTip("Draw onion skins behind the artwork");
+    wrap->setToolTip("Wrap references across the playback range");
+    linked->setToolTip("Link previous and next opacity");
     auto *options=row(column);
     countBy=combo(options,"CountBy","Count references by drawings or frames");
     countBy->addItems({"Distinct drawings","Adjacent frames"});
@@ -231,25 +276,32 @@ void LiveOnion::Panel::build() {
             setPin(i,ref(i).pinned<0?frame(i):-1);
         });
         c.pin->setCheckable(true);
-        c.frame=new QSpinBox;
+        c.frame=new QSpinBox;penValue(c.frame);c.frame->setProperty("penRate",.125);
         c.frame->setObjectName("onion"+id+"Frame");c.frame->setKeyboardTracking(false);
         c.frame->setToolTip(id+" · Choose an exact frame to pin");
-        c.frame->setAccessibleName(c.frame->toolTip());c.frame->setFixedWidth(69);
+        c.frame->setAccessibleName(c.frame->toolTip());
+        c.frame->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        c.frame->setFixedSize(58,SliderRowHeight);
         c.frame->setAlignment(Qt::AlignCenter);r->addWidget(c.frame);
         connect(c.frame,&QSpinBox::valueChanged,&ui,[this,i](int f){if (!busy) setPin(i,f-1);});
-        c.count=new QSpinBox;c.count->setRange(0,8);c.count->setPrefix("×");
+        c.count=new QSpinBox;penValue(c.count);c.count->setRange(0,8);c.count->setPrefix("×");
         c.count->setObjectName("onion"+id+"Count");
         c.count->setToolTip(id+" · Number of references");c.count->setAccessibleName(c.count->toolTip());
-        c.count->setFixedWidth(43);r->addWidget(c.count);
+        c.count->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        c.count->setFixedSize(32,SliderRowHeight);r->addWidget(c.count);
         connect(c.count,&QSpinBox::valueChanged,&ui,[this,i](int n){
             if (!busy) {ghost(i).count=n;update();}
         });
+        label(r,"α")->setToolTip(id+" opacity");
         c.opacity=slider(r,id+"Opacity",id+" opacity");
-        c.value=label(r,"");c.value->setFixedWidth(34);c.value->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
         connect(c.opacity,&QSlider::valueChanged,&ui,[this,i](int v){
             if (busy) return;
             ghost(i).opacity=v/100.;
-            controls[i].value->setText(QString::number(v)+"%");
+            if (view.linked) {
+                ghost(1-i).opacity=ghost(i).opacity;
+                const QScopedValueRollback guard(busy,true);
+                controls[1-i].opacity->setValue(v);
+            }
             canvas.update();
         });
     }
@@ -290,13 +342,22 @@ void LiveOnion::Panel::build() {
         setup.poses[side]={ink[side].center()};
         setup.pair={};updateTransforms();update(true);
     });
+    auto *precise=tool(targets,"Precision",Glyph::Sliders,"Exact offsets, rotation and scale",[]{});
+    precise->setCheckable(true);
+    auto *exact=new QWidget;
+    auto *numbers=new QVBoxLayout(exact);
+    numbers->setContentsMargins(0,0,0,0);
+    trace->addWidget(exact);
+    exact->hide();
+    connect(precise,&QPushButton::toggled,exact,&QWidget::setVisible);
     const QString names[]={"X","Y","Angle","Scale"};
     for (int i=0;i<4;i+=2) {
-        auto *r=row(trace);
+        auto *r=row(numbers);
         for (int j=i;j<i+2;++j) {
             label(r,names[j]);
             auto *field=new QDoubleSpinBox;
             field->setRange(j<2?-50000:j==2?-360.:1.,j<2?50000:j==2?360.:10000.);
+            penValue(field);
             field->setDecimals(1);field->setKeyboardTracking(false);
             field->setSuffix(j<2?"":j==2?"°":"%");
             field->setObjectName("onion"+names[j]);field->setAccessibleName("Reference "+names[j]);
@@ -328,7 +389,6 @@ void LiveOnion::Panel::build() {
     auto *blend=row(assist);
     label(blend,"Mix");
     mix=slider(blend,"Mix","Blend position and angle between the poses");
-    percent=label(blend,"");percent->setFixedWidth(37);
     autoMix=tool(blend,"Auto",Glyph::Timeline,"Use the current frame's timing",[this]{
         setup.pair.mix=-1;updateTransforms();update();
     });
@@ -336,12 +396,76 @@ void LiveOnion::Panel::build() {
     connect(mix,&QSlider::valueChanged,&ui,[this](int v){
         if (busy) return;
         setup.pair.mix=v;updateTransforms();
-        percent->setText(QString::number(v)+"%");autoMix->setChecked(false);
+        autoMix->setChecked(false);
         canvas.update();
     });
     hint=label(column,"");
     hint->setWordWrap(true);hint->setStyleSheet(ui::style("font-size:11px;color:@muted;"));
     column->addStretch();
+    actions=new QFrame(&canvas);
+    actions->setObjectName("onionActions");
+    actions->setStyleSheet(ui::style("#onionActions{background:@panel;border:1px solid @edge;border-radius:6px;}"));
+    auto *tools=new QHBoxLayout(actions);
+    tools->setSpacing(3);tools->setContentsMargins(5,4,5,4);
+    nextMark=new QLabel;
+    tools->addWidget(nextMark);
+    auto quick=[&](QString id,Glyph icon,QString label,auto fn) {
+        auto *item=new QPushButton;
+        item->setObjectName("onionQuick"+id);
+        iconButton(item,icon,label,36);
+        tools->addWidget(item);
+        QObject::connect(item,&QPushButton::clicked,&ui,fn);
+        return item;
+    };
+    prior=quick("Previous",Glyph::Previous,"Previous pose",[this]{which[0]->click();});
+    following=quick("Next",Glyph::Next,"Next pose",[this]{which[1]->click();});
+    snapTrace=quick("Snap",Glyph::Magnet,"Snap to 15°",[]{});
+    snapTrace->setCheckable(true);
+    home=quick("Reset",Glyph::Reset,"Reset this pose",[this]{ui.findChild<QPushButton *>("onionHome")->click();});
+    back=quick("Back",Glyph::Undo,"Back one landmark",[this]{
+        auto &pair=setup.pair;
+        for(int i=3;i>=0;--i) if ((pair.two || !(i%2)) && pair.placed[i]) {
+            pair.placed[i]=false;pair.selected=i;pair.aligned=false;
+            updateTransforms();update(true);break;
+        }
+    });
+    quickAlign=quick("Align",Glyph::Target,"Align or edit pins",[this]{align->click();});
+    quickAlign->setText("Align");quickAlign->setFixedWidth(65);
+    auto *draw=quick("Draw",Glyph::Pen,"Draw over poses",[this]{setMode(Draw);});
+    draw->setText("Draw");draw->setFixedWidth(64);
+    actions->hide();
+}
+
+void LiveOnion::Panel::shortcuts() {
+    if (!ui.isVisible() || !canvas.onion || mode==Draw || held>=0 || canvas.playing ||
+        canvas.cameraPreview || drag.handle!=Idle) {actions->hide();return;}
+    const auto &pair=setup.pair;
+    for (auto *b:{prior,following,home,snapTrace}) b->setVisible(mode==Trace);
+    prior->setEnabled(which[0]->isEnabled());following->setEnabled(which[1]->isEnabled());
+    prior->setIcon(workspaceIcon(Glyph::Previous,color(0)));
+    following->setIcon(workspaceIcon(Glyph::Next,color(1)));
+    back->setVisible(mode==Assist);
+    back->setEnabled(pair.placed[0] || pair.placed[2] || (pair.two && (pair.placed[1] || pair.placed[3])));
+    quickAlign->setVisible(mode==Assist);
+    quickAlign->setEnabled(align->isEnabled());
+    quickAlign->setText(pair.aligned?"Pins":"Align");
+    const int mark=pair.selected>=0 ? pair.selected : pair.missing();
+    const auto tone=color(mode==Trace ? side : std::max(0,mark)/2);
+    nextMark->setText(mode==Trace?QString("F%1").arg(frame(side)+1):mark>=0?
+        QString("F%1 · %2").arg(frame(mark/2)+1).arg(mark%2?"B":"A"):pair.aligned?"Aligned":"Ready");
+    nextMark->setStyleSheet(QString("border-left:3px solid %1;padding:2px 5px;").arg(tone.name()));
+    actions->adjustSize();
+    placeShortcuts();actions->show();actions->raise();
+}
+
+void LiveOnion::Panel::placeShortcuts() {
+    const auto box=mode==Trace ? (setup.poses[side].matrix()*canvas.sceneTransform()).mapRect(ink[side]) :
+        canvas.sceneTransform().mapRect(ink[0].united(ink[1]));
+    int y=qRound(box.bottom()+18);
+    if(y+actions->height()>canvas.height()-6) y=qRound(box.top())-actions->height()-30;
+    if(y<6) y=canvas.height()-actions->height()-10;
+    actions->move(std::clamp(qRound(box.center().x())-actions->width()/2,4,std::max(4,canvas.width()-actions->width()-4)),
+                  std::clamp(y,4,std::max(4,canvas.height()-actions->height()-4)));
 }
 
 
@@ -375,7 +499,7 @@ void LiveOnion::Panel::syncView() {
     for (int i=0;i<2;++i) {
         int &pin=ref(i).pinned;
         if (pin<0) continue;
-        if (row<0 || (i ? pin<=now : pin>=now) || pin>=doc.extent() ||
+        if (row<0 || !view.validSide(pin,now,doc.length,i?1:-1) || pin>=doc.extent() ||
             !doc.layers.at(row).at(layerFrame(doc,row,pin))) pin=-1;
     }
     if (!canvas.onion) mode=Draw;
@@ -421,6 +545,10 @@ void LiveOnion::Panel::sync() {
     const auto &doc=s.project.doc;
     const auto &g=doc.spacing;
     eye->setIcon(workspaceIcon(canvas.onion?Glyph::Eye:Glyph::EyeOff,canvas.onion?handleColor:QColor(ui::dim)));
+    more->setChecked(!view.extraLayers.isEmpty());
+    behind->setChecked(view.behind);
+    wrap->setChecked(view.wrap);
+    linked->setChecked(view.linked);
     original->setChecked(view.original);
     fade->setChecked(view.fade);
     countBy->setCurrentIndex(canvas.frameMode?1:0);
@@ -446,8 +574,9 @@ void LiveOnion::Panel::sync() {
         auto &w=controls[i];
         const auto &settings=ghost(i);
         const int f=frame(i);
-        const int minimum=i ? current+2 : 1;
-        const int maximum=i ? doc.extent() : current;
+        const bool cycle=view.cycles(current,doc.length);
+        const int minimum=cycle ? view.first+1 : i ? current+2 : 1;
+        const int maximum=cycle ? view.end(doc.length)+1 : i ? doc.extent() : current;
         const bool pinned=ref(i).pinned>=0;
         const auto style=QString("QPushButton{padding:0;background:%1;border-radius:7px;"
             "border:2px solid %2;}").arg(settings.color.name(),i==colorSide?"#ffffff":ui::panel);
@@ -461,7 +590,6 @@ void LiveOnion::Panel::sync() {
         w.frame->setValue((pinned?ref(i).pinned:f)+1);
         w.count->setValue(settings.count);
         w.opacity->setValue(qRound(settings.opacity*100));
-        w.value->setText(QString::number(w.opacity->value())+"%");
         which[i]->setText((i?"Next  ":"Previous  ")+number(f));
         which[i]->setEnabled(f>=0);
         which[i]->setChecked(side==i);
@@ -498,7 +626,6 @@ void LiveOnion::Panel::sync() {
     }
     path->setCurrentIndex(pair.path+1);
     mix->setValue(qRound(100*fraction()));
-    percent->setText(QString::number(mix->value())+"%");
     autoMix->setChecked(pair.mix<0);
     QString help;
     if (source<0) help="Choose a visible drawing layer for references.";
@@ -512,6 +639,7 @@ void LiveOnion::Panel::sync() {
     } else if (!haveBoth()) help="Find a drawing on each side to use Assist. Option/Alt-click the ruler to pin one.";
     else help="Hold 1, 2 or 3 on the canvas to flip. Option/Alt-click the ruler to pin a frame.";
     hint->setText(help);
+    shortcuts();
 }
 
 void LiveOnion::Panel::update(bool focus) {
@@ -537,7 +665,7 @@ void LiveOnion::Panel::setPin(int i,int f) {
     if (ui.prepare) ui.prepare();
     const auto &doc=s.project.doc;
     const int row=canvas.onionRow();
-    if (f>=0 && (row<0 || (i ? f<=s.target.frame : f>=s.target.frame) || f>=doc.extent() ||
+    if (f>=0 && (row<0 || !view.validSide(f,s.target.frame,doc.length,i?1:-1) || f>=doc.extent() ||
         !doc.layers.at(row).at(layerFrame(doc,row,f)))) {
         if (ui.notice) ui.notice("Choose a frame with a drawing on the reference layer.");
     } else {
@@ -595,7 +723,10 @@ void LiveOnion::Panel::painted() {
 double LiveOnion::Panel::fraction() const {
     if (setup.pair.mix>=0) return setup.pair.mix/100.;
     if (!haveBoth()) return .5;
-    return double(current-frame(0))/(frame(1)-frame(0));
+    const int span=view.end(s.project.doc.length)-view.first+1;
+    const int a=frame(0)>current ? frame(0)-span : frame(0);
+    const int b=frame(1)<current ? frame(1)+span : frame(1);
+    return b>a ? double(current-a)/(b-a) : .5;
 }
 
 std::optional<OnionAlignment> LiveOnion::Panel::alignment() const {
@@ -690,6 +821,14 @@ void LiveOnion::Panel::paint(QPainter &p,const QTransform &stage) const {
     }
     if (mode==Assist && haveBoth()) {
         const auto &pair=setup.pair;
+        const int expected=pair.selected>=0?pair.selected:pair.missing();
+        if (cursor && expected>=0 && drag.handle==Idle) {
+            QPointF at=*cursor+QPointF(14,-27);
+            at.setX(std::clamp(at.x(),3.,std::max(3.,canvas.width()-105.)));
+            at.setY(std::clamp(at.y(),3.,std::max(3.,canvas.height()-24.)));
+            badge(p,at,QString("%1 F%2 · %3").arg(expected<2?"Prev":"Next").arg(frame(expected/2)+1)
+                     .arg(expected%2?"B":"A"),color(expected/2));
+        }
         for (int i=0;i<2;++i) {
             const auto tone=color(i);
             if (!pair.aligned) {
@@ -731,9 +870,20 @@ bool LiveOnion::Panel::press(QPointF pos,const QTransform &stage) {
     drag.saved=setup;
     drag.start=stage.inverted().map(pos);
     if (mode==Trace && frame(side)>=0) {
+        // An exposed part of the opposite ghost selects that pose. Keep the
+        // active target in overlap regions and around its rotation handle.
+        const auto contains=[&](int i){
+            const auto map=setup.poses[i].matrix()*stage;
+            return frame(i)>=0 && ink[i].contains(map.inverted().map(pos));
+        };
+        if (!contains(side) && contains(1-side) && QLineF(pos,knob(stage)).length()>16) {
+            side=1-side;
+            update(true);
+        }
         const auto pivot=stage.map(setup.poses[side].pivot+setup.poses[side].shift);
-        drag.handle=QLineF(pos,pivot).length()<=10 ? Pivot :
-            QLineF(pos,knob(stage)).length()<=13 ? Rotate : Translate;
+        actions->hide();
+        drag.handle=QLineF(pos,pivot).length()<=13 ? Pivot :
+            QLineF(pos,knob(stage)).length()<=16 ? Rotate : Translate;
         return true;
     }
     if (mode==Assist && haveBoth()) {
@@ -743,6 +893,7 @@ bool LiveOnion::Panel::press(QPointF pos,const QTransform &stage) {
                 if (ui.notice) ui.notice("Choose Free arc to adjust this position.");
                 return false;
             }
+            actions->hide();
             drag.handle=Bend;
             return true;
         }
@@ -757,6 +908,7 @@ bool LiveOnion::Panel::press(QPointF pos,const QTransform &stage) {
             }
         }
         if (drag.pin<0) return false;
+        actions->hide();
         drag.handle=Pin;
         place(drag.pin,drag.start);
         return true;
@@ -789,7 +941,7 @@ void LiveOnion::Panel::move(QPointF pos,const QTransform &stage,Qt::KeyboardModi
             const auto u=drag.start-center,w=v-center;
             const double change=std::atan2(w.y(),w.x())-std::atan2(u.y(),u.x());
             pose.angle=std::remainder(saved.angle+qRadiansToDegrees(change),360.);
-            if (mods.testFlag(Qt::ShiftModifier)) pose.angle=15.*qRound(pose.angle/15.);
+            if (snapTrace->isChecked() || mods.testFlag(Qt::ShiftModifier)) pose.angle=15.*qRound(pose.angle/15.);
             pose.scale=std::clamp(saved.scale*std::hypot(w.x(),w.y())/
                 std::max(.00001,std::hypot(u.x(),u.y())),.01,100.);
         }
@@ -829,7 +981,7 @@ void LiveOnion::Panel::flip(int slot) {
         if (target<0) return;
         held=slot;view.flipFrame=target;
     }
-    if (wasFlipping!=(view.flipFrame>=0) && ui.flipChanged) ui.flipChanged();
+    if (wasFlipping!=(view.flipFrame>=0)) {shortcuts();if (ui.flipChanged) ui.flipChanged();}
     canvas.update();
 }
 
@@ -843,6 +995,7 @@ void LiveOnion::resetScene() {
     auto &p=*panel;
     p.flip(-1);p.drag={};p.source=p.current=-1;
     p.view.layerId=-1;
+    p.view.extraLayers.clear();
     p.mode=Draw;p.colorSide=-1;p.clearPins();
     for (auto &frames:p.frames) frames.clear();
 }
@@ -877,10 +1030,19 @@ Qt::CursorShape LiveOnion::cursorAt(QPointF,const QTransform &) const {
 }
 void LiveOnion::hideEvent(QHideEvent *event) {
     panel->flip(-1);
+    panel->actions->hide();
     QWidget::hideEvent(event);
 }
 bool LiveOnion::eventFilter(QObject *receiver,QEvent *event) {
     if (receiver==&panel->canvas) {
+        if (event->type()==QEvent::Paint && !panel->actions->isHidden()) panel->placeShortcuts();
+        if (isVisible() && panel->mode==Assist && panel->drag.handle==Idle) {
+            if (event->type()==QEvent::MouseMove || event->type()==QEvent::TabletMove) {
+                panel->cursor=static_cast<QSinglePointEvent *>(event)->position();
+                panel->canvas.update();
+            }
+            if (event->type()==QEvent::Leave) {panel->cursor.reset();panel->canvas.update();}
+        }
         if (event->type()==QEvent::FocusOut || event->type()==QEvent::WindowDeactivate ||
             event->type()==QEvent::Hide) panel->flip(-1);
         if (isVisible() && !panel->canvas.editingShape() &&

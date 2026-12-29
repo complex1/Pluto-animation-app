@@ -86,6 +86,31 @@ void samples() {
     CHECK(f.c.onionFrames(-1).size()==8);
 }
 
+void wrapAndPlacement() {
+    Shot f;
+    f.c.onion=true;
+    f.c.onions.wrap=true;
+    f.c.onions.first=6;
+    f.c.onions.last=18;
+    f.s.select({0,6});
+    CHECK(f.c.onionFrames(-1)==QVector<int>({18,14}));
+    f.c.frameMode=true;
+    f.c.onions.last=7;
+    CHECK(f.c.onionFrames(-1)==QVector<int>({7}));
+    CHECK(f.at(180)==Qt::green);
+    f.c.onions.behind=true;
+    CHECK(f.at(180)==Qt::red);
+    f.c.frameMode=false;
+    f.c.onions.wrap=false;
+    const int id=f.doc.layers.first().id;
+    f.doc.layers.prepend({f.doc.nextId++,"Empty",true,false,{f.doc.blankDrawing(0,24)}});
+    CHECK(f.at(110)==Qt::white);
+    f.c.onions.extraLayers.insert(id);
+    CHECK(f.at(110)==Qt::blue);
+    f.doc.layers[1].visible=false;
+    CHECK(f.at(110)==Qt::white);
+}
+
 void rendering() {
     Shot f;
     f.c.onion=true;
@@ -295,7 +320,7 @@ void groups() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
-        samples();rendering();sourceAndFlip();registrationAndZoom();strokeDamage();dirtyRepaint();groups();exportIsolation();
+        samples();wrapAndPlacement();rendering();sourceAndFlip();registrationAndZoom();strokeDamage();dirtyRepaint();groups();exportIsolation();
         std::cout<<"Onion reference lookup, projection, registration, quick flip and isolation passed.\n";
     } catch (const std::exception &error) {
         std::cerr<<error.what()<<'\n';return 1;

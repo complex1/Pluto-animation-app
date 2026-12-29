@@ -18,8 +18,8 @@ private:
 };
 
 QVector<QPointF> simplifySpacingLine(const QVector<QPointF> &raw,double tolerance);
-enum class SpacingEase { Linear, SlowIn, SlowOut, Smooth };
-QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease);
+QVector<SpacingPoint> spaceEvenly(int first,int last,int step,SpacingEase ease,const EaseCurve &curve={});
+int spacingHoldEnd(const SpacingPath &,int index);
 // A point also owns held frames up to the next mark or the inclusive end.
 int spacingIndexAt(const SpacingPath &,int frame);
 

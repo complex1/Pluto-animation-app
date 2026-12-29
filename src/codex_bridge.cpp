@@ -1,5 +1,6 @@
 #include "codex_bridge.h"
 #include "codex_actions.h"
+#include "symbols.h"
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
@@ -86,8 +87,8 @@ QString CodexBridge::token() const {
         .arg(s.project.doc.activeScene).arg(s.target.frame).arg(s.row().id).arg(s.target.art);
 }
 
-QJsonObject CodexBridge::result(bool details,int preview) const {
-    const auto &doc=s.project.doc;
+QJsonObject CodexBridge::result(bool details,int preview,const Document *draft) const {
+    const auto &doc=draft?*draft:s.project.doc;
     auto answer=details ? codexSceneInfo(doc) : QJsonObject{};
     answer["ok"]=true;
     answer["token"]=token();
@@ -129,7 +130,7 @@ QJsonObject CodexBridge::handle(const QJsonObject &q) {
     if (op!="preview" && q["token"].toString()!=token())
         return failure("The live canvas changed. Read status again and review the current scene before editing.");
 
-    if (op=="preview" || op=="show" || op=="apply") {
+    if (op=="preview" || op=="show" || op=="apply" || op=="rehearse") {
         const int frame=q.contains("frame") || op=="show" ? q["frame"].toInt() : s.target.frame+1;
         if (frame<1 || frame>doc.extent()) return failure("Frame is outside the active timeline.");
         if (op=="preview") return result(false,frame-1);
@@ -138,7 +139,40 @@ QJsonObject CodexBridge::handle(const QJsonObject &q) {
         } else {
             auto draft=doc;
             QString error;
-            if (!applyCodexActions(draft,q["actions"].toArray(),error)) return failure(error);
+            auto actions=q["actions"].toArray();
+            if (q.contains("makeUnique")) {
+                // Duplicate the enclosing rig first, then redirect only its
+                // pose changes. Never commit a copy if any cue fails.
+                const int id=q["makeUnique"].toInt(-1);
+                int row=-1;
+                for (int i=0;i<draft.layers.size();++i)
+                    if (draft.layers.at(i).id==id) { row=i;break; }
+                if (row<0) return failure("Choose a character placement in the active scene.");
+                const auto source=draft.layers.at(row).instance.source;
+                // A parent can start later than F1. Use a writable source
+                // frame for isolation without changing the scene playhead.
+                int authored=0;
+                for (int parent=stackParent(draft.layers,row);parent>=0;parent=stackParent(draft.layers,parent))
+                    if (const auto &loop=draft.layers.at(parent).playback)
+                        authored=std::max(authored,loop->begin);
+                Session temp{Project{draft,{},0},{row,authored,0},{},{},{},{}};
+                const auto copy=symbolops::independent(temp);
+                if (!copy) return failure(copy.error);
+                for (int i=0;i<actions.size();++i) {
+                    auto cue=actions.at(i).toObject();
+                    if (cue["op"]!="set_pose" || cue["source"].toString()!=source)
+                        return failure("All cues must target the selected character.");
+                    cue["source"]=copy.id;
+                    actions[i]=cue;
+                }
+                draft=std::move(temp.project.doc);
+            }
+            if (!applyCodexActions(draft,actions,error)) return failure(error);
+            if (op=="rehearse") {
+                auto reply=result(false,frame-1,&draft);
+                reply["previewOnly"]=true;
+                return reply;
+            }
             // New artwork is inserted above the old rows. Keep the selected
             // layer by ID and give the whole request exactly one undo entry.
             auto dest=s.target;

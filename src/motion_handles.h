@@ -13,7 +13,7 @@ public:
     Qt::CursorShape cursor(const Session &s, const QTransform &view, QPointF point) const;
     void paint(QPainter &p, const Session &s, const QTransform &view) const;
     bool begin(const Session &s, const QTransform &view, QPointF point);
-    void move(const Session &s, QPointF point, bool snap, bool autoKey, bool anchorFirst);
+    void move(const Session &s, QPointF point, bool snap, bool autoKey, bool anchorFirst,int axis=0);
     const Document *preview(const Session &s) const { return staged && current(s) ? &*staged : nullptr; }
     bool commit(Session &s, QString &error);
     int channel() const { return property; }
@@ -35,6 +35,7 @@ private:
         QTransform screenToParent;
         QPointF anchor, last;
         double angle = 0;
+        int art=-1;
     };
     std::optional<Drag> drag;
     std::optional<Document> staged;

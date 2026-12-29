@@ -1,4 +1,8 @@
+#include "pen_text.h"
+#include "instance_visit.h"
 #include "symbols.h"
+#include "pen_value.h"
+#include "layer_ops.h"
 #include "ui_theme.h"
 #include <QtWidgets>
 #include <algorithm>
@@ -98,7 +102,9 @@ Document workspace(const Document &parent,const Symbol &source) {
         for (const auto &clip : parent.symbols) {
             if (blocked.contains(clip.id)) continue;
             for (const auto &layer : clip.scene.layers) {
-                if (!blocked.contains(layer.instance.source)) continue;
+                bool blockedParent=false;
+                visitInstances(layer,[&](const Instance &ref){blockedParent |= blocked.contains(ref.source);});
+                if (!blockedParent) continue;
                 blocked.insert(clip.id);
                 changed=true;
                 break;
@@ -138,8 +144,10 @@ Document publish(Document parent,const QString &id,const Document &draft) {
     // definitions or scenes. Keep each frozen offset in the new range.
     auto trim=[&](Scene &scene) {
         for (auto &row : scene.layers)
-            if (const auto *clip=parent.symbol(row.instance.source))
-                row.instance.offset=std::min(row.instance.offset,clip->scene.length-1);
+            visitInstances(row,[&](Instance &ref) {
+                if (const auto *clip=parent.symbol(ref.source))
+                    ref.offset=std::min(ref.offset,clip->scene.length-1);
+            });
     };
     trim(parent);
     for (auto &scene : parent.otherScenes) trim(scene);
@@ -150,11 +158,11 @@ Document publish(Document parent,const QString &id,const Document &draft) {
 int uses(const Document &doc, const QString &id) {
     if (id.isEmpty()) return 0;
     int count=0;
+    auto tally=[&](const Instance &ref) {count+=ref.source==id;};
     for (int i=0; i<doc.sceneCount(); ++i)
-        for (const auto &layer : doc.sceneAt(i).layers)
-            count += layer.instance.source==id;
+        for (const auto &layer : doc.sceneAt(i).layers) visitInstances(layer,tally);
     for (const auto &source : doc.symbols)
-        for (const auto &layer : source.scene.layers) count += layer.instance.source==id;
+        for (const auto &layer : source.scene.layers) visitInstances(layer,tally);
     return count;
 }
 
@@ -199,7 +207,7 @@ Result convert(Session &s, QString name) {
     root.stack.clipped = false;
     root.stack.collapsed = false;
     root.stack.mask = Mask::Show;
-    root.stack.blend = Blend::Normal;
+    if (root.stack.blend!=Blend::PassThrough) root.stack.blend = Blend::Normal;
     // A binding to the enclosing group remains on the placement. A
     // self-contained rig, including its bindings, travels into the source.
     if (!root.skeleton) root.binding={};
@@ -210,6 +218,7 @@ Result convert(Session &s, QString name) {
     instance.name = name;
     instance.drawings.clear();
     instance.title.reset();
+    instance.clip.reset();
     instance.vectorArt.reset();
     instance.morph.clear();
     if (instance.skeleton) instance.binding={};
@@ -219,9 +228,59 @@ Result convert(Session &s, QString name) {
     instance.playback.reset();
     instance.stack.group = instance.stack.collapsed = false;
     instance.alphaLocked = false;
-    if (instance.stack.blend==Blend::PassThrough) instance.stack.blend = Blend::Normal;
+
     instance.instance.source = id;
     return commit(s,std::move(doc),{row,s.target.frame,0},id);
+}
+
+Result convertSelection(Session &s,QString name,QVector<int> rows,bool exposure) {
+    if (rows.size()<=1 && !exposure) return convert(s,name);
+    auto doc=s.project.doc;
+    auto target=s.target;
+    int begin=0,end=0;
+    if (exposure) {
+        const auto *drawing=s.drawing();
+        if (!drawing || rows.size()>1 || stackLocked(doc.layers,target.row))
+            return failure("Choose one unlocked drawing at its source frame.");
+        auto copy=s.row();
+        begin=drawing->begin;
+        end=drawing->end;
+        if (copy.drawings.size()>1) {
+            const int above=previousPaint(doc.layers,target.row);
+            if (copy.stack.clipped || copy.stack.mask!=Mask::Show || (above>=0 && doc.layers[above].stack.clipped))
+                return failure("Separate the drawing from its clipping chain before converting one exposure.");
+            if (doc.layers.size()>=MaxLayers) return failure("Make room for the new symbol row first.");
+            doc.layers[target.row].drawings.removeAt(copy.indexAt(target.frame));
+            copy.id=doc.nextId++;
+            doc.layers.insert(target.row,copy);
+        }
+        auto isolated=*drawing;
+        isolated.begin=0;isolated.end=end-begin;
+        doc.layers[target.row].drawings={isolated};
+    } else {
+        std::sort(rows.begin(),rows.end());
+        const layerops::Batch selection(doc.layers,rows,0,false,false);
+        if (!selection.can(layerops::Edit::Group))
+            return failure("Choose adjacent, unlocked layers in the same group. Leave space for a temporary group.");
+        const int above=previousPaint(doc.layers,selection.roots.first());
+        if (doc.layers[selection.roots.last()].stack.clipped || (above>=0 && doc.layers[above].stack.clipped))
+            return failure("Include the whole clipping chain in your selection.");
+        target.row=selection.restructure(layerops::Edit::Group,doc.layers,doc,{});
+        target.art=0;
+        doc.layers[target.row].name=name;
+    }
+    Session draft{Project{std::move(doc),{},0},target,{},{},{},{}};
+    const auto result=convert(draft,name);
+    if (!result) return result;
+    auto &candidate=draft.project.doc;
+    if (exposure) {
+        candidate.symbols.last().scene.length=end-begin;
+        auto &placement=candidate.layers[target.row].instance;
+        placement.start=begin;
+        placement.outFrame=end;
+        placement.mode=Playback::Once;
+    }
+    return commit(s,std::move(candidate),draft.target,result.id);
 }
 
 Result place(Session &s, QString id) { return insert(s,s.project.doc,id); }
@@ -269,16 +328,20 @@ Result configure(Session &s, Instance value, std::optional<bool> muted, std::opt
 
 Result independent(Session &s) {
     auto doc = s.project.doc;
-    const auto *source = doc.symbol(s.row().instance.source);
+    const bool child=s.childTarget();
+    const auto *source=doc.symbol(child?s.artwork()->instance.source:s.row().instance.source);
     if (!source) return failure("Select a symbol instance first.");
-    if (stackLocked(doc.layers,s.target.row)) return failure("Unlock the symbol layer or parent group first.");
+    if (!s.atSource() || s.targetLocked()) return failure("Choose the original frame and unlock the symbol and its group first.");
     if (doc.symbols.size()+doc.excludedSources.size()>=MaxSymbols) return failure("Remove an unused symbol first. The library is full.");
     Symbol copy = *source;
     const auto id = copy.id = newId();
     copy.scene.sceneName = availableName(doc,copy.scene.sceneName+" copy");
-    auto &instance = doc.layers[s.target.row];
-    instance.instance.source = id;
-    if (instance.name==source->scene.sceneName) instance.name = copy.scene.sceneName;
+    auto isolate=[&](auto &instance) {
+        instance.instance.source = id;
+        if (instance.name==source->scene.sceneName) instance.name = copy.scene.sceneName;
+    };
+    if (child) isolate(s.propertyArt(doc));
+    else isolate(doc.layers[s.target.row]);
     doc.symbols.append(std::move(copy));
     return commit(s,std::move(doc),s.target,id);
 }
@@ -328,6 +391,11 @@ QSpinBox *number(QString name, int value, int maximum, QString suffix={}) {
     box->setRange(1,maximum);
     box->setValue(value);
     box->setSuffix(suffix);
+    box->setKeyboardTracking(false);
+    box->setFixedHeight(40);
+    box->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    box->setProperty("penRate",.125);
+    penValue(box);
     return box;
 }
 QDialogButtonBox *acceptBar(QDialog &dialog, QVBoxLayout *column, QString label) {
@@ -444,21 +512,30 @@ public:
     int position() const {return playhead->value();}
 };
 
-QString convertDialog(QWidget *parent, Session &s) {
-    if (auto reason=conversionError(s); !reason.isEmpty()) return report(parent,failure(reason));
+QString convertDialog(QWidget *parent, Session &s,const QVector<int> &rows={}) {
+    const bool multi=rows.size()>1;
+    if (auto reason=conversionError(s); !multi && !reason.isEmpty()) return report(parent,failure(reason));
     QDialog dialog(parent);
     dialog.setWindowTitle("Convert to symbol");
     dialog.setMinimumWidth(385);
     auto *column = new QVBoxLayout(&dialog);
     column->addWidget(caption("Symbol name"));
     auto *name = new QLineEdit(availableName(s.project.doc,s.row().name));
+    penText(name);
     name->selectAll();
     column->addWidget(name);
+    auto *scope=new QComboBox;
+    scope->setObjectName("symbolSelection");
+    scope->addItem(multi?QString("Selected layers (%1)").arg(rows.size()):"Entire layer");
+    if (!multi && s.drawing()) scope->addItem("Current exposure only");
+    column->addWidget(scope);
+    scope->setVisible(scope->count()>1 || multi);
     auto text = QString("The selected layer becomes a linked instance. Its motion stays in this scene. "
                         "Editing the source changes every instance.");
-    if (s.row().stack.group)
+    if (multi) text="Adjacent layers become one shared source. Their order and individual animation are retained.";
+    else if (s.row().stack.group)
         text = "The group and its child animation become one shared source. The group’s own motion stays in this scene. "
-               "The source blends as one image, so pass-through blending may change.";
+               "Pass through preserves child blending until a spatial filter isolates the symbol.";
     auto *hint = caption(text);
     hint->setWordWrap(true);
     column->addWidget(hint);
@@ -467,7 +544,7 @@ QString convertDialog(QWidget *parent, Session &s) {
         ok->setEnabled(!value.trimmed().isEmpty());
     });
     if (dialog.exec()!=QDialog::Accepted) return {};
-    return report(parent,symbolops::convert(s,name->text()));
+    return report(parent,symbolops::convertSelection(s,name->text(),rows,scope->currentIndex()==1));
 }
 
 QString createDialog(QWidget *parent, Session &s) {
@@ -480,6 +557,7 @@ QString createDialog(QWidget *parent, Session &s) {
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     column->addLayout(form);
     auto *name = new QLineEdit(availableName(doc,"Symbol"));
+    penText(name);
     name->setAccessibleName("Symbol name");
     name->selectAll();
     form->addRow("Name",name);
@@ -540,8 +618,13 @@ void instanceDialog(QWidget *parent, Session &s) {
     match->addItems({"Source rate","Frame for frame"});
     match->setCurrentIndex(int(instance.matchFrames));
     form->addRow("Source",source);
+    auto *placements=caption({});
+    placements->setObjectName("symbolLinkedUses");
+    form->addRow(placements);
     form->addRow("Playback",mode);
     form->addRow("Playback origin",start);
+    if (instance.preroll)
+        form->addRow("Pre-roll",new QLabel(QString("%1 scene frames before origin").arg(instance.preroll)));
     if (instance.inFrame || instance.outFrame<MaxFrames)
         form->addRow("Visible segment",new QLabel(QString("%1–%2").arg(instance.inFrame+1)
             .arg(instance.outFrame==MaxFrames ? "end" : QString::number(instance.outFrame))));
@@ -561,6 +644,8 @@ void instanceDialog(QWidget *parent, Session &s) {
         instance.source = source->currentData().toString();
         const auto *clip = doc.symbol(instance.source);
         if (!clip) return;
+        const int count=symbolops::uses(doc,instance.source);
+        placements->setText(count==1?"1 linked placement":QString("%1 linked placements").arg(count));
         const QSignalBlocker block(offset);
         offset->setMaximum(clip->scene.length);
         instance.start = start->value()-1;
@@ -683,7 +768,7 @@ QString libraryDialog(QWidget *parent, Session &s, bool inserting) {
         const auto *clip = doc.symbol(current);
         if (!clip) return;
         bool ok=false;
-        const auto name = QInputDialog::getText(&dialog,"Rename symbol","Source name",
+        const auto name = penPrompt(&dialog,"Rename symbol","Source name",
                                                  QLineEdit::Normal,clip->scene.sceneName,&ok);
         if (ok && !report(&dialog,symbolops::rename(s,current,name)).isEmpty()) rebuild(current);
     });
@@ -710,13 +795,13 @@ QString libraryDialog(QWidget *parent, Session &s, bool inserting) {
 }
 }
 
-QString symbolDialog(QWidget *parent, Session &s, SymbolAction action) {
+QString symbolDialog(QWidget *parent, Session &s, SymbolAction action,const QVector<int> &rows) {
     switch (action) {
     case SymbolAction::Library:
     case SymbolAction::Insert: return libraryDialog(parent,s,action==SymbolAction::Insert);
     case SymbolAction::Edit: return s.row().instance.source;
     case SymbolAction::New: return createDialog(parent,s);
-    case SymbolAction::Convert: convertDialog(parent,s); break;
+    case SymbolAction::Convert: convertDialog(parent,s,rows); break;
     case SymbolAction::Settings: instanceDialog(parent,s); break;
     case SymbolAction::Unlink: report(parent,symbolops::independent(s)); break;
     }

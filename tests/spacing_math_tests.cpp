@@ -89,6 +89,13 @@ void timing() {
     CHECK(spaceEvenly(0,4,1,SlowOut)[1].distance==.4375);
     CHECK(spaceEvenly(0,4,1,Smooth)[1].distance==.15625);
     CHECK(spaceEvenly(0,4,1,Smooth)[3].distance==.84375);
+    auto eased=spaceEvenly(0,8,2,Custom,{.7,0.,.9,.5});
+    CHECK(eased.size()==5 && eased[2].distance<.25 && eased.last().distance==1.);
+    CHECK(spaceEvenly(0,8,2,Custom,{.7,0.,.9,1.1}).isEmpty());
+    CHECK(spaceEvenly(0,8,2,Manual).isEmpty());
+    SpacingPath grouped{0,10,{{0,0},{1,1}},{{2,0},{2,.3},{2,.5},{8,1}}};
+    CHECK(spacingHoldEnd(grouped,0)==7 && spacingHoldEnd(grouped,2)==7 &&
+          spacingIndexAt(grouped,7)==2 && spacingHoldEnd(grouped,3)==10);
     CHECK(spaceEvenly(-1,10,1,Linear).isEmpty());
     CHECK(spaceEvenly(7,6,1,Linear).isEmpty());
     CHECK(spaceEvenly(1,6,0,Linear).isEmpty());

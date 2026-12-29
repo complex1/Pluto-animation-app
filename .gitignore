@@ -5,7 +5,12 @@
 /generated_images/
 *.user
 *.celproj/
+Pluto Library/
+catalog.sqlite3
+catalog.sqlite3-*
 .DS_Store
+._*
+__MACOSX/
 __pycache__/
 *.pyc
 node_modules/

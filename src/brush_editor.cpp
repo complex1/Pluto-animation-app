@@ -1,10 +1,13 @@
+#include "pen_text.h"
 #include "brush_editor.h"
+#include "pressure_curve.h"
 #include "brush_tip.h"
 #include "ui_theme.h"
 #include "model.h"
 #include "brush_library.h"
 #include "brush_list.h"
 #include "brush_exchange.h"
+#include "pen_value.h"
 #include <QtWidgets>
 #include <cmath>
 
@@ -251,6 +254,7 @@ int dynamicsLanding(const StampDynamics &settings) {
 
 class Studio final : public QDialog {
     const Preset initial;
+    const double globalExponent;
     QColor primary,secondary;
     QVector<Preset> stock;
     BrushLibrary catalog,prior;
@@ -264,6 +268,12 @@ class Studio final : public QDialog {
     QLineEdit *name;
     QComboBox *paper;
     QCheckBox *showPaint;
+    QComboBox *mixingTool=nullptr;
+    QLabel *previewHeading;
+    QLabel *saveScope=nullptr,*conversion=nullptr,*mixHint=nullptr;
+    QCheckBox *mixBoth=nullptr;
+    QSpinBox *mixAmount=nullptr;
+    QWidget *linkedMix=nullptr;
     Page *preview,*sketch;
     QLabel *info,*title;
     QPushButton *create,*save,*remove,*copy,*addPaint,*apply;
@@ -283,25 +293,82 @@ class Studio final : public QDialog {
         secondaryPreset->setCurrentIndex(match);
     }
     void status(QString message,bool warn=false) {
+        syncScope();
         info->setStyleSheet(ui::style(warn ? "color:@danger;" : "color:@muted;"));
         info->setText(message);
         info->setToolTip(message.toHtmlEscaped());
     }
+    void syncScope() {
+        if (!saveScope) return;
+        const bool modified=current.draft || current!=(activeIndex<0 ? initial : at(activeIndex));
+        const bool staged=catalog!=prior;
+        QStringList parts;
+        if (modified) parts<<(current.draft ? "New preset" : "Preset edited");
+        if (staged) parts<<"Library staged";
+        saveScope->setText(parts.join("  ·  "));
+        saveScope->setVisible(modified || staged);
+        saveScope->setToolTip("Apply uses the current settings and saves staged library changes. Save copy or Update stages a preset.");
+        const auto note=activeIndex>=0 ? catalog.entries.at(activeIndex).conversionWarning : QString{};
+        conversion->setVisible(!note.isEmpty());
+        conversion->setText(note);
+    }
+    void showSample(Preset sample) {
+        const bool smudge=mixingTool && mixingTool->currentIndex()==1;
+        if (smudge) sample.brush=sample.brush.smudger();
+        preview->configure(sample,smudge ? QColor(Qt::white) : primary,secondary,paper->currentIndex());
+    }
+    // Preview only on the sample. A draft must never clamp another control
+    // or change which brush a sketchpad stroke uses before the gesture ends.
+    template<class T> void previewNumber(QAbstractSpinBox *spin,T &property,BrushResponse *range=nullptr) {
+        penPreview(spin,[this,&property,range](double value){
+            Preset sample;
+            {
+                QScopedValueRollback<T> draft(property,static_cast<T>(qRound(value)));
+                if (range) {
+                    QScopedValueRollback<BrushResponse> hold(*range);
+                    range->minimum=std::min(value,range->minimum);
+                    range->maximum=std::max(value,range->maximum);
+                    range->base=std::clamp(range->base,range->minimum,range->maximum);
+                    sample=current;
+                } else sample=current;
+            }
+            showSample(sample);
+        },[this]{showSample(current);});
+    }
     void updatePages() {
-        const bool mixing=current.brush.wetActive() || (tabs->currentIndex()==3 && !current.brush.dual.enabled);
+        syncScope();
+        const bool smudge=mixingTool && mixingTool->currentIndex()==1;
+        previewHeading->setText(smudge ? "SMUDGE PREVIEW" : "STROKE PREVIEW");
+        const bool linked=!smudge && (tabs->currentIndex()==3 || tabs->currentIndex()==4);
+        const bool mixing=smudge || current.brush.wetActive() || linked;
+        if (linkedMix) {
+            linkedMix->setVisible(linked);
+            const auto &b=current.brush;
+            const QSignalBlocker block(mixAmount);
+            mixAmount->setValue(qRound(b.wet.wetness));
+            mixBoth->setChecked(b.wetWithDual);
+            mixBoth->setEnabled(b.dual.enabled && b.wet.wetness>0);
+            mixHint->setText(!b.dual.enabled ? "One tip · Enable Dual Brush for two tips" :
+                !b.wet.wetness ? "Two tips · Raise Wetness to pick up paint" :
+                b.wetWithDual ? "Two tips · Both pick up paint" : "Two tips · Dry until Mix both tips is on");
+        }
         showPaint->setVisible(mixing);
         addPaint->setVisible(mixing);
         preview->paintBehind=mixing && showPaint->isChecked();
         if (current.brush.dual.enabled) syncSecondaryPreset();
         if (activeIndex>=0) thumbnailTimer.start(75);
-        for (auto *board : {preview,sketch}) board->configure(current,primary,secondary,paper->currentIndex());
+        auto sample=current;
+        if (smudge) sample.brush=current.brush.smudger();
+        for (auto *board : {preview,sketch})
+            board->configure(sample,smudge ? QColor(Qt::white) : primary,secondary,paper->currentIndex());
     }
     bool user() const {return activeIndex>=0 && !catalog.entries.at(activeIndex).builtIn;}
     const Preset &at(int index) const {return catalog.entries.at(index).preset;}
     QString uniqueName(QString desired,int skip=-1) const {return catalog.uniqueName(desired,skip);}
     QString folder() const {return category->currentData().toString();}
-    enum Scope { All, Favorites, Recent, BuiltIn, Custom, Unfiled, FirstFolder };
+    enum Scope { All, Favorites, Recent, BuiltIn, Custom, Unfiled, Warnings, FirstFolder };
     void headingAndActions() {
+        syncScope();
         const QString text=name->text().trimmed();
         title->setText(title->fontMetrics().elidedText(text.isEmpty() ? "Untitled" : text,Qt::ElideRight,title->width()));
         const bool room=catalog.customCount()<MaxLibraryBrushes;
@@ -309,12 +376,11 @@ class Studio final : public QDialog {
         create->setToolTip(readOnly ? "The brush library could not be read." :
                            room ? "Start with a clean round brush" : "Remove a custom preset to make room for a new brush.");
         const bool drafts=std::any_of(catalog.entries.cbegin(),catalog.entries.cend(),[](const auto &e){return e.preset.draft;});
-        apply->setText(drafts ? "Save and apply" : "Apply");
+        apply->setText(drafts || catalog!=prior ? "Save and apply" : "Apply");
         apply->setToolTip(drafts ? "Save all new brushes and use the selected brush" : "Use the selected brush and keep library changes");
         remove->setText(current.draft ? "Discard brush" : "Remove preset");
-        save->setVisible(!current.draft);
-        save->setEnabled(!readOnly && !text.isEmpty() && (user() || room));
-        save->setText(user() ? "Update" : "Save as new");
+        save->setVisible(!current.draft && user());
+        save->setEnabled(!readOnly && !text.isEmpty() && user());
         remove->setEnabled(!readOnly && user());
         copy->setEnabled(!readOnly && room);
         organize->setEnabled(!readOnly && activeIndex>=0);
@@ -331,7 +397,7 @@ class Studio final : public QDialog {
     void scopes(const QString &selected={}) {
         const QSignalBlocker block(category);
         category->clear();
-        category->addItems({"All brushes","Favorites","Recent","Built-in","My brushes","Unfiled"});
+        category->addItems({"All brushes","Favorites","Recent","Built-in","My brushes","Unfiled","Conversion warnings"});
         for (const auto &label:std::as_const(catalog.folders)) category->addItem("▸  "+label,label);
         if (!selected.isEmpty()) category->setCurrentIndex(category->findData(selected));
         manage->setEnabled(!readOnly && !selected.isEmpty());
@@ -345,6 +411,7 @@ class Studio final : public QDialog {
         for (int i=0;i<catalog.entries.size();++i) {
             const auto &entry=catalog.entries.at(i);
             if ((scope==Favorites && !entry.favorite) || (scope==Recent && !entry.recent) ||
+                (scope==Warnings && entry.conversionWarning.isEmpty()) ||
                 (scope==BuiltIn && !entry.builtIn) || (scope==Custom && entry.builtIn) ||
                 (scope==Unfiled && !entry.folder.isEmpty()) || (scope>=FirstFolder && entry.folder!=folder())) continue;
             const auto &brush=entry.preset.brush;
@@ -367,13 +434,15 @@ class Studio final : public QDialog {
         for (int i:std::as_const(matched)) {
             const auto &entry=catalog.entries.at(i);
             const auto &p=i==activeIndex && current.draft ? current : entry.preset;
-            auto *item=new QListWidgetItem(p.brush.name,library);
+            auto *item=new QListWidgetItem((entry.conversionWarning.isEmpty()?QString():QString("⚠  "))+p.brush.name,library);
             item->setData(BrushList::Index,i);
             item->setData(BrushList::Star,entry.favorite);
             item->setData(BrushList::Custom,!entry.builtIn);
             item->setData(BrushList::Width,i==activeIndex ? current.width : p.width);
             item->setToolTip((entry.folder.isEmpty() ? (entry.builtIn ? QString("Built-in") : QString("My brushes")) :
-                              entry.folder)+"   ·   "+p.brush.name.toHtmlEscaped()+"\nStar to favorite · Right-click to organize");
+                              entry.folder)+"   ·   "+p.brush.name.toHtmlEscaped()+"\n"+
+                              (entry.conversionWarning.isEmpty() ? QString("Drag the sample to scroll · Tap the star to favorite")+
+                               (library->reorderable ? QString(" · Drag the dots to reorder") : QString()) : entry.conversionWarning));
             if (i==activeIndex) library->setCurrentItem(item);
         }
         if (auto *item=library->currentItem()) library->scrollToItem(item);
@@ -427,7 +496,7 @@ class Studio final : public QDialog {
         if (readOnly) return;
         if (catalog.folders.size()>=MaxFolders) return status("The library already has 128 folders.",true);
         bool ok=false;
-        auto label=QInputDialog::getText(this,"New brush folder","Folder name",QLineEdit::Normal,
+        auto label=penPrompt(this,"New brush folder","Folder name",QLineEdit::Normal,
                                          catalog.uniqueFolder("New folder"),&ok).trimmed();
         if (!ok || label.isEmpty()) return;
         label=catalog.uniqueFolder(label);
@@ -450,7 +519,7 @@ class Studio final : public QDialog {
         QString next;
         if (choice==rename) {
             bool ok=false;
-            next=QInputDialog::getText(this,"Rename brush folder","Folder name",QLineEdit::Normal,old,&ok).trimmed();
+            next=penPrompt(this,"Rename brush folder","Folder name",QLineEdit::Normal,old,&ok).trimmed();
             if (!ok || next.isEmpty()) return;
         } else if (choice!=erase) return;
         if (!catalog.renameFolder(old,next)) return status("Choose a different folder name, up to 80 characters.",true);
@@ -525,7 +594,8 @@ class Studio final : public QDialog {
         if (ext=="celbrushes" || ext=="abr") {
             if (readOnly) return status("The library could not be read. No brushes were imported.",true);
             QString error;
-            const auto pack=importBrushPack(this,path,MaxLibraryBrushes-catalog.customCount(),brushpreview::thumbnail,error,review);
+            QStringList notes;
+            const auto pack=importBrushPack(this,path,MaxLibraryBrushes-catalog.customCount(),brushpreview::thumbnail,error,review,&notes);
             if (!pack) {
                 if (!error.isEmpty()) status(error,true);
                 return;
@@ -533,6 +603,7 @@ class Studio final : public QDialog {
             stageDraft();
             const auto first=catalog.appendPack(*pack,error);
             if (first<0) return status(error,true);
+            for (int i=0;i<notes.size();++i) catalog.entries[first+i].conversionWarning=notes.at(i);
             current=at(first);
             stampTarget->setCurrentIndex(0);
             dynamicsSection->setCurrentIndex(dynamicsLanding(current.brush.dynamics));
@@ -587,6 +658,7 @@ class Studio final : public QDialog {
         create=button(top,"brushNew","+ New brush");
         connect(create,&QPushButton::clicked,this,[this]{newBrush();});
         search=new QLineEdit;
+        penText(search);
         search->setObjectName("brushSearch");
         search->setAccessibleName("Search brushes");
         search->setPlaceholderText("Search brushes");
@@ -623,13 +695,17 @@ class Studio final : public QDialog {
             library->invalidate(activeIndex);
         });
         box->addWidget(library,1);
+        conversion=help(box,{});
+        conversion->setObjectName("brushConversion");
+        conversion->setStyleSheet(ui::style("color:@playhead;font-size:11px;"));
+        conversion->hide();
         name=new QLineEdit;name->setObjectName("brushName");name->setMaxLength(80);
+        penText(name);
         name->setAccessibleName("Preset name");
         name->setPlaceholderText("Preset name");
         box->addWidget(name);
         auto *actions=line(box);
-        save=button(actions,"brushSave","Save as new","Save the current name, settings and textures when you apply");
-        copy=button(actions,"brushDuplicate","Duplicate","Create a new editable preset");
+        save=button(actions,"brushSave","Update","Stage changes to this custom preset until Apply");
         auto *more=line(box);
         organize=button(more,"brushOrganize","Move to…");
         remove=button(more,"brushDelete","Remove preset","Built-in brushes cannot be removed");
@@ -654,7 +730,7 @@ class Studio final : public QDialog {
             stageDraft();
             if (previous && activeIndex>=0) {
                 previous->setData(BrushList::Width,at(activeIndex).width);
-                previous->setText(at(activeIndex).brush.name);
+                previous->setText((catalog.entries.at(activeIndex).conversionWarning.isEmpty()?QString():QString("⚠  "))+at(activeIndex).brush.name);
             }
             library->invalidate(activeIndex);
             activeIndex=i;
@@ -667,7 +743,7 @@ class Studio final : public QDialog {
             refresh(true);
             status(current.draft ? "Save and apply keeps all new brushes." :
                 user() ? "Use Update to save changes to this preset." :
-                "Choose Save as new to keep an edited copy of this brush.");
+                "Choose Save copy to keep an edited copy of this brush.");
         });
         connect(name,&QLineEdit::textChanged,this,[this](const QString &value){
             if (syncing) return;
@@ -677,27 +753,23 @@ class Studio final : public QDialog {
             headingAndActions();
         });
         connect(save,&QPushButton::clicked,this,[this]{storePreset(false);});
-        connect(copy,&QPushButton::clicked,this,[this]{storePreset(true);});
         connect(remove,&QPushButton::clicked,this,[this]{
             if (!user() || readOnly) return;
             catalog.entries.removeAt(activeIndex);
             if (current.draft) current=initial;
             showLibrary(-1);
-            status("Removed from the list. Cancel discards all library changes.");
+            status("Removed from the list. Discard cancels all library changes.");
         });
     }
     void number(QVBoxLayout *box,QString id,QString label,double &n,int low,int high,QString units="%",BrushResponse *range=nullptr) {
-        auto *row=line(box);
-        auto *caption=new QLabel(label);caption->setFixedWidth(83);
-        row->addWidget(caption);
         auto *slider=new QSlider(Qt::Horizontal);
         slider->setRange(low,high);slider->setAccessibleName(label);slider->setObjectName(id+"Slider");
-        row->addWidget(slider,1);
         auto *spin=new QDoubleSpinBox;spin->setObjectName(id);spin->setAccessibleName(label);
         spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        spin->setRange(low,high);spin->setDecimals(0);spin->setSuffix(units);spin->setFixedWidth(78);
+        spin->setRange(low,high);spin->setDecimals(0);spin->setSuffix(units);
         spin->setKeyboardTracking(false);
-        row->addWidget(spin);
+        box->addWidget(penRow(label,spin,slider,&n==&current.width));
+        previewNumber(spin,n,range);
         connect(slider,&QSlider::valueChanged,this,[this,spin](int v){if (!syncing) spin->setValue(v);});
         connect(spin,&QDoubleSpinBox::valueChanged,this,[this,slider,&n,range](double v){
             if (syncing) return;
@@ -713,7 +785,8 @@ class Studio final : public QDialog {
                 return;
             }
             const auto &dual=current.brush.dual.secondary;
-            if (&n==&current.brush.brightness || &n==&current.brush.contrast ||
+            if (&n==&current.brush.light || &n==&current.brush.medium || &n==&current.brush.firm ||
+                &n==&current.brush.brightness || &n==&current.brush.contrast ||
                 &n==&dual.brightness || &n==&dual.contrast) refresh();
             else updatePages();
         });
@@ -727,29 +800,46 @@ class Studio final : public QDialog {
         });
     }
     void sizeLimits(QVBoxLayout *box) {
-        auto *row=line(box);
+        auto *toggle=button(box,"brushSizeLimits",{},"Edit the brush size range in pixels. Pressure is set in Dynamics.");
+        toggle->setAccessibleName("Brush size limits");
+        toggle->setCheckable(true);
+        toggle->setMinimumHeight(36);
+        auto *limits=new QWidget;
+        auto *rows=new QVBoxLayout(limits);
+        rows->setContentsMargins(0,0,0,0);
+        limits->hide();
+        box->addWidget(limits);
+        auto caption=[this,toggle]{
+            toggle->setText(QString("%1  Size limits    %2 – %3 px").arg(toggle->isChecked() ? "▾" : "▸")
+                .arg(current.brush.minSize).arg(current.brush.maxSize));
+        };
+        fields.append(caption);
+        connect(toggle,&QPushButton::toggled,this,[limits,caption](bool open){limits->setVisible(open);caption();});
         auto limit=[&](bool lower) {
-            const auto label=lower ? "Min size" : "Max size";
-            auto *caption=new QLabel(label);
             auto *spin=new QSpinBox;
             spin->setObjectName(lower ? "brushMinSize" : "brushMaxSize");
             spin->setAccessibleName(lower ? "Minimum brush size" : "Maximum brush size");
-            spin->setToolTip(QString("Type 1–%1 px to set this brush’s size range. Pressure is set in Dynamics.").arg(MaxBrushSize));
+            spin->setToolTip(QString("Set a limit from 1 to %1 px. Pressure is set in Dynamics.").arg(MaxBrushSize));
             spin->setRange(1,MaxBrushSize);
             spin->setSuffix(" px");
             spin->setKeyboardTracking(false);
-            spin->setFixedWidth(std::max(90,spin->sizeHint().width()));
-            caption->setBuddy(spin);
-            row->addWidget(caption,1);
-            row->addWidget(spin);
-            connect(spin,&QSpinBox::valueChanged,this,[this,lower](int value) {
-                if (syncing) return;
-                auto &b=current.brush;
+            rows->addWidget(penRow(lower ? "Minimum size" : "Maximum size",spin,nullptr,true));
+            auto setLimit=[lower](Preset &preset,int value) {
+                auto &b=preset.brush;
                 // Preserve the limit the artist just edited, even when it
                 // crosses the opposite handle. Equal limits pin the width.
                 b.minSize=lower ? value : std::min(value,b.minSize);
                 b.maxSize=lower ? std::max(value,b.maxSize) : value;
-                current.width=std::clamp<double>(current.width,b.minSize,b.maxSize);
+                preset.width=std::clamp<double>(preset.width,b.minSize,b.maxSize);
+            };
+            penPreview(spin,[this,setLimit](double value){
+                auto sample=current;
+                setLimit(sample,qRound(value));
+                showSample(sample);
+            },[this]{showSample(current);});
+            connect(spin,&QSpinBox::valueChanged,this,[this,setLimit](int value) {
+                if (syncing) return;
+                setLimit(current,value);
                 refresh();
             });
             fields.append([this,spin,lower] {
@@ -757,7 +847,6 @@ class Studio final : public QDialog {
             });
         };
         limit(true);
-        row->addSpacing(12);
         limit(false);
     }
     QCheckBox *toggle(QBoxLayout *row,QString id,QString label,bool &value) {
@@ -902,6 +991,10 @@ class Studio final : public QDialog {
         number(grain,id("grainScale"),"Scale",b.scale,5,500);
         number(grain,id("grainDepth"),"Depth",b.depth,0,100);
         number(grain,id("grainBrightness"),"Brightness",b.brightness,-100,100);
+        number(grain,id("depthPressure"),"Pressure",b.depthPressure,-100,100);
+        number(grain,id("depthTilt"),"Tilt",b.depthTilt,-100,100);
+        number(grain,id("depthSpeed"),"Speed",b.depthSpeed,-100,100);
+        number(grain,id("depthJitter"),"Depth jitter",b.depthJitter,0,100);
         number(grain,id("grainContrast"),"Contrast",b.contrast,-100,100);
         auto *note=help(grain,"");
         fields.append([&b,mode,movement,note]{
@@ -916,17 +1009,15 @@ class Studio final : public QDialog {
         auto &d=b.dynamics;
         auto *scatter=stackBox(dynamicsStack);
         heading(scatter,"STAMPS PER STEP");
-        auto *countRow=line(scatter);
-        auto *label=new QLabel("Count");label->setFixedWidth(83);
-        countRow->addWidget(label);
         auto *steps=new QSlider(Qt::Horizontal);
         steps->setObjectName(id("stampCountSlider"));steps->setAccessibleName("Stamp count");
-        steps->setRange(1,8);countRow->addWidget(steps,1);
+        steps->setRange(1,8);
         auto *count=new QSpinBox;
         count->setObjectName(id("stampCount"));count->setAccessibleName("Stamp count");
-        count->setRange(1,8);count->setFixedWidth(78);count->setKeyboardTracking(false);
+        count->setRange(1,8);count->setKeyboardTracking(false);
         count->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        countRow->addWidget(count);
+        scatter->addWidget(penRow("Count",count,steps));
+        previewNumber(count,d.count);
         connect(steps,&QSlider::valueChanged,count,&QSpinBox::setValue);
         connect(count,&QSpinBox::valueChanged,steps,&QSlider::setValue);
         connect(count,&QSpinBox::valueChanged,this,[this,&d](int n) {
@@ -1008,19 +1099,62 @@ class Studio final : public QDialog {
         dynamicsSection=new QComboBox;
         dynamicsSection->setObjectName("dynamicsSection");
         dynamicsSection->setAccessibleName("Dynamics section");
-        dynamicsSection->addItems({"Scatter","Size","Opacity","Flow","Shape"});
+        dynamicsSection->addItems({"Scatter","Size","Opacity","Flow","Shape","Pressure curve"});
+        auto *curve=stackBox(stack);
+        auto *graph=new PressureCurve(current.brush);
+        heading(curve,"THIS BRUSH");
+        auto *compare=new QCheckBox(QString("Compare  ·  All brushes exponent %1").arg(globalExponent));
+        compare->setObjectName("pressureCompare");
+        compare->setToolTip("The dashed line includes the global pressure response. The solid line is this preset.");
+        compare->setStyleSheet(ui::style("color:@playhead;"));
+        curve->addWidget(compare);
+        connect(compare,&QCheckBox::toggled,this,[this,graph](bool on){graph->compareWithGlobal(on,globalExponent);});
+        curve->addWidget(graph);
+        auto field=[&](QString id,QString caption) {
+            auto *spin=new QDoubleSpinBox;
+            spin->setObjectName(id);
+            spin->setAccessibleName(caption);
+            spin->setKeyboardTracking(false);
+            spin->setDecimals(1);
+            spin->setRange(0,100);
+            spin->setSuffix("%");
+            spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            curve->addWidget(penRow(caption,spin));
+            return spin;
+        };
+        auto *input=field("pressureInput","Pressure input");
+        auto *output=field("pressureOutput","Pressure output");
+        auto *drop=button(curve,"pressureDelete","Remove point","Remove selected pressure point");
+        drop->setAccessibleName("Remove pressure point");
+        auto *hint=help(curve,{});
+        curve->addStretch();
+        graph->selection=[=](QPointF p,bool interior,int count) {
+            const QSignalBlocker a(input),b(output);
+            input->setValue(100*p.x());input->setEnabled(interior);
+            output->setValue(100*p.y());drop->setEnabled(interior);
+            hint->setText(QString("%1 / %2 points · Click to add, drag to adjust. Both stamps share this response.")
+                .arg(count).arg(Brush::MaxPressurePoints));
+        };
+        graph->changed=[this]{updatePages();};
+        auto move=[=]{graph->movePoint({input->value()*.01,output->value()*.01});};
+        connect(input,&QDoubleSpinBox::valueChanged,this,move);
+        connect(output,&QDoubleSpinBox::valueChanged,this,move);
+        connect(drop,&QPushButton::clicked,graph,&PressureCurve::removePoint);
+        fields.append([graph]{graph->sync();});
         row->addWidget(dynamicsSection,1);
         auto *reset=button(row,"dynamicsReset","Reset section","Restore the defaults for this section of the selected stamp");
         box->addSpacing(4);
         box->addLayout(stack,1);
         auto switchPage=[this,stack]{
-            stack->setCurrentIndex(stampTarget->currentIndex()*dynamicsSection->count()+dynamicsSection->currentIndex());
+            const int section=dynamicsSection->currentIndex();
+            stack->setCurrentIndex(section==5 ? 10 : stampTarget->currentIndex()*5+section);
             auto *scroll=qobject_cast<QScrollArea *>(tabs->widget(5));
             scroll->verticalScrollBar()->setValue(0);
         };
         connect(dynamicsSection,&QComboBox::currentIndexChanged,this,switchPage);
         connect(stampTarget,&QComboBox::currentIndexChanged,this,switchPage);
-        connect(reset,&QPushButton::clicked,this,[this]{
+        connect(reset,&QPushButton::clicked,this,[this,graph]{
+            if (dynamicsSection->currentIndex()==5) {graph->reset();return;}
             auto &d=stampTarget->currentIndex()==1 ? current.brush.dual.secondary.dynamics : current.brush.dynamics;
             switch (dynamicsSection->currentIndex()) {
             case 0:
@@ -1037,17 +1171,14 @@ class Studio final : public QDialog {
     }
     void wetControls() {
         auto *wet=page("Wet Mix");
-        auto *message=help(wet,"Wet mixing is paused while Dual Brush is enabled. Your wet settings are saved.");
-        auto *resume=button(wet,"wetResume","Turn off Dual Brush");
-        connect(resume,&QPushButton::clicked,this,[this] {
-            current.brush.dual.enabled=false;
-            refresh();
-        });
-
-        auto *body=new QWidget;
-        auto *mix=new QVBoxLayout(body);
-        mix->setContentsMargins(0,0,0,0);mix->setSpacing(7);
-        wet->addWidget(body);
+        mixingTool=new QComboBox;
+        mixingTool->setObjectName("mixingTool");
+        mixingTool->setAccessibleName("Brush preview tool");
+        mixingTool->addItems({"Paint","Smudge"});
+        wet->addWidget(mixingTool);
+        auto *stack=new QStackedLayout;
+        wet->addLayout(stack);
+        auto *mix=stackBox(stack);
         auto &settings=current.brush.wet;
         heading(mix,"PAINT MIX");
         number(mix,"wetness","Wetness",settings.wetness,0,100);
@@ -1065,10 +1196,35 @@ class Studio final : public QDialog {
         number(mix,"attackRotation","Rotation",settings.attackRotation,0,100);
         number(mix,"attackJitter","Jitter",settings.attackJitter,0,100);
         help(mix,"Negative pressure reverses the response. Turn wetness to 0% for a dry stroke.");
-        fields.append([this,message,resume,body]{
-            const bool dual=current.brush.dual.enabled;
-            message->setVisible(dual);resume->setVisible(dual);
-            body->setEnabled(!dual);
+        mix->addStretch();
+        auto *smear=stackBox(stack);
+        auto &settingsSmudge=current.brush.smudge;
+        heading(smear,"SMUDGE");
+        number(smear,"smudgeWetness","Carry",settingsSmudge.wetness,1,100);
+        number(smear,"smudgePressure","Pressure",settingsSmudge.pressure,-100,100);
+        number(smear,"smudgeJitter","Jitter",settingsSmudge.jitter,0,100);
+        heading(smear,"SMUDGE BLEND");
+        auto *blend=new QComboBox;
+        blend->setObjectName("smudgeBlend");
+        blend->setAccessibleName("Smudge blend mode");
+        blend->addItem("Use stroke blend",-1);
+        for (int n=0;n<int(Blend::Count);++n)
+            if (Blend(n)!=Blend::PassThrough) blend->addItem(blendName(Blend(n)),n);
+        smear->addWidget(blend);
+        fields.append([blend,&settingsSmudge]{
+            blend->setCurrentIndex(blend->findData(settingsSmudge.blend ? int(*settingsSmudge.blend) : -1));
+        });
+        connect(blend,&QComboBox::currentIndexChanged,this,[this,&settingsSmudge,blend](int index){
+            if (syncing || index<0) return;
+            const int value=blend->itemData(index).toInt();
+            settingsSmudge.blend=value<0 ? std::nullopt : std::optional<Blend>{Blend(value)};
+            updatePages();
+        });
+        help(smear,"Use Add paint, then drag through the swatches. Smudge uses the brush tips, spacing, grain and dynamics. Carry controls how far pigment travels.");
+        smear->addStretch();
+        connect(mixingTool,&QComboBox::currentIndexChanged,this,[this,stack](int i){
+            stack->setCurrentIndex(i);
+            updatePages();
         });
         wet->addStretch();
     }
@@ -1076,7 +1232,7 @@ class Studio final : public QDialog {
         auto *pageBox=page("Dual Brush");
         auto &dual=current.brush.dual;
         toggle(pageBox,"dualEnabled","Enable dual brush",dual.enabled);
-        help(pageBox,"Combine the coverage of two stamps with one ink. Wet mixing pauses while this is on.");
+        help(pageBox,"Combine two stamp masks. Set Wetness in Wet Mix to pick up paint with both tips.");
         auto *body=new QWidget;
         auto *box=new QVBoxLayout(body);
         box->setContentsMargins(0,4,0,0);box->setSpacing(7);
@@ -1142,12 +1298,12 @@ class Studio final : public QDialog {
         });
         number(box,"dualSize","Relative size",dual.size,10,200);
         auto *row=line(box);
-        row->addWidget(new QLabel("Seed"));
         auto *seed=new QSpinBox;
         seed->setObjectName("dualSeed");seed->setAccessibleName("Secondary variation seed");
         seed->setButtonSymbols(QAbstractSpinBox::NoButtons);
         seed->setRange(0,999999);seed->setKeyboardTracking(false);
-        row->addWidget(seed,1);
+        row->addWidget(penRow("Seed",seed),1);
+        previewNumber(seed,dual.secondary.seed);
         connect(seed,&QSpinBox::valueChanged,this,[this,&dual](int n){
             if (!syncing) {dual.secondary.seed=n;updatePages();}
         });
@@ -1180,8 +1336,8 @@ class Studio final : public QDialog {
             refresh(true);status("Settings restored.");
         });
         number(controls,"brushWidth","Size",current.width,1,MaxBrushSize," px");
-        sizeLimits(controls);
         number(controls,"brushStrength","Strength",current.strength,1,100);
+        sizeLimits(controls);
         stampTarget=new QComboBox;
         stampTarget->setObjectName("dualTarget");
         stampTarget->setAccessibleName("Edit brush stamp");
@@ -1193,6 +1349,15 @@ class Studio final : public QDialog {
         controls->addWidget(tabs,1);
         auto &b=current.brush;
         auto *tip=page("Tip"),*grain=page("Grain");
+        auto *target=new QComboBox;
+        target->setObjectName("inkTarget");
+        target->setAccessibleName("Drawing mode");
+        target->addItems({"Follow layer","Pixel","Vector shape","Vector stroke"});
+        tip->addWidget(target);
+        fields.append([target,&b]{target->setCurrentIndex(int(b.target));});
+        connect(target,&QComboBox::currentIndexChanged,this,[this,&b](int n){
+            if (!syncing && n>=0) {b.target=InkTarget(n);refresh();}
+        });
         auto *tipStack=new QStackedLayout,*grainStack=new QStackedLayout,*dynamicsStack=new QStackedLayout;
         tip->addLayout(tipStack);
         grain->addLayout(grainStack);
@@ -1244,11 +1409,13 @@ class Studio final : public QDialog {
         number(color,"brushSaturation","Saturation",b.saturation,0,100);
         number(color,"brushBrightness","Brightness",b.brightnessJitter,0,100);
         auto *random=line(color);
-        random->addWidget(new QLabel("Seed"));
         auto *seed=new QSpinBox;
         seed->setObjectName("brushSeed");
+        seed->setAccessibleName("Variation seed");
         seed->setButtonSymbols(QAbstractSpinBox::NoButtons);
-        seed->setRange(0,999999);seed->setKeyboardTracking(false);random->addWidget(seed,1);
+        seed->setRange(0,999999);seed->setKeyboardTracking(false);
+        random->addWidget(penRow("Seed",seed),1);
+        previewNumber(seed,b.seed);
         auto *shuffle=button(random,"brushShuffle","Shuffle");
         fields.append([seed,&b]{seed->setValue(b.seed);});
         connect(seed,&QSpinBox::valueChanged,this,[this](int n){
@@ -1258,6 +1425,35 @@ class Studio final : public QDialog {
             seed->setValue((seed->value()+QRandomGenerator::global()->bounded(1,1000000))%1000000);
         });
         help(color,"Mix at 0% uses the primary color. The seed controls color variation, scatter and jitter.");
+        heading(color,"STROKE");
+        auto *blend=new QComboBox;
+        blend->setObjectName("strokeBlend");
+        blend->setAccessibleName("Stroke blend mode");
+        for (int n=0;n<int(Blend::Count);++n)
+            if (Blend(n)!=Blend::PassThrough) blend->addItem(blendName(Blend(n)),n);
+        color->addWidget(blend);
+        fields.append([blend,&b]{
+            blend->setCurrentIndex(blend->findData(int(b.blend)));
+            blend->setEnabled(!b.behind);
+        });
+        connect(blend,&QComboBox::currentIndexChanged,this,[this,&b,blend](int n) {
+            if (!syncing && n>=0) {b.blend=Blend(blend->itemData(n).toInt());refresh();}
+        });
+        toggle(color,"drawBehind","Draw behind",b.behind);
+        auto *aa=toggle(color,"strokeAA","Anti-aliasing",b.antialias);
+        toggle(color,"pixelPerfect","Pixel Perfect",b.pixelPerfect);
+        fields.append([aa,&b]{aa->setEnabled(!b.pixelPerfect);});
+        toggle(color,"strokeFill","Fill closed strokes",b.autoFill);
+        number(color,"strokeFalloff","Falloff",b.falloff,0,100);
+        auto *pressure=button(color,"pressureEdit","Edit pressure curve…","Drag control points in Dynamics");
+        connect(pressure,&QPushButton::clicked,this,[this]{
+            tabs->setCurrentIndex(5);
+            dynamicsSection->setCurrentIndex(5);
+        });
+        heading(color,"SMOOTHING");
+        number(color,"strokeGap","Max lag",b.gap,0,500," px");
+        number(color,"strokeCatch","Catch-up",b.catchUp,0,100);
+        help(color,"Max lag limits the gap behind the pointer. Zero allows any gap. Catch-up reduces smoothing on faster strokes.");
         color->addStretch();
         wetControls();
         dualControls();
@@ -1266,8 +1462,8 @@ class Studio final : public QDialog {
 
 public:
     Preset current;
-    Studio(QWidget *parent,Preset value,QColor a,QColor b,bool linear,double exponent,int initialTab,bool createNew,const QString &packPath):
-        QDialog(parent),initial(value),primary(a),secondary(b),current(value) {
+    Studio(QWidget *parent,Preset value,QColor a,QColor b,bool linear,double exponent,int initialTab,bool createNew,const QString &packPath,bool smudging):
+        QDialog(parent),initial(value),globalExponent(exponent),primary(a),secondary(b),current(value) {
         setWindowTitle("Brush studio");setObjectName("brushStudio");
         setStyleSheet(ui::style(R"(
           QDialog#brushStudio {background:@bg;color:@text;}
@@ -1284,7 +1480,7 @@ public:
           QDialog#brushStudio QTabWidget::pane {border:0;}
           QDialog#brushStudio QTabBar::tab {font-size:12px;padding:6px 5px;background:@bg;color:@muted;}
           QDialog#brushStudio QTabBar::tab:selected {background:@selected;color:@onSelected;border-bottom:2px solid @accent;}
-          QDialog#brushStudio QScrollBar:vertical {width:8px;background:@well;}
+          QDialog#brushStudio QScrollBar:vertical {width:12px;background:@well;}
           QDialog#brushStudio QScrollBar::handle:vertical {background:@dim;border-radius:4px;}
           QDialog#brushStudio QScrollBar::handle:vertical:hover {background:@muted;}
           QDialog#brushStudio QScrollArea QSpinBox, QDialog#brushStudio QScrollArea QDoubleSpinBox,
@@ -1324,7 +1520,8 @@ public:
         auto *boards=new QVBoxLayout;boards->setSpacing(9);
         main->addLayout(boards,1);
         auto *top=line(boards);
-        heading(top,"STROKE PREVIEW")->setToolTip("The preview simulates pressure, speed, tilt and barrel roll.");
+        previewHeading=heading(top,"STROKE PREVIEW");
+        previewHeading->setToolTip("Choose Paint or Smudge in Wet Mix to test both tips with simulated stylus input.");
         top->addStretch();
         showPaint=new QCheckBox("Paint swatches");
         showPaint->setChecked(true);
@@ -1337,6 +1534,27 @@ public:
         paper->setObjectName("brushPaper");paper->setAccessibleName("Preview background");
         top->addWidget(paper);
         preview=new Page(true,linear,exponent);boards->addWidget(preview,4);
+        linkedMix=new QWidget;
+        auto *mixBox=new QVBoxLayout(linkedMix);
+        mixBox->setContentsMargins(0,0,0,0);
+        mixBox->setSpacing(2);
+        auto *mixRow=line(mixBox);
+        mixAmount=new QSpinBox;
+        mixAmount->setObjectName("linkedWetness");
+        mixAmount->setAccessibleName("Preview wetness");
+        mixAmount->setRange(0,100);
+        mixAmount->setSuffix("%");
+        mixRow->addWidget(penRow("Wetness",mixAmount),1);
+        previewNumber(mixAmount,current.brush.wet.wetness);
+        mixBoth=toggle(mixRow,"wetWithDual","Mix both tips",current.brush.wetWithDual);
+        mixBoth->setToolTip("Each tip carries pigment from its own footprint.");
+        mixHint=help(mixBox,{});
+        mixHint->setObjectName("linkedMixHint");
+        connect(mixAmount,&QSpinBox::valueChanged,this,[this](int n){
+            current.brush.wet.wetness=n;
+            refresh();
+        });
+        boards->addWidget(linkedMix);
         auto *tools=line(boards);heading(tools,"SKETCHPAD");tools->addStretch();
         addPaint=button(tools,"brushAddPaint","Add paint","Lay down two paint swatches to blend in the sketchpad");
         connect(addPaint,&QPushButton::clicked,this,[this]{sketch->addPaint();});
@@ -1362,7 +1580,13 @@ public:
         footer->addWidget(info,1);
         if (readOnly) status("The brush library could not be read. Export your brush to keep a copy.",true);
         else status("Test strokes stay on this page. Apply keeps the current brush and any library changes.");
-        auto *cancel=button(footer,"brushCancel","Cancel");
+        saveScope=new QLabel;
+        saveScope->setObjectName("brushSaveScope");
+        saveScope->setStyleSheet(ui::style("color:@playhead;font-size:11px;"));
+        footer->addWidget(saveScope);
+        copy=button(footer,"brushDuplicate","Save copy","Stage a new copy for the library. Apply to save it.");
+        connect(copy,&QPushButton::clicked,this,[this]{storePreset(true);});
+        auto *cancel=button(footer,"brushCancel","Discard","Discard all pending changes to this preset and library");
         apply=button(footer,"accent","Apply");
         connect(cancel,&QPushButton::clicked,this,&QDialog::reject);
         connect(apply,&QPushButton::clicked,this,[this]{
@@ -1382,6 +1606,7 @@ public:
         showLibrary(active);
         dynamicsSection->setCurrentIndex(dynamicsLanding(current.brush.dynamics));
         tabs->setCurrentIndex(std::clamp(initialTab,0,tabs->count()-1));
+        if (smudging) mixingTool->setCurrentIndex(1);
         if (createNew) newBrush();
         if (!packPath.isEmpty()) importFile(packPath,false);
         resize(QSize(1200,780).boundedTo(screen()->availableGeometry().size()-QSize(36,62)));
@@ -1396,14 +1621,14 @@ public:
 }
 
 bool editBrush(QWidget *parent,Brush &brush,double &width,double &strength,QColor a,QColor b,QString &error,
-               bool linear,double pressureExponent,int initialTab,bool createNew,const QString &packPath) {
+               bool linear,double pressureExponent,int initialTab,bool createNew,const QString &packPath,bool smudging) {
     error.clear();
     if (!validBrush(brush) || !brush.allowsSize(width) || !(strength>=1 && strength<=100)
         || !(pressureExponent>=.25 && pressureExponent<=4) || !a.isValid() || !b.isValid()) {
         error="Check the brush size, strength and colors.";
         return false;
     }
-    Studio dialog(parent,{brush,width,strength},a,b,linear,pressureExponent,initialTab,createNew,packPath);
+    Studio dialog(parent,{brush,width,strength},a,b,linear,pressureExponent,initialTab,createNew,packPath,smudging);
     if (dialog.exec()!=QDialog::Accepted) return false;
     brush=dialog.current.brush;width=dialog.current.width;strength=dialog.current.strength;
     return true;

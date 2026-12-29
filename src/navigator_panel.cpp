@@ -1,3 +1,5 @@
+#include "pen_value.h"
+#include "slider_style.h"
 #include "navigator_panel.h"
 #include "ui_theme.h"
 #include "canvas.h"
@@ -40,12 +42,11 @@ QPushButton *button(QHBoxLayout *r, const QString &id, const QString &hint, Glyp
 }
 
 QSlider *slider(QHBoxLayout *r,const QString &id,const QString &hint,int min,int max) {
-    auto *value=new QSlider(Qt::Horizontal);
+    auto *value=makePropertySlider();
     value->setObjectName("nav"+id);
     value->setAccessibleName(hint);
     value->setToolTip(hint);
     value->setRange(min,max);
-    value->setFixedHeight(27);
     value->setFocusPolicy(Qt::TabFocus);
     r->addWidget(value,1);
     return value;
@@ -53,12 +54,11 @@ QSlider *slider(QHBoxLayout *r,const QString &id,const QString &hint,int min,int
 
 void field(QHBoxLayout *r,QAbstractSpinBox *value,const QString &id,const QString &hint) {
     value->setObjectName("nav"+id);
-    value->setButtonSymbols(QAbstractSpinBox::NoButtons);
     value->setKeyboardTracking(false);
-    value->setAlignment(Qt::AlignCenter);
     value->setAccessibleName(hint);
     value->setToolTip(hint);
-    value->setFixedSize(72,26);
+    styleSliderValue(value,72);
+    penValue(value,id=="Percent");
     r->addWidget(value);
 }
 
@@ -103,6 +103,8 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
     title->addWidget(label,1);
     header->setCursor(Qt::OpenHandCursor);
     header->setToolTip("Drag to move · Double-click to collapse or expand");
+    back=button(title,"Back","Back to view",Glyph::Undo,[this]{restorePrevious();});
+    back->setEnabled(false);
     fold=button(title,"Fold","Collapse navigator",Glyph::Up,[this]{toggleFold();});
     button(title,"Close","Hide navigator",Glyph::Close,[this]{if (closeRequested) closeRequested();});
 
@@ -117,7 +119,7 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
     map->setToolTip("Tap to center · Drag to pan · Scroll to zoom · Double-click to fit");
     map->center=[this](QPointF point){canvas->centerOnStage(point);};
     map->zoom=[this](double factor){canvas->setViewScale(canvas->viewScale()*factor);};
-    map->fit=[this]{canvas->fitStage();};
+    map->fit=[this]{fit();};
     map->dragStarted=[this]{fittingBeforeDrag=canvas->autoFit();};
     map->dragCancelled=[this]{if (fittingBeforeDrag) canvas->setAutoFit(true);};
 
@@ -127,9 +129,9 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
     layout->setSpacing(3);
     auto *z=row(layout);
     button(z,"Out","Zoom out",Glyph::Minus,[this]{map->zoom(.8);});
+    button(z,"In","Zoom in",Glyph::Plus,[this]{map->zoom(1.25);});
     zoom=slider(z,"Zoom","Zoom",0,steps);
     connect(zoom,&QSlider::valueChanged,this,[this](int v){canvas->setViewScale(scaleAt(v));});
-    button(z,"In","Zoom in",Glyph::Plus,[this]{map->zoom(1.25);});
     percent=new QDoubleSpinBox;
     percent->setDecimals(2);
     percent->setSuffix("%");
@@ -138,9 +140,9 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
 
     auto *rotation=row(layout);
     button(rotation,"Left","Rotate left 15°",Glyph::Undo,[this]{canvas->rotate(-15);});
+    button(rotation,"Right","Rotate right 15°",Glyph::Redo,[this]{canvas->rotate(15);});
     angle=slider(rotation,"Angle","Rotate view",-180,180);
     connect(angle,&QSlider::valueChanged,this,[this](int v){canvas->rotate(v-canvas->viewState().angle);});
-    button(rotation,"Right","Rotate right 15°",Glyph::Redo,[this]{canvas->rotate(15);});
     degrees=new QSpinBox;
     degrees->setRange(-180,180);
     degrees->setSuffix("°");
@@ -152,7 +154,16 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
     auto *actions=row(layout);
     actions->setSpacing(2);
     actions->addStretch();
-    button(actions,"Fit","Fit once · Keep rotation and mirrors",Glyph::Fit,[this]{canvas->fitStage();});
+    auto *fitButton=button(actions,"Fit","Tap to fit · Hold to peek · Back restores your view",Glyph::Fit,[]{});
+    connect(fitButton,&QPushButton::pressed,this,[this]{
+        if (!canvas->acceptsNavigation()) return;
+        fit();
+        holding.start();
+    });
+    connect(fitButton,&QPushButton::released,this,[this]{
+        if (holding.isValid() && holding.elapsed()>=260) restorePrevious();
+        holding.invalidate();
+    });
     automatic=button(actions,"Auto","Auto fit · Follow the available space",Glyph::AutoFit,
                      [this]{canvas->setAutoFit(!canvas->autoFit());},true);
     auto *actual=button(actions,"Actual","Actual size · 100%",Glyph::Fit,[this]{canvas->setViewScale(1.);});
@@ -168,6 +179,35 @@ NavigatorPanel::NavigatorPanel(Canvas *surface)
     canvas->installEventFilter(this);
     repaintTimer.setSingleShot(true);
     connect(&repaintTimer,&QTimer::timeout,this,&NavigatorPanel::renderNow);
+}
+
+void NavigatorPanel::forgetView() {
+    previous={};
+    holding.invalidate();
+    back->setEnabled(false);
+}
+
+void NavigatorPanel::restorePrevious() {
+    if (!previous || !canvas->acceptsNavigation()) return;
+    const auto go=std::move(previous);
+    forgetView();
+    go();
+}
+
+void NavigatorPanel::fit() {
+    if (!canvas->acceptsNavigation()) return;
+    const auto v=canvas->viewState();
+    // A view bookmark must never bring back an old selection, fill mode,
+    // camera preview or enclosing symbol context.
+    previous=[this,pan=v.pan,zoom=v.zoom,angle=v.angle,x=v.mirrorX,y=v.mirrorY,automatic=v.autoFit,basis=v.stageFit]{
+        auto view=canvas->viewState();
+        view.pan=pan;view.zoom=zoom;view.angle=angle;
+        view.mirrorX=x;view.mirrorY=y;
+        view.autoFit=automatic;view.stageFit=basis;
+        canvas->restoreView(view);
+    };
+    back->setEnabled(true);
+    canvas->fitStage();
 }
 
 void NavigatorPanel::restore(const WorkspaceLayout &l) {
@@ -242,6 +282,7 @@ void NavigatorPanel::showEvent(QShowEvent *e) {
 }
 
 void NavigatorPanel::hideEvent(QHideEvent *e) {
+    if (holding.isValid()) restorePrevious();
     repaintTimer.stop();
     drag=Drag::None;
     QWidget::hideEvent(e);
@@ -347,6 +388,7 @@ void NavigatorPanel::sync(bool artworkChanged) {
     const bool enabled=canvas->acceptsNavigation();
     map->setView(canvas->navigationSize(),canvas->size(),canvas->sceneTransform(),enabled);
     controls->setEnabled(enabled);
+    back->setEnabled(enabled && bool(previous));
     const bool allowTyping=!canvas->editingShape() && !canvas->polygonActive();
     degrees->setEnabled(allowTyping);
     percent->setEnabled(allowTyping);

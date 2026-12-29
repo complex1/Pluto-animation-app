@@ -2,7 +2,11 @@
 #include "ui_theme.h"
 #include "shortcut_panel.h"
 #include "workspace_icons.h"
+#include "pen_text.h"
+#include "pen_value.h"
+#include <QSpinBox>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QLabel>
 #include <QKeyEvent>
 #include <QLineEdit>
@@ -15,6 +19,18 @@
 
 namespace cel {
 namespace {
+QWidget *workspaceValue(QSlider *slider,QString caption,QString suffix) {
+    auto *amount=new QSpinBox;
+    amount->setObjectName(slider->objectName()+"Value");
+    amount->setAccessibleName(caption);
+    amount->setRange(slider->minimum(),slider->maximum());
+    amount->setSuffix(suffix);
+    amount->setKeyboardTracking(false);
+    amount->setValue(slider->value());
+    QObject::connect(slider,&QSlider::valueChanged,amount,&QSpinBox::setValue);
+    QObject::connect(amount,&QSpinBox::valueChanged,slider,&QSlider::setValue);
+    return penRow(caption,amount,slider);
+}
 QHBoxLayout *line(QVBoxLayout *column,int gap=5) {
     auto *row=new QHBoxLayout;
     row->setSpacing(gap);column->addLayout(row);
@@ -135,11 +151,93 @@ WorkspacePanel::WorkspacePanel(WorkspaceProfiles &profiles,ShortcutMap &map,QWid
     auto *tabs=line(column,6);
     layouts=textButton(tabs,"Layout","Layout",Glyph::Workspace,true);
     keyboard=textButton(tabs,"Shortcuts","Shortcuts",Glyph::Keyboard,true);
+    appearance=icon(tabs,"Appearance",Glyph::Colors,"Appearance and tool defaults");
+    appearance->setCheckable(true);
     auto *close=icon(tabs,"Close",Glyph::Close,"Close workspace settings");
     pages=new QStackedWidget;
     column->addWidget(pages,1);
     buildLayout();
     buildTools();
+    appearancePage=new QWidget;
+    pages->addWidget(appearancePage);
+    auto *settings=new QVBoxLayout(appearancePage);
+    settings->setContentsMargins(2,2,2,2);
+    settings->setSpacing(12);
+    settings->addWidget(new QLabel("Appearance and tool defaults"));
+    const auto toggle=[this,&settings](QString id,QString caption,bool WorkspaceLayout::*member) {
+        auto *check=new QCheckBox(caption);
+        check->setObjectName("workspace"+id);
+        settings->addWidget(check);
+        connect(check,&QCheckBox::clicked,this,[this,member](bool value) {
+            this->profiles.current.*member=value;
+            apply();
+        });
+        return check;
+    };
+    const auto slider=[this,settings](QString id,QString caption,int WorkspaceLayout::*member) {
+        auto *field=new QSlider(Qt::Horizontal);
+        field->setRange(0,100);
+        field->setObjectName("workspace"+id);
+        field->setAccessibleName(caption);
+        settings->addWidget(workspaceValue(field,caption,"%"));
+        connect(field,&QSlider::valueChanged,this,[this,member](int value){
+            if (syncing) return;
+            this->profiles.current.*member=value;
+            apply();
+        });
+        return field;
+    };
+    auto *light=toggle("Light","Light workspace",&WorkspaceLayout::light);
+    auto *context=slider("Context","Symbol context",&WorkspaceLayout::contextOpacity);
+    auto *darkness=slider("Darkness","Outside camera",&WorkspaceLayout::cameraDarkness);
+    auto *shade=toggle("AlwaysShade","Darken outside the camera while editing",&WorkspaceLayout::alwaysShade);
+    auto *thumb=toggle("Thumbnails","Drawing thumbnails",&WorkspaceLayout::thumbnails);
+    auto *wrap=toggle("Wrap","Wrap onion skins at range edges",&WorkspaceLayout::wrapOnions);
+    auto *link=toggle("Link","Link onion skin opacity",&WorkspaceLayout::linkOnions);
+    auto *keys=textButton(line(settings),"Keyframes","Keyframing preferences",Glyph::Key);
+    settings->addStretch();
+    auto *back=textButton(line(settings),"AppearanceBack","Back to layout",Glyph::Left);
+    keyPage=new QWidget;
+    pages->addWidget(keyPage);
+    settings=new QVBoxLayout(keyPage);
+    settings->setContentsMargins(2,2,2,2);
+    settings->setSpacing(13);
+    settings->addWidget(new QLabel("Keyframe insertion"));
+    auto *autoKey=toggle("AutoKey","Auto key",&WorkspaceLayout::autoKey);
+    auto *anchor=toggle("AnchorFirst","Anchor first on automatic edits",&WorkspaceLayout::anchorFirst);
+    auto *manual=toggle("ManualFirst","Anchor manually inserted Motion keys",&WorkspaceLayout::manualFirst);
+    manual->setToolTip("On the first Motion diamond or Key pose, also store the original value on the first frame.");
+    settings->addSpacing(6);
+    settings->addWidget(new QLabel("Timeline visibility"));
+    auto *summary=toggle("SummaryAlways","Always show layer summary rows",&WorkspaceLayout::summaryAlways);
+    summary->setToolTip("Turn off to hide the summary for a single unkeyed layer without effects.");
+    auto *all=toggle("AllKeyLayers","Show all layers",&WorkspaceLayout::allKeyLayers);
+    auto *keyed=toggle("KeyedOnly","Only keyed properties",&WorkspaceLayout::keyedOnly);
+    auto *focus=toggle("SelectedEffectOnly","Only properties of the selected effect",&WorkspaceLayout::selectedEffectOnly);
+    focus->setToolTip("Limit the selected layer to its active effect. The layer summary follows the same filter.");
+    settings->addStretch();
+    auto *done=textButton(line(settings),"KeysBack","Back to appearance",Glyph::Left);
+    connect(keys,&QPushButton::clicked,this,[this]{showPage(keyPage);});
+    connect(done,&QPushButton::clicked,this,[this]{showPage(appearancePage);});
+    connect(back,&QPushButton::clicked,this,[this]{showPage(layoutPage);});
+    connect(appearance,&QPushButton::clicked,this,[this]{showPage(appearancePage);});
+    syncAppearance=[=,this]{
+        const auto &l=this->profiles.current;
+        light->setChecked(l.light);
+        context->setValue(l.contextOpacity);
+        darkness->setValue(l.cameraDarkness);
+        shade->setChecked(l.alwaysShade);
+        thumb->setChecked(l.thumbnails);
+        wrap->setChecked(l.wrapOnions);
+        link->setChecked(l.linkOnions);
+        autoKey->setChecked(l.autoKey);
+        anchor->setChecked(l.anchorFirst);
+        manual->setChecked(l.manualFirst);
+        summary->setChecked(l.summaryAlways);
+        all->setChecked(l.allKeyLayers);
+        keyed->setChecked(l.keyedOnly);
+        focus->setChecked(l.selectedEffectOnly);
+    };
     shortcuts=new ShortcutPanel(map,pages);
     pages->addWidget(shortcuts);
     connect(layouts,&QPushButton::clicked,this,[this]{showPage(layoutPage);});
@@ -153,7 +251,7 @@ void WorkspacePanel::buildLayout() {
     layoutPage->setObjectName("layoutPage");
     pages->addWidget(layoutPage);
     auto *column=new QVBoxLayout(layoutPage);
-    column->setContentsMargins(0,0,0,0);column->setSpacing(10);
+    column->setContentsMargins(0,0,0,0);column->setSpacing(7);
     title=new QStackedWidget;
     title->setFixedHeight(32);
     title->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
@@ -171,6 +269,7 @@ void WorkspacePanel::buildLayout() {
     auto *input=static_cast<QHBoxLayout *>(bar(title)->layout());
     name=new QLineEdit;
     name->setObjectName("workspaceName");
+    penText(name);
     name->installEventFilter(this);
     name->setMaxLength(40);name->setPlaceholderText("New layout name");
     name->setAccessibleName("New layout name");input->addWidget(name,1);
@@ -188,7 +287,13 @@ void WorkspacePanel::buildLayout() {
         if (profiles.select(selector->itemData(index).toString())) apply();
     });
     connect(save,&QPushButton::clicked,this,[this]{
-        title->setCurrentIndex(1);name->clear();name->setFocus();
+        QString suggested="My layout";
+        const auto used=profiles.names();
+        for (int i=2;used.contains(suggested,Qt::CaseInsensitive);++i) suggested=QString("My layout %1").arg(i);
+        title->setCurrentIndex(1);
+        name->setText(suggested);
+        name->setFocus();
+        name->selectAll();
     });
     connect(overwrite,&QPushButton::clicked,this,[this]{
         if (profiles.store(profiles.active)) apply();
@@ -235,15 +340,11 @@ void WorkspacePanel::buildLayout() {
         });
         return b;
     };
-    const auto slider=[this,column](QString id,QString description,int low,int high,int WorkspaceLayout::*field,QLabel *&output){
-        auto *row=line(column,8);row->addSpacing(33);
-        label(row,description,true)->setFixedWidth(50);
+    const auto slider=[this,column](QString id,QString description,int low,int high,int WorkspaceLayout::*field){
         auto *s=new QSlider(Qt::Horizontal);
         s->setRange(low,high);s->setObjectName("workspace"+id);
         s->setAccessibleName(id);s->setFocusPolicy(Qt::NoFocus);
-        row->addWidget(s,1);
-        output=label(row,{},true);output->setFixedWidth(48);
-        output->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
+        column->addWidget(workspaceValue(s,description," px"));
         connect(s,&QSlider::valueChanged,this,[this,field](int v){
             if (syncing) return;
             profiles.current.*field=v;
@@ -259,10 +360,10 @@ void WorkspacePanel::buildLayout() {
     inspector=toggle(dock,"Inspector","Inspector",&WorkspaceLayout::inspector);
     inspectorLeft=side(dock,"InspectorLeft",&WorkspaceLayout::inspectorLeft,true);
     inspectorRight=side(dock,"InspectorRight",&WorkspaceLayout::inspectorLeft,false);
-    widthSlider=slider("InspectorWidth","Width",285,440,&WorkspaceLayout::inspectorWidth,widthLabel);
+    widthSlider=slider("InspectorWidth","Inspector width",285,440,&WorkspaceLayout::inspectorWidth);
     auto *tracks=line(column);
     timeline=toggle(tracks,"Timeline","Timeline",&WorkspaceLayout::timeline);
-    heightSlider=slider("TimelineHeight","Height",100,480,&WorkspaceLayout::timelineHeight,heightLabel);
+    heightSlider=slider("TimelineHeight","Timeline height",100,480,&WorkspaceLayout::timelineHeight);
     header=toggle(line(column),"Header","Top bar",&WorkspaceLayout::header);
     auto *controls=line(column);
     editTools=textButton(controls,"EditTools","Customize tools",Glyph::Sliders);
@@ -319,7 +420,7 @@ void WorkspacePanel::buildTools() {
         QListWidget::item{padding:4px 7px;border-radius:4px;}
         QListWidget::item:hover{background:@hover;}
         QListWidget::item:selected{background:@selected;color:@onSelected;}
-        QListWidget::indicator{width:14px;height:14px;}
+        QListWidget::indicator{width:22px;height:22px;}
     )"));
     column->addWidget(list,1);
     connect(list,&QListWidget::currentRowChanged,this,[this](int i){
@@ -340,6 +441,7 @@ void WorkspacePanel::buildTools() {
 
 void WorkspacePanel::syncTools() {
     QScopedValueRollback<bool> guard(syncing,true);
+    if (syncAppearance) syncAppearance();
     const auto &l=profiles.current;
     list->clear();
     for (const auto &id:l.order) {
@@ -382,6 +484,11 @@ void WorkspacePanel::open(bool keys) {
     showPage(keys?static_cast<QWidget *>(shortcuts):layoutPage);
 }
 
+void WorkspacePanel::focusShortcut(const QString &id) {
+    if (pages->currentWidget()!=shortcuts) showPage(shortcuts);
+    shortcuts->focusCommand(id);
+}
+
 int WorkspacePanel::preferredHeight() const {
     return pages->currentWidget()==layoutPage ? 490 : 588;
 }
@@ -390,7 +497,8 @@ void WorkspacePanel::showPage(QWidget *page) {
     title->setCurrentIndex(0);
     pages->setCurrentWidget(page);
     if (pageChanged) pageChanged();
-    layouts->setChecked(page!=shortcuts);
+    layouts->setChecked(page==layoutPage || page==toolPage);
+    appearance->setChecked(page==appearancePage || page==keyPage);
     keyboard->setChecked(page==shortcuts);
     if (page==shortcuts) {shortcuts->refresh();shortcuts->focusSearch();}
     else if (page==toolPage) syncTools();
@@ -399,13 +507,15 @@ void WorkspacePanel::showPage(QWidget *page) {
 
 bool WorkspacePanel::cancel() {
     if (pages->currentWidget()==shortcuts) return shortcuts->cancel();
-    if (pages->currentWidget()==toolPage) {showPage(layoutPage);return true;}
+    if (pages->currentWidget()==keyPage) {showPage(appearancePage);return true;}
+    if (pages->currentWidget()==toolPage || pages->currentWidget()==appearancePage) {showPage(layoutPage);return true;}
     if (title->currentIndex()!=0) {title->setCurrentIndex(0);sync();return true;}
     return false;
 }
 
 void WorkspacePanel::sync() {
     QScopedValueRollback<bool> guard(syncing,true);
+    if (syncAppearance) syncAppearance();
     const auto &l=profiles.current;
     const bool custom=profiles.custom(profiles.active),modified=profiles.modified();
     const auto names=profiles.names();
@@ -426,10 +536,8 @@ void WorkspacePanel::sync() {
     visibility(inspector,l.inspector);
     inspectorLeft->setChecked(l.inspectorLeft);inspectorRight->setChecked(!l.inspectorLeft);
     toolsLeft->setChecked(!l.toolsRight);toolsRight->setChecked(l.toolsRight);
-    widthSlider->setValue(l.inspectorWidth);widthSlider->setEnabled(l.inspector);
-    widthLabel->setText(QString::number(l.inspectorWidth)+" px");
-    heightSlider->setValue(l.timelineHeight);heightSlider->setEnabled(l.timeline);
-    heightLabel->setText(QString::number(l.timelineHeight)+" px");
+    widthSlider->setValue(l.inspectorWidth);widthSlider->parentWidget()->setEnabled(l.inspector);
+    heightSlider->setValue(l.timelineHeight);heightSlider->parentWidget()->setEnabled(l.timeline);
     preview->update();
     message->setText(modified ? "Modified  ·  Save a preset to reuse this layout." :
         "Layout and shortcuts are saved on this device.");

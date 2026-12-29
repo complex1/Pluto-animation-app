@@ -11,9 +11,18 @@
 
 namespace cel {
 namespace {
-const QColor base(ui::well), panel(ui::panel), edge(ui::line), muted(ui::muted), ink(ui::text), dim(ui::dim);
-const QColor accent(ui::accent), selectedFill(ui::selected), onSelection(ui::onSelected);
-const QColor playhead(ui::playhead), playheadRow("#3D3730"), currentColumn("#282F37");
+const QColor &base=ui::wellRole.color;
+const QColor &panel=ui::panelRole.color;
+const QColor &edge=ui::lineRole.color;
+const QColor &muted=ui::mutedRole.color;
+const QColor &ink=ui::textRole.color;
+const QColor &dim=ui::dimRole.color;
+const QColor &accent=ui::accentRole.color;
+const QColor &selectedFill=ui::selectedRole.color;
+const QColor &onSelection=ui::onSelectedRole.color;
+const QColor &playhead=ui::playheadRole.color;
+const QColor &playheadRow=ui::playheadRowRole.color;
+const QColor &currentColumn=ui::currentColumnRole.color;
 
 bool blank(const Drawing &d) {
     return std::none_of(d.artwork.cbegin(),d.artwork.cend(),
@@ -174,7 +183,7 @@ void ExposureGrid::mousePressEvent(QMouseEvent *e) {
         return;
     }
     if (f<0) return;
-    if (at.x()<gutter && e->modifiers().testFlag(Qt::AltModifier) && pin) {
+    if ((pickingPin || (at.x()<gutter && e->modifiers().testFlag(Qt::AltModifier))) && pin) {
         pin(f);
         return;
     }
@@ -186,7 +195,7 @@ void ExposureGrid::mousePressEvent(QMouseEvent *e) {
     drag.scene=doc.activeScene;
     drag.pointer=at;
     drag.extend=e->modifiers().testFlag(Qt::ShiftModifier);
-    const auto *d=drag.extend ? nullptr : grip(colRow,f,at.y());
+    const auto *d=drag.extend || selectingRange ? nullptr : grip(colRow,f,at.y());
     if (d) {
         drag.mode=Mode::Resize;
         drag.drawId=d->id;
@@ -199,10 +208,12 @@ void ExposureGrid::mousePressEvent(QMouseEvent *e) {
         drag.mode=Mode::Scrub;
         drag.last=f;
         choose(row,f,drag.extend);
+        if (selectingRange) drag.extend=true;
     }
 }
 
 void ExposureGrid::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (selectingRange) return;
     if (e->button()!=Qt::LeftButton) return;
     cancel();
     const int row=rowAt(e->pos().x()),f=frameAt(e->pos().y());
@@ -438,7 +449,13 @@ void ExposureGrid::paintDrag(QPainter &p) const {
     const auto color=drag.valid ? accent : QColor(ui::danger);
     if (y>first) p.fillRect(origin.x(),first,cellWidth,y-first,ui::alpha(color,26));
     p.fillRect(origin.x(),y-1,cellWidth,2,color);
-    const auto label=QString::number(drag.duration)+" f";
+    if (drag.valid && shift) {
+        const int start=std::max(header,std::min(y,yAt(drag.first+drag.initialDuration)));
+        if (start<viewport()->height())
+            p.fillRect(origin.x(),start,cellWidth,viewport()->height()-start,ui::alpha(accent,36));
+    }
+    const auto label=!drag.valid ? QString("Conflict") : QString::number(drag.duration)+" f"+
+        (shift ? QString("  ·  %1%2f").arg(shift>0?"+":"").arg(shift):QString{});
     const int width=p.fontMetrics().horizontalAdvance(label)+12;
     const int left=std::clamp(origin.center().x()-width/2,gutter,std::max(gutter,viewport()->width()-width));
     const QRect badge(left,y<header+24?y+3:y-22,width,19);

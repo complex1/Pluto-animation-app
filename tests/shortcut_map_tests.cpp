@@ -173,6 +173,13 @@ void roundTrip(const QString &file) {
     prefs.setValue("shortcuts/overrides","broken");
     f.map.load(prefs);
     CHECK(f.empty.shortcuts().isEmpty());
+    QAction transparent;
+    f.map.add("Export transparent video…","File",&transparent);
+    prefs.setValue("shortcuts/overrides",QByteArray(R"({"Export transparent MOV…":["F8"]})"));
+    f.map.load(prefs);
+    CHECK(transparent.shortcut()==QKeySequence("F8"));
+    f.map.save(prefs);
+    CHECK(prefs.value("shortcuts/overrides").toByteArray().contains("Export transparent video"));
 }
 }
 

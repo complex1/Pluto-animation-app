@@ -1,4 +1,5 @@
 #pragma once
+#include "graphics.h"
 #include <QColor>
 #include <QWidget>
 #include <functional>
@@ -17,6 +18,18 @@ public:
     bool secondarySelected() const;
     bool dragging() const;
     bool cancel();
+    struct Paint {
+        QColor color;
+        std::optional<Gradient> gradient{};
+        bool complete=false;
+    };
+    QStringList paletteNames() const;
+    int activePalette() const;
+    void selectPalette(int index);
+    QVector<Paint> paints() const;
+    bool saveGradient(const Gradient &value);
+    bool removeGradient(int index);
+    std::function<void(const Gradient &,bool pair)> applyGradient;
     bool importPalette(const QString &path,QString &error);
     bool exportPalette(const QString &path,QString &error) const;
 };

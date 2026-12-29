@@ -138,6 +138,20 @@ void spacing() {
     reject(doc,{A::MatchSpacing,0,4,10,1,false});
 }
 
+void puppetHolds() {
+    auto doc=fixture();
+    PuppetPinTrack pin{{11,10},{11,{}},{10,{}},{}};
+    pin.x.keys={{0,{11}},{1,{15}}};
+    doc.layers[0].drawings[0].artwork[0].puppet.emplace().pins.append(pin);
+    const auto copy=edit(doc,{A::Duplicate,0,0});
+    const auto &drawings=copy.next->layers[0].drawings;
+    CHECK(puppetFrames(*drawings[0].artwork[0].puppet)==QVector<int>{0,1});
+    CHECK(puppetFrames(*drawings[1].artwork[0].puppet)==QVector<int>{2,3});
+    const auto ripple=edit(*copy.next,{A::Duration,0,0,0,4});
+    const auto &moved=ripple.next->layers[0].drawings[1];
+    CHECK(puppetFrames(*moved.artwork[0].puppet)==QVector<int>{4,5});
+}
+
 void guardrails() {
     auto doc=fixture();
     reject(doc,{A::Duration,-1});
@@ -186,7 +200,7 @@ void guardrails() {
 
 int main() {
     try {
-        durations();addSplitDuplicate();deletion();spacing();guardrails();
+        durations();addSplitDuplicate();deletion();spacing();puppetHolds();guardrails();
         qInfo()<<"Exposure edits, ripple, timing marks and protection tests passed";
         return 0;
     } catch (const std::exception &error) {

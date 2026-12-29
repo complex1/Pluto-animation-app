@@ -60,6 +60,11 @@ void gestures() {
     CHECK(frame==7 && anchor==4);
     send(g,QEvent::MouseButtonPress,QPoint(9,cell(0,3).y()),Qt::AltModifier);
     CHECK(pinned==3 && frame==7);
+    g.pickingPin=true;
+    send(g,QEvent::MouseButtonPress,cell(1,5));
+    send(g,QEvent::MouseButtonRelease,cell(1,5));
+    CHECK(pinned==5 && frame==7);
+    g.pickingPin=false;
     send(g,QEvent::MouseButtonPress,QPoint(cell(1,0).x(),10));
     CHECK(row==1 && frame==7);
     send(g,QEvent::MouseButtonDblClick,cell(1,5));
@@ -69,6 +74,12 @@ void gestures() {
 
     const auto last=g.cellRect(0,2);
     const QPoint grip(last.center().x(),last.bottom()-2),end=grip+QPoint(0,2*last.height());
+    g.selectingRange=true;
+    send(g,QEvent::MouseButtonPress,grip);
+    send(g,QEvent::MouseMove,end);
+    send(g,QEvent::MouseButtonRelease,end);
+    CHECK(frame==4 && preview==-1 && committed==-1);
+    g.selectingRange=false;
     selected=0;
     send(g,QEvent::MouseButtonPress,grip);
     send(g,QEvent::MouseMove,end);

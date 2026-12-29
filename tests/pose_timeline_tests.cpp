@@ -1,4 +1,5 @@
 #include "timeline.h"
+#include "sound.h"
 #include <QApplication>
 #include <QContextMenuEvent>
 #include <QMenu>
@@ -73,6 +74,27 @@ struct Harness {
     }
 };
 QPoint cell(int f,int y=43) { return {166+20*f,y}; }
+
+void revealEdges() {
+    Harness h;
+    auto &layer=h.doc.layers[0];
+    layer.instance={};
+    layer.title=Title{};
+    layer.title->text="Caption";
+    layer.title->box=QRectF(0,0,40,36);
+    layer.title->family="Helvetica";
+    layer.reveal={2,8,false,true};
+    layer.clip=ClipSpan{1,12};
+    const auto source=layer;
+    h.panel.select(0,5);
+    h.panel.setRevealEditing(true);
+    h.drag({201,52},{241,52});
+    CHECK(h.doc.layers.at(0).reveal.start==4 && h.doc.layers.at(0).reveal.duration==6);
+    h.drag({351,52},{451,52});
+    CHECK(h.doc.layers.at(0).reveal.duration==11 && h.doc.layers.at(0).clip==source.clip);
+    h.undo();h.undo();
+    CHECK(h.doc.layers.at(0).reveal==source.reveal);
+}
 
 void retime() {
     Harness h;
@@ -200,6 +222,167 @@ void lateActions() {
     CHECK(doc.layers.at(0).instance.time.value(MaxFrames-1).endpoint);
 }
 
+void audioLanes() {
+    Harness h;
+    const int step=SampleRate/12;
+    h.doc.audio={{"Voice",QByteArray(2*SampleRate,0),0,0,step*6},
+                 {"Music",QByteArray(2*SampleRate,0),0,0,step*8}};
+    auto &clips=h.doc.audio;
+    clips[1].gainKeys.insert(step*3,-4.);
+    h.panel.sync(0,0);
+    const auto original=clips;
+    h.drag(cell(2,80),cell(5,80));
+    CHECK(clips[0]==original[0] && clips[1].start==step*3 && h.session.before.size()==1);
+    h.drag({218,80},{258,80});
+    CHECK(clips[1].offset==step*2 && clips[1].count==step*6 && clips[1].start==step*5);
+    h.drag({374,80},{354,80});
+    CHECK(clips[1].count==step*5 && clips[1].gainKeys==original[1].gainKeys);
+    h.undo();h.undo();h.undo();
+    CHECK(clips==original);
+    h.panel.setMotionMode(true);
+    h.send(QEvent::MouseButtonPress,cell(3,44));
+    h.send(QEvent::MouseMove,cell(6,44));
+    CHECK(h.panel.cancelInteraction() && clips==original);
+    h.panel.setMotionMode(false);
+    h.panel.setThumbnails(false);
+    const auto plain=h.panel.grab().toImage();
+    h.panel.setThumbnails(true);
+    CHECK(h.panel.grab().toImage()!=plain);
+}
+
+void gainAndFades() {
+    Harness h;
+    constexpr int step=SampleRate/12;
+    const auto pcm=QByteArray::fromHex("e80318fc").repeated(18*step);
+    auto &clips=h.doc.audio;
+    clips={{"Music",pcm,step,100,step*12,0,false,{},2}};
+    CHECK(cutSound(clips,0,9*step,SoundCut::Split));
+    const auto original=clips;
+    h.panel.sync(0,0);
+    h.click({h.panel.trackLabelWidth()-71,44});
+    CHECK(h.panel.soundSelected());
+    int opened=-1;
+    h.panel.editClip=[&](int index){opened=index;};
+    h.drag({256,37},{258,38});
+    h.click({256,37});
+    CHECK(clips==original && h.session.before.isEmpty());
+    h.send(QEvent::MouseButtonDblClick,{256,37});
+    h.send(QEvent::MouseButtonRelease,{256,37});
+    CHECK(opened==0 && clips==original && h.session.before.isEmpty());
+    h.send(QEvent::MouseButtonPress,{256,37});
+    h.send(QEvent::MouseMove,{256,51});
+    CHECK(clips==original && !h.panel.grab().isNull());
+    h.send(QEvent::MouseButtonRelease,{256,51});
+    CHECK(clips[0].gainAt(100+step*4)==-14 && h.session.before.size()==1);
+    CHECK(clips[0].channels==2 && clips[0].pcm.constData()==pcm.constData() && clips[1]==original[1]);
+    h.drag({185,55},{305,55});
+    CHECK(clips[0].gainKeys.value(100+step*4)==-14 && clips[0].gainAt(100)==-96);
+    h.undo();
+    h.undo();
+    CHECK(clips==original);
+    h.panel.focusSound(0);
+    h.drag({185,55},{225,55});
+    CHECK(clips[0].gainAt(100)==-96 && clips[0].gainAt(100+step*2)==0);
+    h.drag({327,55},{287,55});
+    CHECK(clips[0].gainAt(99+step*8)==-96 && clips[0].gainAt(99+step*6)==0);
+    CHECK(clips[0].count==original[0].count && clips[0].start==original[0].start && clips[1]==original[1]);
+    h.undo();h.undo();
+    CHECK(clips==original);
+    // When the two fades share an apex both grips must remain reachable.
+    const int apex=100+step*4;
+    clips[0].gainKeys={{100,-96},{apex,-3},{99+step*8,-96}};
+    h.panel.sync(0,0);
+    h.panel.focusSound(0);
+    h.drag({268,55},{288,55});
+    CHECK(clips[0].gainKeys.value(apex)==-3 && clips[0].gainKeys.value(apex+step)==-3);
+    CHECK(clips[1]==original[1] && clips[0].channels==2);
+}
+
+void audioCuts() {
+    Harness h;
+    const int step=SampleRate/12;
+    auto &clips=h.doc.audio;
+    const auto pcm=QByteArray::fromHex("e80318fc").repeated(10*step);
+    clips={{"Voice",pcm,step+25,100,step*8,-2,false,{{0,-12},{step*7,-1}},2}};
+    h.panel.sync(0,0);
+    const auto original=clips;
+    const auto mix=[&]{return mixSceneRange(h.doc,h.doc.symbols,12,0,10*step,true,2);};
+    const auto stereo=mix();
+    h.click(cell(4,44));
+    CHECK(h.panel.soundSelected() && h.session.target.frame==4 && h.session.before.isEmpty());
+    h.click({14,44});
+    auto *actions=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    CHECK(actions && actions->objectName()=="timelineSoundActions");
+    const auto entries=actions->actions();
+    CHECK(std::any_of(entries.cbegin(),entries.cend(),[](QAction *a) {
+        return a->text()=="Exact timing and gain…";
+    }));
+    actions->close();
+    h.click({h.panel.trackLabelWidth()-44,44});
+    CHECK(clips.size()==2 && h.session.before.size()==1 && h.panel.soundSelected());
+    CHECK(clips[0].count==3*step-25 && clips[1].offset==3*step+75 && clips[1].start==4*step);
+    CHECK(clips[1].pcm.constData()==pcm.constData() && clips[1].channels==2 &&
+          clips[1].gainKeys==original[0].gainKeys && clips[1].gainDb==-2 && mix()==stereo);
+    h.panel.splitSound(); // Exactly at the boundary, no extra undo entry.
+    CHECK(h.session.before.size()==1 && !h.message.isEmpty());
+    h.click(cell(6,12)); // Scrub without losing the selected tail.
+    h.panel.splitSound();
+    CHECK(clips.size()==3 && clips[1].count==2*step && mix()==stereo);
+    h.undo();h.undo();
+    CHECK(clips==original && !h.panel.soundSelected());
+
+    const auto action=[&](QString name) {
+        QContextMenuEvent e(QContextMenuEvent::Mouse,cell(5,44),cell(5,44));
+        QApplication::sendEvent(&h.panel,&e);
+        auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        CHECK(menu);
+        for (auto *item:menu->actions()) if (item->text()==name) {
+            CHECK(item->isEnabled());
+            item->trigger();
+            menu->close();
+            return;
+        }
+        throw std::runtime_error(name.toStdString());
+    };
+    h.panel.select(0,4);
+    action("Trim start to playhead");
+    CHECK(clips[0].start==4*step && clips[0].offset==3*step+75);
+    action("Restore source length");
+    CHECK(clips[0].start==step-75 && clips[0].offset==0 && clips[0].count==10*step);
+    action("Trim end to playhead");
+    CHECK(clips[0].count==4*step+75);
+    action("Remove clip");
+    CHECK(clips.isEmpty() && !h.panel.soundSelected());
+    for (int i=0;i<4;++i) h.undo();
+    CHECK(clips==original);
+    action("Split at frame 6");
+    CHECK(clips.size()==2 && clips[1].start==5*step && mix()==stereo);
+    h.click(cell(3,44));
+    const auto before=h.panel.grab().toImage();
+    QContextMenuEvent preview(QContextMenuEvent::Mouse,cell(3,44),cell(3,44));
+    QApplication::sendEvent(&h.panel,&preview);
+    auto *popup=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    CHECK(popup && before!=h.panel.grab().toImage());
+    bool overlap=false;
+    for (auto *item:popup->actions()) if (item->text().contains("overlaps")) overlap=true;
+    popup->close();
+    CHECK(overlap && clips.size()==2 && mix()==stereo && h.session.before.size()==1);
+    h.undo();
+
+    // A long recording's real end is outside the scene. Its visible end is
+    // still a trim grip, and merely clicking it keeps the entire source.
+    const int samples=(h.doc.length+12)*step;
+    clips={{"Recording",QByteArray(2*samples,0),0,0,samples}};
+    h.panel.sync(0,0);
+    const int end=h.panel.trackLabelWidth()+20*h.doc.length-4;
+    h.click({end,44});
+    CHECK(clips.first().count==samples && h.session.before.isEmpty());
+    h.drag({end,44},{end-60,44});
+    CHECK(clips.first().count==(h.doc.length-3)*step && h.session.before.size()==1);
+    h.undo();
+    CHECK(clips.first().count==samples);
+}
+
 void trackUpdates() {
     auto doc=performance();
     Timeline panel(doc);
@@ -235,10 +418,11 @@ int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
         retime();
+        revealEdges();
         motion();
         sourcesAndWindows();
         lateActions();
-        trackUpdates();
+        audioLanes();audioCuts();gainAndFades();trackUpdates();
         std::cout<<"Pose timeline, split windows and marker strip passed.\n";
         return 0;
     } catch (const std::exception &e) {

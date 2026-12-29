@@ -21,6 +21,7 @@ class WorkspacePanel final : public QWidget {
 public:
     WorkspacePanel(WorkspaceProfiles &,ShortcutMap &,QWidget *parent);
     void open(bool keyboard);
+    void focusShortcut(const QString &id);
     bool cancel();
     void sync();
     int preferredHeight() const;
@@ -34,7 +35,9 @@ private:
     WorkspaceProfiles &profiles;
     ShortcutPanel *shortcuts;
     QStackedWidget *pages,*title;
-    QWidget *layoutPage,*toolPage,*preview;
+    QWidget *layoutPage,*toolPage,*preview,*appearancePage,*keyPage;
+    QPushButton *appearance;
+    std::function<void()> syncAppearance;
     QPushButton *layouts,*keyboard,*save,*overwrite,*erase,*restore,*editTools;
     QPushButton *inspectorLeft,*inspectorRight,*toolsLeft,*toolsRight;
     QPushButton *header,*inspector,*tools,*timeline,*earlier,*later;
@@ -42,7 +45,7 @@ private:
     QComboBox *selector;
     QListWidget *list;
     QSlider *widthSlider,*heightSlider;
-    QLabel *widthLabel,*heightLabel,*message,*confirm;
+    QLabel *message,*confirm;
     bool syncing=false;
     void buildLayout();
     void buildTools();

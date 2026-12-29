@@ -67,7 +67,78 @@ struct Studio {
         p.end();
         CHECK(image!=old);
     }
+    // Find the visible row of canvas actions using its actual pen hit
+    // areas, including placements mirrored above or below a joint.
+    void quick(QPointF location,int ordinal) {
+        checkCanvas();
+        const auto center=screen(location);
+        for (int side:{-1,1}) {
+            const double y=std::clamp(center.y()+side*39.,21.,519.);
+            int number=-1;
+            bool inside=false;
+            for (int x=0;x<700;x+=2) {
+                const QPointF p(x,y);
+                const bool hot=ui.cursorAt(p,view)==Qt::PointingHandCursor;
+                if (hot && ui.actionViewport) CHECK(ui.actionViewport().contains(p.toPoint()));
+                if (hot && !inside && ++number==ordinal) {
+                    CHECK(ui.press(p,view,{}));
+                    ui.move(p,view,{},true);
+                    CHECK(!preview);
+                    return;
+                }
+                inside=hot;
+            }
+        }
+        throw std::runtime_error("Missing canvas action "+std::to_string(ordinal));
+    }
 };
+
+void penActions() {
+    Studio a;
+    a.view=QTransform().translate(180,120);
+    a.drag({50,90},{100,90});
+    // The drawer may float on either side. All actions and their hit
+    // areas must move together into the exposed part of the canvas.
+    a.ui.actionViewport=[]{return QRect(255,0,445,540);};
+    a.quick({100,90},1); // Extend
+    a.drag({100,90},{142,108});
+    a.quick({142,108},0); // Finish
+    CHECK(!a.get<QPushButton>("rigDraw")->isChecked() && a.s.before.size()==2);
+    a.drag({142,108},{152,105});
+    CHECK(QLineF(a.rig().bones[1].tail,{152,105}).length()<.01);
+    a.ui.actionViewport=[]{return QRect(0,0,355,540);};
+    a.quick({152,105},2); // New root
+    a.ui.actionViewport={};
+    a.drag({70,130},{70,172});
+    CHECK(a.rig().bones.size()==3 && a.rig().bones[2].parent==0);
+    a.click("rigAnimate");
+    auto *list=a.get<QComboBox>("rigBone");
+    list->setCurrentIndex(1);
+    a.view=QTransform().translate(270,180).scale(.1,.1);
+    CHECK(QLineF(a.screen({100,90}),a.screen({152,105})).length()<10.);
+    const auto edits=a.s.before.size();
+    a.quick({152,105},0);
+    a.drag({152,105},{128,144});
+    CHECK(a.rig().bones[1].rotation.keys.contains(11) && a.rig().bones[1].translation.isEmpty());
+    const auto rotated=a.rig().bones[1];
+    const auto wrist=solve(a.rig(),11)[1].tail;
+    a.quick(wrist,1);
+    a.drag(wrist,wrist+QPointF(45,6));
+    CHECK(a.rig().bones[1].translation.contains(11) && a.rig().bones[1].rotation==rotated.rotation);
+    CHECK(a.s.before.size()==edits+2 && a.s.history(true) && a.rig().bones[1]==rotated);
+}
+
+void smallJoint() {
+    Studio a;
+    a.drag({50,90},{100,90});
+    a.click("rigAnimate");
+    a.view=QTransform().translate(160,100).scale(.14,.14);
+    CHECK(QLineF(a.screen({50,90}),a.screen({100,90})).length()<10.);
+    a.drag({100,90},{84,123});
+    CHECK(a.rig().bones[0].rotation.keys.contains(11));
+    CHECK(a.rig().bones[0].translation.isEmpty());
+    a.checkCanvas();
+}
 
 void edit() {
     Studio a;
@@ -150,6 +221,72 @@ void edit() {
     CHECK(a.s.row().skeleton.has_value());
 }
 
+void sharedTargets() {
+    Studio a;
+    Skeleton rig;
+    rig.bones={{1,0,"Root",{30,50},{80,50}},{2,1,"Arm",{80,50},{130,50}},
+               {3,1,"Sleeve",{80,50},{80,100}},{4,0,"Follower",{80,90},{130,90}}};
+    rig.chains={{2,2,{100,90}},{3,2,{90,100}},{4,1,{130,90}}};
+    a.s.project.doc.layers[0].skeleton=rig;
+    a.ui.open(RigPage::IK);
+    a.click("rigSetup");
+    auto *list=a.get<QComboBox>("rigBone");
+    list->setCurrentIndex(list->findData(3));
+    auto *priority=a.get<QSpinBox>("rigIKPriority");
+    CHECK(priority->isEnabled() && priority->value()==2);
+    priority->setValue(1);
+    CHECK(a.rig().chains.first().tip==3);
+    list->setCurrentIndex(list->findData(4));
+    auto *driver=a.get<QComboBox>("rigIKDriver");
+    CHECK(driver->findData(3)>0);
+    driver->activated(driver->findData(3));
+    CHECK(a.rig().chains.last().targetBone==3);
+    CHECK(!a.get<QPushButton>("rigGoDriver")->isHidden());
+    a.quick({80,100},0);
+    CHECK(list->currentData().toInt()==3);
+    CHECK(driver->findData(4)<0);
+    CHECK(a.s.history(true));
+    CHECK(a.rig().chains.last().targetBone==0);
+    a.ui.sync();
+    a.click("rigAnimate");
+    const QPointF far(240,92);
+    a.drag({90,100},far);
+    const double gap=QLineF(far,solve(a.rig(),11)[2].tail).length();
+    CHECK(gap>10. && a.get<QLabel>("rigReach")->text()==QString("%1 px beyond reach").arg(gap,0,'f',1));
+    a.checkCanvas();
+}
+
+void elbow() {
+    Studio a;
+    auto &doc=a.s.project.doc;
+    auto &sleeve=doc.layers[0];
+    sleeve.drawings.clear();
+    VectorShape cloth;
+    cloth.path.addRect(100,84,50,12);
+    cloth.fill=QColor("#941440");
+    sleeve.vectorArt=VectorArt{{cloth}};
+    CHECK(doc.valid());
+    a.drag({50,90},{100,90});
+    a.drag({100,90},{150,90});
+    a.click("rigBind");
+    auto *allowed=a.get<QListWidget>("bindBones");
+    CHECK(allowed->item(0)->checkState()==Qt::Checked && allowed->item(1)->checkState()==Qt::Checked);
+    allowed->item(0)->setCheckState(Qt::Unchecked);
+    CHECK(a.s.row().binding.bones==QVector<int>{2});
+    const auto straight=doc.image(11);
+    a.ui.open(RigPage::Animate);
+    a.get<QDoubleSpinBox>("rigAngle")->setValue(60.);
+    const auto bent=doc.image(11);
+    CHECK(bent!=straight);
+    a.ui.open(RigPage::Bind);
+    allowed->item(1)->setCheckState(Qt::Unchecked);
+    CHECK(a.s.row().binding.bones==QVector<int>{2} && doc.image(11)==bent);
+    a.click("bindOff");
+    CHECK(doc.image(11)==straight && a.s.history(true) && doc.image(11)==bent);
+    a.ui.sync();
+    CHECK(a.get<QComboBox>("bindScope")->currentText()=="Selected bones");
+}
+
 void binding() {
     Studio a;
     auto &doc=a.s.project.doc;
@@ -175,8 +312,19 @@ void binding() {
     a.get<QComboBox>("bindMode")->setCurrentIndex(int(BindMode::Smooth));
     CHECK(doc.layers[1].binding.bones==QVector<int>{1} && doc.layers[1].binding.mode==BindMode::Smooth);
     CHECK(doc.layers[2].binding==Binding{});
+    const auto selected=doc.layers[1].binding;
+    const auto previous=a.s.version;
     a.get<QListWidget>("bindBones")->item(0)->setCheckState(Qt::Unchecked);
-    CHECK(doc.layers[1].binding.bones.isEmpty());
+    CHECK(doc.layers[1].binding==selected && a.s.version==previous && !a.get<QLabel>("bindLast")->isHidden());
+    a.click("bindOff");
+    CHECK(doc.layers[1].binding.mode==BindMode::Off && a.get<QComboBox>("bindScope")->currentText()=="Off");
+    CHECK(a.s.history(true) && doc.layers[1].binding==selected);
+    a.ui.sync();
+    a.get<QListWidget>("bindBones")->item(0)->setCheckState(Qt::Unchecked);
+    a.click("bindAuto");
+    CHECK(doc.layers[1].binding.bones.isEmpty() && doc.layers[1].binding.mode==BindMode::Smooth);
+    CHECK(a.get<QComboBox>("bindScope")->currentText()=="All bones");
+    a.checkCanvas();
     a.click("bindOnly");
     a.ui.open(RigPage::Animate);
     const auto start=doc.image(6);
@@ -221,7 +369,7 @@ void binding() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
-        edit();binding();
+        edit();binding();sharedTargets();penActions();smallJoint();elbow();
         std::cout<<"Live skeleton, keyframes, IK, group binding and edit guards passed\n";
     } catch (const std::exception &e) {
         std::cerr<<e.what()<<'\n';

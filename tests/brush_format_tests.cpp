@@ -1,4 +1,5 @@
 #include "brush.h"
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <iostream>
 #include <limits>
@@ -93,7 +94,14 @@ void portable() {
     b.wet={84,22,91,-75,16,12,95,100,1};
     CHECK(b.active() && b.wetActive());
     b.dual.enabled=true;
-    CHECK(b.active() && !b.wetActive());
+    CHECK(b.active() && b.wetActive());
+    auto legacy=encodeBrush(b);
+    CHECK(legacy.take("wetWithDual").toBool());
+    auto old=decodeBrush(legacy);
+    CHECK(old && !old->wetActive() && old->dual.enabled && old->wet==b.wet);
+    roundTrip(*old,2);
+    legacy["wetWithDual"]=1;
+    CHECK(!decodeBrush(legacy));
     b.dual.size=10;
     auto &stamp=b.dual.secondary;
     stamp.invertTip=stamp.invertGrain=stamp.flipTipX=stamp.flipGrainY=true;
@@ -153,6 +161,46 @@ void dynamics() {
     roundTrip(b,2);
     b.dual={};b.wet={};
     roundTrip(b,1);
+}
+
+void smudgeControls() {
+    auto brush=defaultBrush(0);
+    brush.smudge={63,-40,21,Blend::Difference};
+    CHECK(!brush.active());
+    roundTrip(brush,1);
+    brush=defaultBrush(9);
+    brush.smudge={72,45,25,Blend::Multiply};
+    brush.blend=Blend::Difference;
+    brush.autoFill=brush.behind=true;
+    brush.mix=75;
+    brush.spacing=61;
+    brush.wetWithDual=false;
+    const auto smear=brush.smudger();
+    CHECK(smear.wetActive() && smear.wet.wetness==72 && smear.wet.wetnessPressure==45 &&
+          smear.wet.wetnessJitter==25 && smear.wet.attack==0 && smear.wet.load==0);
+    CHECK(smear.blend==Blend::Multiply && smear.dual==brush.dual && smear.spacing==brush.spacing);
+    CHECK(smear.mix==0 && !smear.autoFill && !smear.behind);
+    roundTrip(brush,2);
+    roundTrip(smear,2);
+    auto invalid=encodeBrush(brush);
+    auto settings=invalid["smudge"].toObject();
+    for (const auto value:{-1,int(Blend::PassThrough),int(Blend::Count)}) {
+        settings["blend"]=value;
+        invalid["smudge"]=settings;
+        CHECK(!decodeBrush(invalid));
+    }
+    settings.remove("blend");
+    for (const auto field:{"pressure","jitter","wetness"}) {
+        auto bad=settings;
+        bad[field]=101;
+        invalid["smudge"]=bad;
+        CHECK(!decodeBrush(invalid));
+        bad.remove(field);
+        invalid["smudge"]=bad;
+        CHECK(!decodeBrush(invalid));
+    }
+    brush.smudge.blend.reset();
+    CHECK(brush.smudger().blend==brush.blend);
 }
 
 void invalidDynamics() {
@@ -216,6 +264,27 @@ void invalidDynamics() {
     auto b=defaultBrush(13);
     b.dual.secondary.dynamics.flow.roll=std::numeric_limits<double>::infinity();
     CHECK(!validBrush(b) && encodeBrush(b).isEmpty());
+}
+
+void customPressure() {
+    auto b=defaultBrush(0);
+    CHECK(!encodeBrush(b).contains("pressureCurve") && b.pressurePoints().size()==5);
+    b.pressureCurve={{0,.15},{.18,.43},{.39,.9},{.53,.6},{.71,.66},{.82,.8},{1,.93}};
+    CHECK(validBrush(b) && b.active());
+    CHECK(std::abs(b.pressureAt(.09)-.29)<1.e-9 && b.pressureAt(.39)==.9);
+    CHECK(b.pressureAt(-.2)==.15 && b.pressureAt(1.1)==.93);
+    const auto data=encodeBrush(b);
+    CHECK(decodeBrush(data)==b);
+    auto invalid=data;
+    for (const auto &input:{QJsonArray{},QJsonArray{QJsonArray{0,0},QJsonArray{0,1}},
+                          QJsonArray{QJsonArray{0,0},QJsonArray{1,1.1}},
+                          QJsonArray{QJsonArray{.1,0},QJsonArray{1,1}},
+                          QJsonArray{QJsonArray{0,"bad"},QJsonArray{1,1}}}) {
+        invalid["pressureCurve"]=input;
+        CHECK(!decodeBrush(invalid));
+    }
+    b.pressureCurve.insert(1,{0,.5});
+    CHECK(!validBrush(b));
 }
 
 void malformed() {
@@ -291,7 +360,9 @@ int main() {
         sizeLimits();
         portable();
         dynamics();
+        smudgeControls();
         invalidDynamics();
+        customPressure();
         malformed();
         std::cout<<"Dry, wet, dual and dynamic brush formats, full-size textures and malformed data passed\n";
     } catch (const std::exception &e) {

@@ -230,6 +230,100 @@ void effectWidget() {
     check(doc.layers[2].motion.tracks[Rotation].keys.contains(4),"FX focus leaked into motion");
 }
 
+void puppetWidget() {
+    Session s;
+    auto &doc=s.project.doc;
+    doc=scene();
+    doc.layers[1].drawings.append(doc.blankDrawing(10,16));
+    const auto id=doc.layers[1].drawings[0].id;
+    const auto original=doc.layers[1].motion;
+    PuppetPinTrack anchor,handle;
+    anchor.rest={2,2};
+    anchor.x.base=anchor.y.base=2;
+    handle.rest={12,10};
+    handle.x.base=12;
+    handle.y.base=10;
+    handle.x.keys={{2,{12,Ease::Custom}},{6,{17}}};
+    handle.y.keys={{2,{10}},{6,{7}}};
+    doc.layers[1].drawings[0].artwork[0].puppet.emplace().pins={anchor,handle};
+    auto current=[&]{return doc.layers.at(1).drawings[0].artwork[0].puppet->pins[1];};
+    check(doc.valid(),"Invalid puppet fixture");
+    Timeline panel(doc);
+    panel.resize(156+Frames*20+12,700);
+    int channel=PositionX;
+    panel.select=[&](int row,int frame){
+        s.select({row,frame});
+        panel.sync(row,frame);
+        panel.setPuppetFocus(id,0,1,channel);
+    };
+    panel.puppetPropertySelected=[&](int p,int c){
+        check(p==1,"Selected a different pin");
+        channel=c;
+        panel.setPuppetFocus(id,0,p,c);
+    };
+    panel.commit=[&](Document next,int row,int frame){
+        check(s.commit(std::move(next),{row,frame}),"Invalid puppet transaction");
+        panel.sync(row,frame);
+        panel.setPuppetFocus(id,0,1,channel);
+    };
+    panel.setMotionMode(true);
+    panel.select(1,2);
+    auto send=[&](QEvent::Type t,int lane,int frame){
+        QPointF p(166+20*frame,40+24*lane);
+        QMouseEvent event(t,p,p,p,t==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          t==QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(&panel,&event);
+    };
+    auto drag=[&](int lane,int from,int to){
+        send(QEvent::MouseButtonPress,lane,from);
+        send(QEvent::MouseMove,lane,to);
+        panel.grab();
+        send(QEvent::MouseButtonRelease,lane,to);
+    };
+    send(QEvent::MouseButtonDblClick,3,5);
+    check(channel==Rotation && current().rotation.keys.keys()==QList<int>{1,5},"Puppet anchor or lane mismatch");
+    drag(1,2,4);
+    check(channel==PositionX && current().x.keys.value(4).ease==Ease::Custom && current().y==handle.y &&
+          panel.hasSelectedKeys(),"Puppet single key drag");
+    panel.copySelectedKeys();
+    panel.select(1,7);
+    panel.pasteKeys();
+    check(current().x.keys.value(7).ease==Ease::Custom,"Puppet paste");
+    panel.deleteSelectedKeys();
+    check(!current().x.keys.contains(7),"Puppet delete");
+    drag(0,6,8);
+    check(current().x.keys.contains(8) && current().y.keys.contains(8),"Puppet summary drag");
+    auto *menu=panel.keyMenu();
+    menu->aboutToShow();
+    for (auto *item:menu->actions()) if (item->text()=="Easing")
+        for (auto *action:item->menu()->actions()) if (action->text()==easeName(Ease::Hold))
+            action->trigger();
+    check(current().x.keys.value(8).ease==Ease::Hold && current().y.keys.value(8).ease==Ease::Hold &&
+          current().x.keys.value(4).ease==Ease::Custom,"Puppet context easing");
+    const auto before=current();
+    drag(1,4,8);
+    drag(1,4,10);
+    check(current()==before,"Puppet drag collision or adjacent drawing");
+    send(QEvent::MouseButtonPress,1,4);
+    send(QEvent::MouseMove,1,7);
+    panel.setPuppetFocus(id,0,0,PositionX);
+    send(QEvent::MouseButtonRelease,1,7);
+    panel.setPuppetFocus(id,0,1,PositionX);
+    doc.layers[1].drawings[0].artwork[0].locked=true;
+    drag(1,4,7);
+    check(current()==before && doc.layers[1].motion==original &&
+          doc.layers[1].drawings[0].artwork[0].puppet->pins[0]==anchor,"Puppet edit escaped its target");
+    panel.setPuppetFocus(id,0,-1,0);
+    check(!panel.hasSelectedKeys(),"Missing pin retained key selection");
+    panel.select(1,12);
+    panel.pasteKeys();
+    check(!doc.layers[1].drawings[1].artwork[0].puppet && doc.layers[1].motion==original,
+          "Pasted on a different drawing");
+    panel.setPuppetFocus(-1,-1,-1,0);
+    panel.pasteKeys();
+    check(doc.layers[1].motion==original,"Puppet clipboard leaked into layer motion");
+}
+
 void widget() {
     Session s;
     auto &doc = s.project.doc;
@@ -267,6 +361,21 @@ void widget() {
         throw std::runtime_error("Missing key menu action");
     };
     const int rotation = Rotation+1;
+    panel.setPenSelect(true);
+    drag(cell(rotation,2),cell(rotation,2));
+    drag(cell(Opacity+1,10),cell(Opacity+1,10));
+    check(panel.penSelectCount()==2 && s.before.isEmpty(),"Pen taps lost disjoint key lanes");
+    drag(cell(rotation,2),cell(rotation,2));
+    check(panel.penSelectCount()==1,"Pen tap failed to deselect an occupied key");
+    send(QEvent::MouseButtonDblClick,cell(rotation,4));
+    send(QEvent::MouseButtonRelease,cell(rotation,4));
+    check(!doc.layers[0].motion.tracks[Rotation].keys.contains(4),"Selection double tap wrote a key");
+    drag(cell(rotation,2),cell(Opacity+1,5));
+    check(panel.penSelectCount()==4 && s.before.isEmpty(),"Occupied sweep moved keys or lost previous selection");
+    panel.setPenSelect(false);
+    check(panel.penSelectCount()==4,"Leaving Select discarded the key block");
+    panel.resetSelection();
+    panel.select(0,0);
     drag(cell(0,2),cell(0,5));
     check(s.before.isEmpty() && !message.isEmpty(),"Conflicting summary drag committed");
     send(QEvent::MouseButtonPress,cell(0,2));
@@ -309,6 +418,125 @@ void widget() {
     check(s.target.frame==6,"Motion ruler did not scrub");
     panel.setMotionMode(false);
     check(!panel.motionMode() && doc.layers[1].at(1),"Timeline mode switch changed an exposure");
+}
+
+void spanActions() {
+    Session s;
+    auto &doc=s.project.doc;
+    doc=scene();
+    Timeline panel(doc);
+    panel.resize(156+Frames*20+12,600);
+    panel.select=[&](int r,int f){s.select({r,f});panel.sync(r,f);};
+    panel.commit=[&](Document next,int row,int f){
+        check(s.commit(std::move(next),{row,f}),"Invalid span edit");
+        panel.sync(row,f);
+    };
+    panel.setMotionMode(true);
+    panel.select(0,2);
+    auto click=[&](int frame,Qt::KeyboardModifiers mods=Qt::NoModifier) {
+        const QPointF pos(166+20*frame,40+24*(Rotation+1));
+        for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type,pos,pos,pos,Qt::LeftButton,
+                type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,mods);
+            QApplication::sendEvent(&panel,&event);
+        }
+    };
+    auto action=[](QMenu *menu,QString name){
+        for (auto *a:menu->actions()) if (a->text().startsWith(name)) return a;
+        throw std::runtime_error("Missing interval action");
+    };
+    auto paste=[&](QString command){
+        const auto before=panel.grab().toImage();
+        panel.pasteKeys(true);
+        auto *menu=qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        check(menu && menu->objectName()=="keyPastePreview" && panel.grab().toImage()!=before,
+              "Missing ghost diamonds or conflict options");
+        auto *a=action(menu,command);
+        check(a->isEnabled(),"Unavailable conflict resolution");
+        a->trigger();
+        menu->close();
+    };
+    auto track=[&]{return doc.layers.at(0).motion.tracks[Rotation];};
+    const auto original=track();
+    click(2);
+    panel.copySelectedKeys();
+    panel.select(0,5);
+    paste("Cancel");
+    check(s.before.isEmpty() && track()==original,"Cancel overwrote a key");
+    paste("Replace 1");
+    check(track().keys.value(5).value==20 && s.before.size()==1 && s.history(true) &&
+          track()==original,"Replacement lost keys or undo");
+    panel.sync(0,5);
+    paste("Move to empty");
+    check(track().keys.value(6).value==20 && track().keys.value(5).value==60 && s.history(true),
+          "Move to empty overwrote an occupied property");
+    panel.sync(0,5);
+    auto *menu=panel.keyMenu();
+    click(5);
+    menu->aboutToShow();
+    action(action(menu,"Easing")->menu(),easeName(Ease::EaseIn))->trigger();
+    action(action(menu,"Frame step")->menu(),"2f")->trigger();
+    check(track().keys.value(5).step==2 && track().keys.value(5).ease==Ease::EaseIn &&
+          track().keys.value(2)==original.keys.value(2) && track().value(8)==90,
+          "Outgoing interval edit changed its neighbor or final value");
+    click(2,Qt::ControlModifier);
+    click(8,Qt::ControlModifier);
+    bool loop=false;
+    panel.editKeyLoop=[&](int end,int previous,QVector<int> channels){
+        loop=end==8 && previous==2 && channels==QVector<int>{Rotation};
+    };
+    menu->aboutToShow();
+    action(menu,"Loop selected")->trigger();
+    check(loop,"Selected key range did not reach loop drawer");
+    click(5,Qt::ControlModifier);
+    menu->aboutToShow();
+    check(!action(menu,"Loop selected")->isEnabled(),"Disjoint loop selection was accepted");
+    panel.resetSelection();
+    doc.layers[0].motion.tracks[PositionX].keys={{0,{10}},{4,{42}},{12,{60}}};
+    const auto straight=doc.layers.at(0).motion;
+    panel.select(0,4);
+    panel.setProperty(PositionX);
+    menu->aboutToShow();
+    action(menu,"Curve  ·  X + Y")->trigger();
+    const auto bent=doc.layers.at(0).motion;
+    check(bent.pathAt(4).curved && bent.linkedPosition(4) && bent.linkedPosition(12) &&
+          !bent.pathAt(0).curved && s.history(true) && doc.layers.at(0).motion==straight,
+          "Curve action did not isolate and pair the active interval");
+}
+
+void keyVisibility() {
+    auto doc=Document::create(false);
+    Timeline panel(doc);
+    panel.resize(156+Frames*20+12,420);
+    panel.select=[&](int row,int f){panel.sync(row,f);};
+    panel.commit=[&](Document next,int row,int f){doc=std::move(next);panel.sync(row,f);};
+    panel.setMotionMode(true);
+    panel.select(0,0);
+    const int full=panel.minimumHeight();
+    int filters=0;
+    panel.keyFiltersChanged=[&](bool all,bool keyed) {
+        check(!all && keyed,"Unexpected filter state");
+        ++filters;
+    };
+    panel.setKeyFilters(false,false,false,false);
+    check(panel.minimumHeight()==full-24 && !filters,"Compact summary for an empty layer");
+    panel.manualFirst=true;
+    const QPointF point(166+20*6,40);
+    QMouseEvent click(QEvent::MouseButtonDblClick,point,point,point,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(&panel,&click);
+    const auto &keys=doc.layers.first().motion.tracks[PositionX].keys;
+    check(keys.contains(0) && keys.contains(6) && panel.minimumHeight()==full,"Manual anchor and automatic summary");
+    auto *menu=panel.keyMenu();
+    for (auto *a:menu->actions()) if (a->text()=="Only keyed properties") a->trigger();
+    check(filters==1 && panel.minimumHeight()==full-(ChannelCount-1)*24,"Filter callback and keyed lanes");
+    doc.layers[0].effects={makeEffect(Fx::Blur),makeEffect(Fx::Blur)};
+    for (auto &effect:doc.layers[0].effects) effect.params[0].keys.insert(3,{5});
+    panel.setEffectFocus(0,0);
+    const int both=panel.minimumHeight();
+    panel.setKeyFilters(false,true,false,true);
+    check(panel.minimumHeight()==both-48 && filters==1,"Selected effect hides unrelated keyed lanes");
+    panel.setKeyFilters(false,true,false,false);
+    check(panel.minimumHeight()==both,"Restoring other effects");
 }
 
 void longTracks() {
@@ -441,8 +669,11 @@ int main(int argc, char **argv) {
         clipboard();
         effectTiming();
         effectWidget();
+        puppetWidget();
         widget();
+        spanActions();
         scroll();
+        keyVisibility();
         longTracks();
         std::cout << "Key timing, clipboard, track interactions and focus passed\n";
         return 0;

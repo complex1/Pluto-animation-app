@@ -1,4 +1,6 @@
+#include "artwork_space.h"
 #include "paint.h"
+#include "composite.h"
 #include "sampling.h"
 #include <QColorSpace>
 #include <QColorTransform>
@@ -128,9 +130,37 @@ QImage flood(const QImage &ref, QPoint seed, const FillOptions &options, const Q
         }
     }
     if (!connected(mask, seed)) return {};
-    filter(mask, options.expand, true);
-    filter(mask, options.feather, false);
     return mask;
+}
+
+// Judge the original destination region before edge expansion. A visible
+// reference can contain ink even if the selected color layer is still empty.
+bool hasPaint(const Surface &surface,const QImage &mask) {
+    for (auto it=surface.tiles.cbegin();it!=surface.tiles.cend();++it) {
+        const auto bounds=surface.tileRect(it.key());
+        for (int y=0;y<it->height();++y) {
+            auto pixels=reinterpret_cast<const QRgb *>(it->constScanLine(y));
+            auto selected=mask.constScanLine(y+bounds.y())+bounds.x();
+            for (int x=0;x<it->width();++x)
+                if (selected[x] && qAlpha(pixels[x])) return true;
+        }
+    }
+    return false;
+}
+
+// Only soften stair steps. A horizontal or vertical boundary already lies
+// along a pixel edge, and must stay sharp when anti-aliasing is enabled.
+void smoothFill(QImage &mask) {
+    if (mask.width()<3 || mask.height()<3) return;
+    const QImage original=mask;
+    for (int y=1;y+1<mask.height();++y) {
+        const auto *a=original.constScanLine(y-1),*b=original.constScanLine(y),*c=original.constScanLine(y+1);
+        auto *out=mask.scanLine(y);
+        for (int x=1;x+1<mask.width();++x) {
+            if (a[x]==c[x] || b[x-1]==b[x+1]) continue;
+            out[x]=b[x] ? 191 : 64;
+        }
+    }
 }
 
 // A brush supplies one ARGB coverage tile. A flood supplies a scene-sized
@@ -303,7 +333,9 @@ QImage fillReference(const Session &s, const FillOptions &opt) {
     const auto &doc = s.project.doc;
     // Flood in the target layer's source space even when the reference
     // moves independently, or either row belongs to a transformed group.
-    const auto localToScene = worldTransform(doc, doc.size, s.target.row, s.target.frame);
+    auto localToScene = worldTransform(doc, doc.size, s.target.row, s.target.frame);
+    if (s.drawing())
+        localToScene=artworkSpace(doc,s.target.row,*s.drawing(),s.target.art,s.target.frame,s.target.frame)*localToScene;
     if (!localToScene.isInvertible()) return {};
     auto projection = localToScene.inverted();
     const auto sample = [&](const QImage &image) {
@@ -314,18 +346,27 @@ QImage fillReference(const Session &s, const FillOptions &opt) {
     ref.fill(Qt::transparent);
     QPainter painter(&ref);
     if (opt.reference == Reference::Selected) {
-        if (const auto *art = s.artwork()) art->pixels.composite(painter);
+        if (const auto *art = s.artwork()) {
+            if (art->special()) {
+                // Wand and picker receive local pointer coordinates. Render
+                // the editable vector/text/symbol source without posing twice.
+                auto source=*art;
+                source.motion={};
+                source.effects.clear();
+                artworkPixels(source,s.target.frame,doc.fps,&doc).composite(painter);
+            } else art->pixels.composite(painter);
+        }
         projection.reset();
     } else {
         const auto row = std::find_if(doc.layers.cbegin(), doc.layers.cend(),
                                       [&](const Layer &layer) { return layer.id == opt.rowId; });
         if (row == doc.layers.cend()) return {};
         const int referenceRow = int(row - doc.layers.cbegin());
-        if (referenceRow == s.target.row) projection.reset();
-        else projection = worldTransform(doc,doc.size,referenceRow,s.target.frame) * projection;
-        const auto *drawing = row->at(layerFrame(doc,referenceRow,s.target.frame));
+        projection=worldTransform(doc,doc.size,referenceRow,s.target.frame)*projection;
+        const auto local=layerFrame(doc,referenceRow,s.target.frame);
+        const auto *drawing=row->at(local);
         if (!drawing) return {};
-        if (opt.reference == Reference::Row) drawing->composite(painter);
+        if (opt.reference == Reference::Row) sampledDrawing(doc,*drawing,local,referenceRow,s.target.frame).composite(painter);
         else {
             const auto &stack = drawing->artwork;
             int index = opt.artIndex;
@@ -338,7 +379,18 @@ QImage fillReference(const Session &s, const FillOptions &opt) {
                 }
             }
             if (index < 0) return {};
-            stack[index].pixels.composite(painter);
+            projection=artworkSpace(doc,referenceRow,*drawing,index,local,s.target.frame,false)*projection;
+            auto part=stack.at(index);
+            // Project the selected part in its own coordinates. Apply its
+            // camera delta after the parent chain, avoiding a second shift.
+            const auto delta=cameraParallax(doc,part.effects,local,s.target.frame);
+            if (!delta.isNull()) {
+                const auto outer=artworkSpace(*drawing,index,doc.size,local,doc.fps,false)*
+                                 worldTransform(doc,doc.size,referenceRow,s.target.frame);
+                projection=localCameraShift(delta,outer)*projection;
+            }
+            part.effects.removeIf([](const Effect &fx){return fx.type==Fx::Parallax;});
+            artworkPixels(part,local,doc.fps,&doc).composite(painter);
         }
     }
     painter.end();
@@ -354,8 +406,16 @@ std::optional<Document> previewFill(const Session &s, const QImage &reference, Q
                                  !selection.constScanLine(seed.y())[seed.x()]))) return {};
     const bool locked = s.row().alphaLocked || (s.artwork() && s.artwork()->alphaLocked);
     if ((locked || options.mode == Mode::Erase) && (!s.artwork() || s.artwork()->pixels.tiles.isEmpty())) return {};
+    auto mode=options.mode;
     auto mask = flood(reference, seed, options, selection);
     if (mask.isNull()) return {};
+    const bool smart=options.smartRecolor && (mode==Mode::Front || mode==Mode::Automatic);
+    const bool painted=(smart || mode==Mode::Automatic) && s.artwork() && hasPaint(s.artwork()->pixels,mask);
+    if (mode==Mode::Automatic) mode=painted || locked ? Mode::Front : Mode::Behind;
+    const bool preserveAlpha=smart && painted;
+    filter(mask,options.expand,true);
+    if (options.antialias) smoothFill(mask);
+    filter(mask,options.feather,false);
     auto next = s.project.doc;
     auto &layer = next.layers[s.target.row];
     const int frame = s.target.frame;
@@ -363,7 +423,7 @@ std::optional<Document> previewFill(const Session &s, const QImage &reference, Q
     auto &surface = layer.drawings[layer.indexAt(frame)].artwork[s.target.art].pixels;
     bool edited = false;
     for (int k = 0; k < surface.tileCount(); ++k)
-        edited |= applyTile(surface, k, mask.rect(), mask, selection, color, options.mode, locked, linearBlend);
+        edited |= applyTile(surface, k, mask.rect(), mask, selection, color, mode, locked || preserveAlpha, linearBlend);
     if (!edited) return {};
     return next;
 }

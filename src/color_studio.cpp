@@ -1,6 +1,8 @@
+#include "pen_text.h"
 #include "color_studio.h"
 #include "ui_theme.h"
 #include "color_controls.h"
+#include "pen_value.h"
 #include "workspace_icons.h"
 #include <array>
 #include <optional>
@@ -9,12 +11,16 @@ namespace cel {
 using namespace color_controls;
 namespace {
 constexpr int maxSwatches=30,maxPalettes=64;
-const QString preference="studio/v1";
+const QString preference="studio/v2";
 
 struct Swatch {
     QColor first,second{};
+    std::optional<Gradient> gradient{};
     bool ramp() const {return second.isValid();}
-    QString label() const {return ramp() ? hex(first)+" → "+hex(second) : hex(first);}
+    QString label() const {
+        if (gradient) return QString("%1 stops · Tap to apply gradient").arg(gradient->stops.size()+2);
+        return ramp() ? hex(first)+" → "+hex(second) : hex(first);
+    }
 };
 struct Palette {
     QString name;
@@ -45,27 +51,51 @@ QVector<Palette> builtins() {
           "F5F8F9 D7E5E8 C1D0D7 A4B6C0 8A9DAE 677C94 4F637C 364A61 233244 111D2C")
     };
 }
+// Reuse project gradient validation and stop encoding for shared palettes.
+VectorShape paintSample() {
+    VectorShape shape;
+    shape.path.addRect(0,0,1,1);
+    return shape;
+}
 QJsonObject encode(const Palette &p) {
     QJsonArray list;
+    int version=1;
     for (const auto &c : p.colors) {
-        if (c.ramp()) list.append(QJsonArray{hex(c.first),hex(c.second)});
+        if (c.gradient) {
+            version=2;
+            auto shape=paintSample();
+            shape.gradient=c.gradient;
+            const auto entry=encodeVector({{shape}})["shapes"].toArray().first().toObject();
+            list.append(QJsonObject{{"gradient",entry["gradient"]}});
+        } else if (c.ramp()) list.append(QJsonArray{hex(c.first),hex(c.second)});
         else list.append(hex(c.first));
     }
-    return {{"format","celstudio.palette"},{"version",1},{"name",p.name},{"swatches",list}};
+    return {{"format","celstudio.palette"},{"version",version},{"name",p.name},{"swatches",list}};
 }
 bool validName(const QString &text) {
     return !text.trimmed().isEmpty() && text.size()<=48 &&
         std::all_of(text.cbegin(),text.cend(),[](QChar ch){return ch.isPrint() || ch.isSurrogate();});
 }
 bool decode(const QJsonObject &data,Palette &p) {
-    if (data["format"]!="celstudio.palette" || data["version"].toInt()!=1 ||
+    const auto version=data["version"].toInt();
+    bool complete=false;
+    if (data["format"]!="celstudio.palette" || (version!=1 && version!=2) ||
         !data["swatches"].isArray() || !validName(data["name"].toString())) return false;
     const auto items=data["swatches"].toArray();
     if (items.size()>maxSwatches) return false;
     p={data["name"].toString().trimmed(),{}};
     for (const auto &item : items) {
         Swatch color;
-        if (item.isArray()) {
+        if (item.isObject()) {
+            if (version!=2 || !item.toObject()["gradient"].isArray()) return false;
+            auto entry=encodeVector({{paintSample()}})["shapes"].toArray().first().toObject();
+            entry["gradient"]=item.toObject()["gradient"];
+            const auto art=decodeVector({{"shapes",QJsonArray{entry}}});
+            if (!art || !art->shapes.first().gradient) return false;
+            const auto &g=*art->shapes.first().gradient;
+            color={g.first,g.last,g};
+            complete=true;
+        } else if (item.isArray()) {
             const auto ramp=item.toArray();
             if (ramp.size()!=2) return false;
             color={parseHex(ramp[0].toString()),parseHex(ramp[1].toString())};
@@ -74,17 +104,18 @@ bool decode(const QJsonObject &data,Palette &p) {
         if (!color.first.isValid()) return false;
         p.colors.append(color);
     }
-    return true;
+    return complete==(version==2);
 }
 
 void chip(QPainter &p,QRectF r,Swatch color) {
     p.save();
     QPainterPath clip;
-    clip.addRoundedRect(r,5,5);
+    clip.addRect(r);
     p.setClipPath(clip);
-    if (color.first.alpha()!=255 || (color.ramp() && color.second.alpha()!=255)) checker(p,r);
+    if (color.gradient || color.first.alpha()!=255 || (color.ramp() && color.second.alpha()!=255)) checker(p,r);
     if (color.ramp()) {
         QLinearGradient ramp(r.topLeft(),r.topRight());
+        if (color.gradient) ramp.setStops(color.gradient->colors());
         ramp.setColorAt(0,color.first);
         ramp.setColorAt(1,color.second);
         p.fillRect(r,ramp);
@@ -99,83 +130,116 @@ class InkButton final : public QPushButton {
 public:
     QColor ink;
     explicit InkButton(const QString &name) : QPushButton(name) {
-        setAutoDefault(false);setCheckable(true);setFixedHeight(46);
+        setAutoDefault(false);setCheckable(true);setFixedHeight(28);
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
     }
-    QSize sizeHint() const override {return {90,46};}
+    QSize sizeHint() const override {return {90,28};}
+    QSize minimumSizeHint() const override {return {56,28};}
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.setBrush(QColor(isChecked() ? ui::selected : underMouse() ? ui::hover : ui::panel));
-        p.setPen(QPen(QColor(isChecked() ? ui::accent : ui::line),isChecked()?1.6:1.));
-        p.drawRoundedRect(QRectF(rect()).adjusted(1,1,-1,-1),7,7);
-        chip(p,{7,7,32,32},{ink});
-        p.setPen(isChecked() ? QColor(ui::onSelected) : QColor(ui::muted));
+        p.setPen(QPen(QColor(isChecked() ? ui::accent : ui::line),1));
+        p.drawRoundedRect(QRectF(rect()).adjusted(.5,.5,-.5,-.5),4,4);
+        chip(p,QRect(QPoint(7,(height()-swatchSide)/2),swatchSize),{ink});
+        p.setPen(isChecked() ? QColor(ui::onSelected) : QColor(ui::text));
         auto f=font();
         f.setPixelSize(11);
         p.setFont(f);
-        auto label=text();
-        if (p.fontMetrics().horizontalAdvance(label)>width()-47) label=label.left(1);
-        p.drawText(44,18,label);
-        const auto rgb=ink.name().toUpper();
-        if (p.fontMetrics().horizontalAdvance(rgb)<=width()-47) p.drawText(44,34,rgb);
-        else p.drawText(44,34,QString::number(qRound(ink.alphaF()*100))+"%");
+        const auto bounds=rect().adjusted(23,0,-4,0);
+        const auto label=text()+"  "+hex(ink);
+        p.drawText(bounds,Qt::AlignVCenter|Qt::AlignLeft,
+                   p.fontMetrics().horizontalAdvance(label)<=bounds.width()?label:
+                   p.fontMetrics().elidedText(text(),Qt::ElideRight,bounds.width()));
     }
 };
 
 class Swatches final : public QWidget {
+    static constexpr int columns=10;
     bool recents=false;
-    int start=-1,hover=-1;
-    bool dragging=false;
+    int start=-1,hover=-1,initialScroll=0;
+    bool dragging=false,scrolling=false;
     QPointF origin;
+    QScrollArea *area;
     QRectF cell(int id) const {
-        const double w=width()/10.,h=height()/(recents ? 1. : 3.);
-        return QRectF(id%10*w,id/10*h,w,h).adjusted(3,3,-3,-3);
+        const int x=(2*(id%columns)+1)*width()/(2*columns);
+        const int y=(id/columns)*swatchPitch+swatchPitch/2;
+        return QRect(QPoint(x-swatchSide/2,y-swatchSide/2),swatchSize);
     }
     int at(QPointF p) const {
-        if (!QRectF(rect()).contains(p)) return -1;
-        const auto id=int(p.y()*(recents?1:3)/height())*10+int(10*p.x()/width());
+        if (p.x()<0 || p.y()<0 || p.x()>=width() || p.y()>=height()) return -1;
+        const auto id=int(p.y()/swatchPitch)*columns+int(columns*p.x()/width());
         return id>=0 && id<(recents?10:maxSwatches) ? id : -1;
     }
     void mousePressEvent(QMouseEvent *e) override {
         const int i=at(e->position());
-        if (i<0) return;
-        if (e->button()==Qt::LeftButton) {start=i;origin=e->position();}
+        if (i<0 || e->button()!=Qt::LeftButton) return;
+        start=i;origin=e->globalPosition();
+        initialScroll=area->verticalScrollBar()->value();
+        dragging=scrolling=false;
     }
     void mouseMoveEvent(QMouseEvent *e) override {
         hover=at(e->position());
-        if (!recents && start>=0 && start<list.size() &&
-            (origin-e->position()).manhattanLength()>=QApplication::startDragDistance()) dragging=true;
+        if (start>=0) {
+            const auto delta=origin-e->globalPosition();
+            if (!dragging && !scrolling && delta.manhattanLength()>5) {
+                // Vertical drags pan the panel. Explicit editing unlocks all drag directions.
+                if (edit && start<list.size() && (edit->isChecked() || std::abs(delta.x())>std::abs(delta.y())))
+                    dragging=true;
+                else scrolling=true;
+            }
+            if (scrolling) area->verticalScrollBar()->setValue(initialScroll+qRound(delta.y()));
+        }
         if (hover>=0 && hover<list.size())
-            setToolTip(list[hover].label()+(recents?QString():"\nDrag to reorder. Right-click to edit."));
+            setToolTip(list.at(hover).label()+(recents?QString():"\nEdit swatch to change or reorder."));
         else setToolTip(!recents && hover==list.size() ? "Add the active color" : QString{});
         update();
     }
     void leaveEvent(QEvent *) override {hover=-1;update();}
     void mouseReleaseEvent(QMouseEvent *e) override {
         const int i=at(e->position()),from=start;
-        const bool moved=dragging;
-        start=-1;dragging=false;update();
-        if (e->button()!=Qt::LeftButton || i<0 || from<0) return;
+        const bool moved=dragging,panned=scrolling;
+        start=-1;dragging=scrolling=false;update();
+        if (panned || e->button()!=Qt::LeftButton || i<0 || from<0) return;
         if (moved && from<list.size()) reorder(from,std::min(i,int(list.size())-1));
-        else if (from==i && i<list.size()) picked(list[i]);
+        else if (from==i && i<list.size()) {
+            if (edit && (edit->isChecked() || list.at(i).gradient)) actions(i,mapToGlobal(cell(i).bottomLeft().toPoint()));
+            else picked(list.at(i));
+        }
         else if (from==i && !recents && i==list.size()) add();
     }
     void contextMenuEvent(QContextMenuEvent *e) override {
-        const int i=at(e->pos());
+        actions(at(e->pos()),e->globalPos());
+    }
+    void actions(int i,QPoint position) {
         if (recents || i<0 || i>=list.size()) return;
-        QMenu menu(this);
-        auto *solid=menu.addAction("Replace with active color");
-        auto *ramp=menu.addAction("Replace with ink pair");
-        menu.addSeparator();
-        auto *earlier=menu.addAction("Move earlier");earlier->setEnabled(i>0);
-        auto *later=menu.addAction("Move later");later->setEnabled(i+1<list.size());
-        menu.addSeparator();
-        auto *erase=menu.addAction("Remove swatch");
-        auto *action=menu.exec(e->globalPos());
-        if (action==solid || action==ramp) replace(i,action==ramp);
-        if (action==earlier || action==later) reorder(i,action==earlier ? i-1 : i+1);
-        if (action==erase) remove(i);
+        edit->setChecked(false);
+        auto *menu=new QMenu(this);
+        menu->setObjectName("swatchActions");
+        menu->setAttribute(Qt::WA_DeleteOnClose);
+        menu->setStyleSheet("QMenu::item{padding:11px 20px;}");
+        auto item=[menu,this](QString title,auto op){
+            return menu->addAction(title,menu,[this,version=revision,op]{
+                if (version==revision) op();
+            });
+        };
+        const auto c=list.at(i);
+        if (c.ramp()) {
+            item("Apply gradient to vector",[this,c]{
+                const auto paint=c.gradient.value_or(Gradient{false,{0,.5},{1,.5},c.first,c.second});
+                apply(paint,!c.gradient);
+            });
+            item("Use ink pair",[this,c]{picked(c);});
+            menu->addSeparator();
+        }
+        item("Replace with active color",[this,i]{replace(i,false);});
+        item("Replace with ink pair",[this,i]{replace(i,true);});
+        menu->addSeparator();
+        item("Move earlier",[this,i]{reorder(i,i-1);})->setEnabled(i>0);
+        item("Move later",[this,i]{reorder(i,i+1);})->setEnabled(i+1<list.size());
+        menu->addSeparator();
+        item("Remove swatch",[this,i]{remove(i);});
+        menu->popup(position);
     }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);p.setRenderHint(QPainter::Antialiasing);
@@ -187,35 +251,42 @@ class Swatches final : public QWidget {
                 match=!recents && (list[i].ramp() ? list[i].first==primary && list[i].second==secondary :
                         list[i].first==active);
             } else {
-                p.setPen(Qt::NoPen);p.setBrush(QColor(ui::bar));p.drawRoundedRect(r,5,5);
+                p.setPen(Qt::NoPen);p.setBrush(QColor(ui::bar));p.drawRect(r);
                 if (!recents && i==list.size()) {
-                    p.setPen(QColor(ui::accent));p.drawText(r,Qt::AlignCenter,"+");
+                    p.setPen(QColor(ui::accent));
+                    p.drawLine(r.center()-QPointF(3,0),r.center()+QPointF(3,0));
+                    p.drawLine(r.center()-QPointF(0,3),r.center()+QPointF(0,3));
                 }
             }
             if (match || hover==i) {
                 p.setBrush(Qt::NoBrush);p.setPen(QPen(QColor(dragging ? ui::accent : match ? ui::text : ui::muted),1.5));
-                p.drawRoundedRect(r.adjusted(-1.5,-1.5,1.5,1.5),6,6);
+                p.drawRoundedRect(r.adjusted(-2,-2,2,2),2,2);
             }
         }
     }
 public:
+    QPushButton *edit=nullptr;
+    quint64 revision=0;
     QVector<Swatch> list;
     QColor primary,secondary,active;
     std::function<void(Swatch)> picked;
+    std::function<void(const Gradient &,bool)> apply;
     std::function<void(int,int)> reorder;
     std::function<void(int,bool)> replace;
     std::function<void(int)> remove;
     std::function<void()> add;
-    explicit Swatches(bool recent) : recents(recent) {
+    explicit Swatches(bool recent,QScrollArea *scroll) : recents(recent),area(scroll) {
         setObjectName(recent ? "colorRecents" : "colorSwatches");
         setAccessibleName(recent ? "Recent colors" : "Palette swatches");
         setMouseTracking(true);setCursor(Qt::PointingHandCursor);
-        setFixedHeight(recent ? 29 : 90);setMinimumWidth(184);
+        setFixedHeight((recent?1:maxSwatches/columns)*swatchPitch);
+        setMinimumWidth(columns*18);
     }
 };
 QPushButton *button(QBoxLayout *box,QString text,QString id,bool checkable=false) {
     auto *b=new QPushButton(text);b->setObjectName(id);
     b->setAutoDefault(false);b->setCheckable(checkable);
+    b->setFixedHeight(28);
     b->setFocusPolicy(Qt::NoFocus);
     box->addWidget(b);
     return b;
@@ -228,7 +299,7 @@ QHBoxLayout *row(QBoxLayout *box) {
 }
 QPushButton *tool(QBoxLayout *bar,QString id,Glyph glyph,QString title) {
     auto *b=button(bar,{},id);
-    iconButton(b,glyph,title,26);
+    iconButton(b,glyph,title,28);
     return b;
 }
 }
@@ -245,8 +316,8 @@ struct ColorStudio::Panel {
     Palette &palette() {return palettes[selected];}
     Spectrum *field;
     std::array<InkButton *,2> buttons;
-    std::array<ColorBar *,ChannelCount> channels;
-    std::array<QSpinBox *,ChannelCount> values;
+    std::array<ColorBar *,color_controls::ChannelCount> channels;
+    std::array<QSpinBox *,color_controls::ChannelCount> values;
     QLineEdit *code;
     QComboBox *library;
     QPushButton *addSolid,*addPair;
@@ -270,7 +341,7 @@ struct ColorStudio::Panel {
     void restore() {
         if (smoke) return;
         QSettings storage(QSettings::IniFormat,QSettings::UserScope,"Cel Studio","colors");
-        const auto root=QJsonDocument::fromJson(storage.value(preference).toByteArray()).object();
+        const auto root=QJsonDocument::fromJson(storage.value(preference,storage.value("studio/v1")).toByteArray()).object();
         const auto items=root["palettes"].toArray();
         if (items.isEmpty() || items.size()>maxPalettes) return;
         QVector<Palette> loaded;
@@ -286,6 +357,27 @@ struct ColorStudio::Panel {
             if (c.isValid()) recents->list.append(Swatch{c});
             if (recents->list.size()>=10) break;
         }
+    }
+    void migrateGradients() {
+        if (smoke) return;
+        QSettings storage(QSettings::IniFormat,QSettings::UserScope,"Cel Studio","colors");
+        if (storage.contains(preference)) return;
+        const auto saved=QSettings().value("gradients/v1").toList();
+        // Preserve the old library for users returning to the previous app.
+        Palette *destination=nullptr;
+        for (const auto &raw:saved) {
+            if (raw.toByteArray().size()>65536) continue;
+            const auto art=decodeVector(QJsonDocument::fromJson(raw.toByteArray()).object());
+            if (!art || art->shapes.size()!=1 || !art->shapes.first().gradient) continue;
+            if (!destination || destination->colors.size()==maxSwatches) {
+                if (palettes.size()>=maxPalettes) break;
+                palettes.append(Palette{uniqueName("Saved gradients"),{}});
+                destination=&palettes.last();
+            }
+            const auto &g=*art->shapes.first().gradient;
+            destination->colors.append(Swatch{g.first,g.last,g});
+        }
+        if (destination) save();
     }
     void save() {
         if (smoke) return;
@@ -320,22 +412,12 @@ struct ColorStudio::Panel {
             buttons[i]->update();
         }
         // The pair icon previews the exact ramp that will be stored.
-        QPixmap pair(40,40);
-        pair.fill(Qt::transparent);
-        QPainter painter(&pair);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.scale(2.,2.);
-        chip(painter,{1,3,18,14},{inks[0].color,inks[1].color});
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QColor(ui::muted));
-        painter.drawRoundedRect(QRectF(1,3,18,14),5,5);
-        painter.end();
-        pair.setDevicePixelRatio(2);
-        addPair->setIcon(QIcon(pair));
+        addPair->setIcon(gradientSwatchIcon({{0,inks[0].color},{1,inks[1].color}}));
+        addPair->setIconSize(swatchSize);
         field->tone=tone;field->update();
         const int inputs[]={qRound(tone.h*360.)%360,qRound(tone.s*100.),qRound(tone.v*100.),
                             c.red(),c.green(),c.blue(),qRound(c.alphaF()*100.)};
-        for (int i=0;i<ChannelCount;++i) {
+        for (int i=0;i<color_controls::ChannelCount;++i) {
             values[i]->setValue(inputs[i]);
             channels[i]->tone=tone;
             channels[i]->setValue(inputs[i]);
@@ -362,6 +444,7 @@ struct ColorStudio::Panel {
             publish(false);
             return true;
         }
+        if (swatches->edit->isChecked()) {swatches->edit->setChecked(false);return true;}
         if (!nameRow->isHidden()) {dismiss();return true;}
         if (code->isModified()) {refresh();return true;}
         return false;
@@ -389,6 +472,9 @@ struct ColorStudio::Panel {
         library->setCurrentIndex(selected);
         library->setToolTip(palette().name);
         swatches->list=palette().colors;
+        ++swatches->revision;
+        swatches->edit->setChecked(false);
+        swatches->edit->setEnabled(!swatches->list.isEmpty());
         swatches->update();
         const int n=swatches->list.size();
         swatches->setToolTip(QString("%1 / 30 swatches").arg(n));
@@ -420,7 +506,7 @@ struct ColorStudio::Panel {
         nameField->setText(task==Create ? uniqueName("Untitled") : palette().name);
         nameField->setReadOnly(task==Remove);
         iconButton(confirm,task==Remove ? Glyph::Trash : Glyph::Check,
-                   task==Remove ? "Delete palette" : "Save palette name",26);
+                   task==Remove ? "Delete palette" : "Save palette name",40);
         nameRow->show();
         if (task==Remove) notice("Delete this palette?");
         else {nameField->setFocus();nameField->selectAll();}
@@ -442,22 +528,23 @@ struct ColorStudio::Panel {
         if (task==Create) append({text,{}});
         else {palette().name=text;updatePalette();}
     }
-    void paletteControls(QVBoxLayout *box) {
+    void paletteControls(QVBoxLayout *box,QScrollArea *scroll) {
         auto *bar=row(box);
         bar->setSpacing(2);
         library=new PaletteList;
         library->setObjectName("colorPalette");
         library->setAccessibleName("Color palette");
+        library->setFixedHeight(28);
         library->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
         bar->addWidget(library,1);
-        addSolid=tool(bar,"colorAdd",Glyph::Plus,"Save the active color with its opacity");
-        addPair=tool(bar,"colorPair",Glyph::Fill,"Save both colors as a gradient pair");
-        auto *more=tool(bar,"colorManage",Glyph::More,"Manage or share palettes");
+        auto *more=button(bar,"Palette","colorManage");
+        more->setToolTip("Manage or share palettes");
         nameRow=new QWidget;
         box->addWidget(nameRow);
         auto *rename=new QHBoxLayout(nameRow);
         rename->setContentsMargins(0,0,0,0);
         nameField=new QLineEdit;
+        penText(nameField);
         nameField->setAccessibleName("Palette name");
         nameField->setObjectName("colorPaletteName");
         nameField->setMaxLength(48);
@@ -473,6 +560,7 @@ struct ColorStudio::Panel {
         feedback->setStyleSheet(ui::style("color:@danger"));
         box->addWidget(feedback);
         auto *menu=new QMenu(more);
+        menu->setStyleSheet("QMenu::item{padding:11px 20px;}");
         more->setMenu(menu);
         auto addAction=[&](QString name,QString id,auto function){
             auto *action=menu->addAction(name,&window,function);
@@ -510,7 +598,16 @@ struct ColorStudio::Panel {
                 notice("The library holds up to 64 palettes.");
             else append(entry);
         });
-        swatches=new Swatches(false);box->addWidget(swatches);
+        auto *tools=row(box);
+        addSolid=tool(tools,"colorAdd",Glyph::Plus,"Save the active color with its opacity");
+        addPair=tool(tools,"colorPair",Glyph::Fill,"Save both colors as a gradient pair");
+        swatches=new Swatches(false,scroll);
+        swatches->edit=button(tools,"Edit swatch","colorEditSwatch",true);
+        swatches->edit->setToolTip("Tap a swatch to edit or apply a gradient. Drag to reorder.");
+        connect(swatches->edit,&QPushButton::toggled,&window,[this](bool on){
+            swatches->edit->setText(on?"Tap a swatch":"Edit swatch");
+        });
+        box->addWidget(swatches);
         auto snapshot=[this](bool pair) {
             return pair ? Swatch{inks[0].color,inks[1].color} : Swatch{current()};
         };
@@ -518,6 +615,10 @@ struct ColorStudio::Panel {
             if (palette().colors.size()>=maxSwatches) return;
             palette().colors.append(snapshot(pair));
             updatePalette();
+        };
+        swatches->apply=[this](const Gradient &g,bool pair){
+            if (window.applyGradient) window.applyGradient(g,pair);
+            else notice("Open a vector path to apply this gradient.");
         };
         swatches->add=[add]{add(false);};
         swatches->replace=[this,snapshot](int i,bool pair){
@@ -548,6 +649,7 @@ struct ColorStudio::Panel {
         hsv->setToolTip("Hue, saturation and value");
         rgb->setToolTip("Red, green and blue");
         code=new QLineEdit;
+        penText(code);
         code->setObjectName("colorHex");
         code->setAccessibleName("Hex color");
         code->setPlaceholderText("#RRGGBBAA");
@@ -555,8 +657,8 @@ struct ColorStudio::Panel {
         code->setMaxLength(9);
         top->addWidget(code,1);
         auto *copy=tool(top,"colorCopy",Glyph::Copy,"Copy hex color");
-        std::array<QWidget *,ChannelCount> rows;
-        for (int i=0;i<ChannelCount;++i) {
+        std::array<QWidget *,color_controls::ChannelCount> rows;
+        for (int i=0;i<color_controls::ChannelCount;++i) {
             auto *body=rows[i]=new QWidget;
             box->addWidget(body);
             auto *line=new QHBoxLayout(body);
@@ -572,10 +674,12 @@ struct ColorStudio::Panel {
             spin->setRange(0,limits[i]);spin->setKeyboardTracking(false);
             spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
             spin->setAlignment(Qt::AlignRight);
-            spin->setFixedWidth(55);
+            spin->setFixedSize(56,26);
+            slider->setFixedHeight(26);
             if (i==Hue) spin->setSuffix("°");
             else if (i==Sat || i==Value || i==Alpha) spin->setSuffix("%");
             line->addWidget(spin);
+            penValue(spin);
             connect(spin,&QSpinBox::valueChanged,&window,[this,i](int n){adjust(i,n,true);});
             connect(slider,&QSlider::valueChanged,&window,[this,i,slider](int n){adjust(i,n,!slider->isSliderDown());});
             connect(slider,&QSlider::sliderPressed,&window,[this]{start=inks[active];});
@@ -612,17 +716,18 @@ struct ColorStudio::Panel {
         mode->setSpacing(3);
         auto *wheel=button(mode,"Wheel","colorWheel",true);
         auto *classic=button(mode,"Classic","colorClassic",true);
+        auto *paletteTab=button(mode,"Palette","colorPaletteTab",true);
+        for (auto *tab:{wheel,classic,paletteTab}) {
+            tab->setStyleSheet("QPushButton{padding:2px;font-size:11px;}");
+            tab->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+            mode->setStretchFactor(tab,1);
+        }
         wheel->setChecked(true);
-        mode->addStretch();
         auto *pick=tool(mode,"colorPick",Glyph::Picker,"Sample the active ink from the canvas");
         auto *compact=tool(mode,"colorCompact",Glyph::Sliders,"Hide numeric controls");
         compact->setCheckable(true);
-        auto *close=tool(mode,"colorClose",Glyph::Close,"Close colors");
         connect(pick,&QPushButton::clicked,&window,[this]{
             if (window.pickRequested) window.pickRequested();
-        });
-        connect(close,&QPushButton::clicked,&window,[this]{
-            if (window.closeRequested) window.closeRequested();
         });
         auto *top=row(layout);
         buttons[0]=new InkButton("Primary");buttons[0]->setObjectName("colorPrimary");
@@ -630,6 +735,10 @@ struct ColorStudio::Panel {
         top->addWidget(buttons[0],1);
         auto *swap=tool(top,"colorSwap",Glyph::Swap,"Swap primary and secondary");
         top->addWidget(buttons[1],1);
+        auto *close=tool(top,"colorClose",Glyph::Close,"Close colors");
+        connect(close,&QPushButton::clicked,&window,[this]{
+            if (window.closeRequested) window.closeRequested();
+        });
         for (int i=0;i<2;++i)
             connect(buttons[i],&QPushButton::clicked,&window,[this,i]{active=i;refresh();});
         connect(swap,&QPushButton::clicked,&window,[this]{
@@ -651,25 +760,32 @@ struct ColorStudio::Panel {
         field->setMinimumSize(180,192);
         field->setMaximumHeight(278);
         body->addWidget(field,1);
-        field->changed=        field->changed=[this](double h,double s,double v,bool final){
+        field->changed=[this](double h,double s,double v,bool final){
             if (!start) start=inks[active];
             inks[active].setHsv(h,s,v);publish(final);
         };
-        for (auto *b : {wheel,classic}) connect(b,&QPushButton::clicked,&window,[this,wheel,classic,b]{
-            wheel->setChecked(b==wheel);classic->setChecked(b==classic);
-            field->classic=b==classic;field->update();
-        });
         auto *numbers=new QWidget;
         auto *controls=new QVBoxLayout(numbers);
         controls->setSpacing(3);
         controls->setContentsMargins(0,0,0,0);
         body->addWidget(numbers);
         numericControls(controls);
-        recents=new Swatches(true);
+        recents=new Swatches(true,scroll);
         body->addWidget(recents);
         body->addSpacing(2);
-        paletteControls(body);
+        paletteControls(body,scroll);
         body->addStretch(0);
+        for (auto *b:{wheel,classic,paletteTab}) connect(b,&QPushButton::clicked,&window,
+              [this,wheel,classic,paletteTab,b,compact,numbers,scroll]{
+            const bool palette=b==paletteTab;
+            wheel->setChecked(b==wheel);classic->setChecked(b==classic);paletteTab->setChecked(palette);
+            field->setVisible(!palette);
+            field->classic=b==classic;field->update();
+            compact->setEnabled(!palette);
+            numbers->setVisible(!palette && !compact->isChecked());
+            swatches->edit->setChecked(false);
+            scroll->verticalScrollBar()->setValue(0);
+        });
         connect(compact,&QPushButton::toggled,&window,[numbers,compact](bool small){
             numbers->setVisible(!small);
             const auto hint=small?"Show numeric controls":"Hide numeric controls";
@@ -677,6 +793,7 @@ struct ColorStudio::Panel {
             compact->setAccessibleName(hint);
         });
         restore();
+        migrateGradients();
         recents->setVisible(!recents->list.isEmpty());
         updatePalette(false);
         inks[0].read(QColor("#26243c"));inks[1].read(QColor("#fdf8ed"));
@@ -693,7 +810,7 @@ ColorStudio::ColorStudio(QWidget *parent):QWidget(parent) {
         QScrollArea#colorScroll, QScrollArea#colorScroll QWidget {background:transparent;}
         QWidget#colorStudio QPushButton {background:@control;color:@text;padding:3px 6px;border:1px solid transparent;border-radius:5px;min-height:18px;}
         QWidget#colorStudio QPushButton#colorPrimary,QWidget#colorStudio QPushButton#colorSecondary {
-            min-height:46px;max-height:46px;padding:0;border:0;
+            min-height:28px;max-height:28px;padding:0;border:0;
         }
         QWidget#colorStudio QPushButton:hover {background:@hover;}
         QWidget#colorStudio QPushButton:checked {background:@selected;color:@onSelected;border-color:@edge;}
@@ -715,22 +832,67 @@ void ColorStudio::setColors(QColor primary,QColor secondary,bool remember,bool s
     if (remember) {panel->active=second ? 1 : 0;panel->remember(panel->current());}
     panel->refresh();
 }
+QStringList ColorStudio::paletteNames() const {
+    QStringList names;
+    for (const auto &p:std::as_const(panel->palettes)) names.append(p.name);
+    return names;
+}
+int ColorStudio::activePalette() const {return panel->selected;}
+void ColorStudio::selectPalette(int index) {
+    if (index<0 || index>=panel->palettes.size() || panel->selected==index) return;
+    panel->selected=index;
+    panel->updatePalette();
+}
+QVector<ColorStudio::Paint> ColorStudio::paints() const {
+    QVector<Paint> result;
+    for (const auto &swatch:std::as_const(panel->palette().colors)) {
+        Paint p{swatch.first,swatch.gradient,swatch.gradient.has_value()};
+        if (!p.gradient && swatch.ramp())
+            p.gradient=Gradient{false,{0,.5},{1,.5},swatch.first,swatch.second};
+        result.append(p);
+    }
+    return result;
+}
+bool ColorStudio::saveGradient(const Gradient &value) {
+    auto shape=paintSample();
+    shape.gradient=value;
+    if (!validVector({{shape}})) return false;
+    const Swatch entry{value.first,value.last,value};
+    if (panel->palette().colors.size()>=maxSwatches) {
+        if (panel->palettes.size()>=maxPalettes) return false;
+        panel->append({"Saved gradients",{entry}});
+    } else {
+        panel->palette().colors.append(entry);
+        panel->updatePalette();
+    }
+    return true;
+}
+bool ColorStudio::removeGradient(int index) {
+    auto &colors=panel->palette().colors;
+    if (index<0 || index>=colors.size() || !colors.at(index).gradient) return false;
+    colors.remove(index);
+    panel->updatePalette();
+    return true;
+}
+
 bool ColorStudio::importPalette(const QString &path,QString &error) {
     error.clear();
     if (panel->palettes.size()>=maxPalettes) {error="The library holds up to 64 palettes.";return false;}
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {error=file.errorString();return false;}
     Palette palette;
-    const auto bytes=file.read(65537);
-    if (bytes.size()>65536 || !decode(QJsonDocument::fromJson(bytes).object(),palette)) {
-        error="Choose a Pluto palette with up to 30 colors or pairs.";return false;
+    const auto bytes=file.read(262145);
+    if (bytes.size()>262144 || !decode(QJsonDocument::fromJson(bytes).object(),palette)) {
+        error="Choose a Pluto palette with up to 30 colors, pairs or gradients.";return false;
     }
     panel->append(palette);
     return true;
 }
 bool ColorStudio::exportPalette(const QString &path,QString &error) const {
     error.clear();
-    const auto bytes=QJsonDocument(encode(panel->palette())).toJson(QJsonDocument::Indented);
+    const auto palette=encode(panel->palette());
+    const auto bytes=QJsonDocument(palette).toJson(palette["version"].toInt()==1 ?
+        QJsonDocument::Indented : QJsonDocument::Compact);
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes)!=bytes.size() || !file.commit()) {
         error=file.errorString();return false;

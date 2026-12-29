@@ -58,7 +58,10 @@ bool subdivide(Mesh &m,QPointF p) {
                     auto it=m.offsets.constFind(t[i]);
                     if (it==m.offsets.cend() || w[i]<1.e-9) continue;
                     key.value+=pointAt(*it,f)*w[i];
-                    if (it->contains(f)) key.ease=it->value(f).ease;
+                    if (it->contains(f)) {
+                        key.ease=it->value(f).ease;
+                        key.curve=it->value(f).curve;
+                    }
                 }
                 next.offsets[added].insert(f,key);
             }
@@ -707,7 +710,7 @@ bool editMesh(QWidget *parent,std::optional<Mesh> &value,const QImage &texture,i
         switch (board->tool) {
         case Tool::Move:
             help=anim ? "Drag points to key them. Shift-click to select more. The first edit anchors frame 1." :
-                        "Move points on the source image. Setup creates no keys. Generating a grid replaces existing point keys.";
+                        "Move points on the source image. Setup creates no keys. Generating a grid keeps keyed vertices and their animation.";
             break;
         case Tool::Insert: help="Click inside a face or drag to add points at the chosen spacing. An edge splits both faces.";break;
         case Tool::Cut: help="Click or drag to cut triangles. Red pixels lie outside the mesh and disappear after Apply.";break;
@@ -748,7 +751,9 @@ bool editMesh(QWidget *parent,std::optional<Mesh> &value,const QImage &texture,i
     QObject::connect(strength,&QSpinBox::valueChanged,&dialog,[&](int v){board->strength=v;});
     QObject::connect(spacing,&QSpinBox::valueChanged,&dialog,[&](int v){board->spacing=v;});
     click(generate,[&]{board->change([&]{
-        mesh=gridMesh(scope->currentIndex() ? texture.rect() : bounds,width->value(),height->value());
+        const auto grid=regenerateMesh(mesh,scope->currentIndex() ? texture.rect() : bounds,width->value(),height->value());
+        if (!grid) {board->feedback="Choose a smaller grid to keep all keys.";return;}
+        mesh=*grid;
         board->selected.clear();
         board->fit(false);
     });});

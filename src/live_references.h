@@ -31,6 +31,7 @@ public:
     void draw();
     bool cancel();
     void resetProject();
+    void setActionViewport(std::function<QRect()>);
     void toggleVisibility();
     bool importFiles(const QStringList &);
     std::function<void()> changed,closeRequested;
@@ -49,7 +50,7 @@ private:
     QWidget *details;
     QLabel *hint,*empty;
     QPushButton *master,*add,*rename,*remove,*arrange,*ink,*pick,*eye,*lock,*gray,*mirror,
-                *front,*back,*reset;
+                *front,*back,*reset,*panImage=nullptr;
     enum Property {Opacity, Size, Angle, Zoom, Count};
     struct Field {QSlider *slider;QSpinBox *value;};
     std::array<Field,Count> fields;

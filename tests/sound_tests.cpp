@@ -18,6 +18,31 @@ QByteArray ramp(int count) {
     return pcm;
 }
 
+void stereo() {
+    Scene scene;
+    const QByteArray stereo=QByteArray::fromHex("3412cced010002001000e0ff");
+    scene.audio.append({"Pair",stereo,1,0,3,0,false,{},2});
+    const auto output=mixSceneRange(scene,{},24,0,5,false,2);
+    check(output==QByteArray(4,0)+stereo+QByteArray(4,0),"Stereo placement or stride lost");
+    check(mixSceneRange(scene,{},24,0,5,false,3).isEmpty(),"Invalid channel count accepted");
+    check(scene.mixRange(24,1,1)==QByteArray(2,0),"Anti-phase pair did not fold to silence");
+    auto reversed=stereo;
+    reversePcm(reversed,2);
+    check(reversed==QByteArray::fromHex("1000e0ff010002003412cced"),"Reverse crossed channels");
+    reversePcm(reversed,2);
+    check(reversed==stereo,"Double reversal changed samples");
+    scene.audio.first().count=2;
+    scene.audio.first().offset=1;
+    scene.audio.append({"Mono",QByteArray::fromHex("1000"),1,0,1});
+    check(mixSceneRange(scene,{},24,1,2,false,2)==QByteArray::fromHex("110012001000e0ff"),
+          "Mono and trimmed stereo clips lost alignment");
+    const auto header=waveHeader(12,2);
+    check(header.size()==44 && qFromLittleEndian<quint16>(header.constData()+22)==2 &&
+          qFromLittleEndian<quint32>(header.constData()+28)==SampleRate*4 &&
+          qFromLittleEndian<quint16>(header.constData()+32)==4,"Invalid stereo WAV header");
+    check(waveHeader(2,2).isEmpty(),"Truncated stereo frame accepted");
+}
+
 void timing() {
     Scene scene;
     scene.length = 3;
@@ -167,9 +192,12 @@ void decoding() {
                                             "-ar", "48000", "-ac", "2", stereo}) == 0,
           "Cannot generate 48 kHz stereo fixture");
     const auto resampled = decodeSound(stereo, 0, error);
-    check(resampled && resampled->pcm.size() == SampleRate * 2, "Invalid resampling or channel count");
+    const bool probe=!QStandardPaths::findExecutable("ffprobe").isEmpty() ||
+                     !QStandardPaths::findExecutable("ffprobe",{QFileInfo(ffmpegPath()).absolutePath()}).isEmpty();
+    check(resampled && resampled->channels==(probe ? 2 : 1) && resampled->samples()==SampleRate,
+          "Invalid resampling or channel count");
     writeWave(file, QByteArray(2 * (MaxClipSamples + 1), '\0'));
-    check(!decodeSound(file, 0, error) && error.contains("two minutes"), "Oversized clip accepted");
+    check(!decodeSound(file, 0, error) && error.contains("ten minutes"), "Oversized clip accepted");
     writeWave(file, {});
     check(!decodeSound(file, 0, error) && !error.isEmpty(), "Empty recording accepted");
     check(QFile::remove(file), "Cannot remove temporary source");
@@ -206,10 +234,30 @@ void silentPlayback() {
     Scene scene;
     scene.length = MaxFrames;
     const auto first = frameSample(MaxFrames - 7, 1);
-    player.playRange(scene, 1, first, 7 * SampleRate);
-    check(waitFor([](qint64 sample) { return sample >= 6 * SampleRate + SampleRate / 4; }, 8000),
-          "Audio clock did not advance across queued buffers");
-    check(waitFor([](qint64 sample) { return sample == -1; }), "Queued playback did not finish");
+    // Seven seconds cross both three-second refill boundaries. Submit only
+    // digital silence. This compares clocks, not acoustic output latency.
+    scene.audio.append({"Stereo",QByteArray(7*SampleRate*4,char(0)),first,0,7*SampleRate,0,false,{},2});
+    for (bool reverse:{false,true}) {
+        player.playRange(scene,1,first,7*SampleRate,{},reverse);
+        QElapsedTimer wall;
+        qint64 start=-1,previous=-1;
+        QVector<double> skew;
+        const auto finished=waitFor([&](qint64 sample) {
+            if (sample<0) return false;
+            if (start<0) {start=sample;wall.start();}
+            check(sample>=previous,"Audio clock went backwards across queued buffers");
+            previous=sample;
+            skew.append(std::abs(1000.*(sample-start)/SampleRate-wall.nsecsElapsed()/1.e6));
+            return sample>=6*SampleRate+SampleRate/4;
+        },8500);
+        check(finished && skew.size()>50,"Audio clock did not advance across queued buffers");
+        std::sort(skew.begin(),skew.end());
+        std::cout<<(reverse?"Reverse":"Forward")<<" stereo clock, sampled "<<skew.size()
+                 <<" times until "<<previous<<" sample frames, p95 absolute wall-clock skew "
+                 <<skew[int(skew.size()*.95)]<<" ms, max "<<skew.last()<<" ms.\n";
+        check(skew[int(skew.size()*.95)]<100.,"Audio clock drift exceeded 100 ms");
+        check(waitFor([](qint64 sample) { return sample == -1; }), "Queued playback did not finish");
+    }
     player.playRange(scene, 1, first, 7 * SampleRate);
     check(waitFor([](qint64 sample) { return sample > 0; }), "Long preview failed to restart");
     player.stop();
@@ -230,6 +278,7 @@ int main(int argc, char **argv) {
         }
 #endif
         timing();
+        stereo();
         edits();
         longRange();
         decoding();

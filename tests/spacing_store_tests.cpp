@@ -44,6 +44,23 @@ void write(const QString &fileName,const QJsonObject &obj) {
     CHECK(file.write(bytes)==bytes.size());
 }
 
+void sharedFrames(const QString &dir) {
+    Project project{Document::create(false,{220,128},24,"Shared marks",24),{}};
+    project.doc.spacing=plan();
+    auto &path=project.doc.spacing.paths[0];
+    path.points[2].frame=7;
+    path.step=2;
+    path.ease=SpacingEase::Custom;
+    path.curve={.2,.6,.8,.8};
+    CHECK(project.doc.valid());
+    QString error;
+    CHECK(save(dir,project,error));
+    const auto header=read(dir+"/manifest.json");
+    CHECK(header["schema"].toInt()==27 && header["baseSchema"].toInt()==19);
+    const auto opened=load(dir,error);
+    CHECK(opened && opened->doc.spacing==project.doc.spacing);
+}
+
 void historyAndRendering(const QString &dir) {
     Session session{Project{Document::create(false,{220,128},24,"Timing",24),{},0},{0,7,0},{},{},{},{}};
     auto &doc=session.project.doc;
@@ -148,7 +165,9 @@ void bounds() {
     reject([](auto &g){g.paths[0].line={{2,3},{2,3}};});
     reject([](auto &g){g.paths[0].line[1].setX(std::numeric_limits<double>::infinity());});
     reject([](auto &g){g.paths[0].points[2].distance=std::numeric_limits<double>::quiet_NaN();});
-    reject([](auto &g){g.paths[0].points[2].frame=7;});
+    reject([](auto &g){g.paths[0].step=0;});
+    reject([](auto &g){g.paths[0].ease=SpacingEase(-1);});
+    reject([](auto &g){g.paths[0].curve.overshoot=true;});
     reject([](auto &g){g.paths[0].points[2].frame=6;});
     reject([](auto &g){g.paths[0].points[2].offset.setY(1.e9);});
     reject([](auto &g){g.paths[0].points[2].kind=SpacingKind(-1);});
@@ -213,6 +232,7 @@ int main(int argc,char **argv) {
     try {
         QTemporaryDir folder;
         CHECK(folder.isValid());
+        sharedFrames(folder.filePath("Shared.celproj"));
         historyAndRendering(folder.filePath("History.celproj"));
         scenesAndSymbols(folder.filePath("Scenes.celproj"));
         malformed(folder.filePath("Plain.celproj"));

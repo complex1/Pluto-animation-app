@@ -62,7 +62,7 @@ public:
             b->setToolTip(hint);
             b->setCursor(Qt::PointingHandCursor);
             b->setFocusPolicy(Qt::NoFocus);
-            b->setFixedHeight(30);
+            b->setFixedHeight(38);
             row->addWidget(b);
             return b;
         };
@@ -88,14 +88,16 @@ public:
             b->setChecked(kind==AssistKind(i));
         }
         const bool ellipse=kind==AssistKind::Ellipse;
-        equal->setVisible(ellipse || kind==AssistKind::Rectangle);
-        equal->setText(small ? "=" : ellipse ? "Circle" : "Square");
-        equal->setAccessibleName(ellipse ? "Make circle" : "Make square");
-        equal->setFixedWidth(small ? 26 : 57);
+        const bool line=kind==AssistKind::Line;
+        equal->setVisible(line || ellipse || kind==AssistKind::Rectangle);
+        equal->setText(line ? "15°" : small ? "=" : ellipse ? "Circle" : "Square");
+        equal->setAccessibleName(line ? "Snap line to 15 degree steps" : ellipse ? "Make circle" : "Make square");
+        equal->setToolTip(equal->accessibleName());
+        equal->setFixedWidth(small ? 33 : 57);
         apply->setText(small ? "✓" : "Apply");
-        freehand->setText(small ? "↶" : "Freehand");
+        freehand->setText(small ? "Free" : "Freehand");
         apply->setFixedWidth(small ? 30 : 56);
-        freehand->setFixedWidth(small ? 30 : 74);
+        freehand->setFixedWidth(small ? 44 : 74);
         layout()->activate();
         adjustSize();
     }
@@ -106,8 +108,12 @@ void Canvas::positionShapeBar() {
     auto *bar=static_cast<ShapeBar *>(shapeBar);
     bar->configure(adjustment->kind(),width());
     const auto box=artworkTransform().map(adjustment->path()).boundingRect();
-    const bool atTop=box.bottom()>height()-bar->height()-24 && box.top()>bar->height()+52;
-    bar->move((width()-bar->width())/2,atTop ? 7 : height()-bar->height()-7);
+    const int bottom=height()-bar->height()-7;
+    const int x=std::clamp(qRound(box.center().x())-bar->width()/2,5,std::max(5,width()-bar->width()-5));
+    const int below=qRound(box.bottom())+24,above=qRound(box.top())-bar->height()-24;
+    const int y=below<=bottom ? std::max(7,below) : above>=7 ? std::min(bottom,above) :
+                box.center().y()<height()/2 ? bottom : 7;
+    bar->move(x,y);
 }
 void Canvas::showShapeBar() {
     if (!shapeBar) {
@@ -116,7 +122,18 @@ void Canvas::showShapeBar() {
         connect(bar->freehand,&QToolButton::clicked,this,&Canvas::restoreFreehand);
         connect(bar->apply,&QToolButton::clicked,this,&Canvas::applyShape);
         connect(bar->equal,&QToolButton::clicked,this,[this]{
-            if (adjustment && adjustment->makeEqual()) {
+            if (!adjustment || adjustment->dragging()) return;
+            bool changed=false;
+            if (adjustment->kind()==AssistKind::Line) {
+                // Use the same angle constraint as Shift-dragging the end.
+                const auto view=artworkTransform();
+                const auto end=view.map(adjustment->path().currentPosition());
+                if (adjustment->press(end,view)) {
+                    changed=adjustment->move(end,view,true);
+                    adjustment->release();
+                }
+            } else changed=adjustment->makeEqual();
+            if (changed) {
                 updateShape();
                 positionShapeBar();
             }

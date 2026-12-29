@@ -10,6 +10,8 @@ class CanvasInspector : public QWidget {
 public:
     using QWidget::QWidget;
     std::function<void()> closeRequested, prepare;
+    // Canvas coordinates excluding an open left or right floating drawer.
+    std::function<QRect()> actionViewport;
     std::function<void(const Document *)> preview; // nullptr clears a temporary preview
     std::function<bool(Document)> commit; // commits to current target and refreshes
     std::function<void(int)> chooseRow, seek;
@@ -26,6 +28,7 @@ public:
     virtual Qt::CursorShape cursorAt(QPointF,const QTransform &) const {return Qt::ArrowCursor;}
     // This inspector owns a draft between drags and draws its own moving selection.
     virtual bool transformsPixels() const {return false;}
+    virtual bool editsPuppet() const {return false;}
     virtual bool drawsSpacing() const {return false;}
     virtual bool drawsSkeleton() const {return false;}
     virtual int restRig() const {return -1;}

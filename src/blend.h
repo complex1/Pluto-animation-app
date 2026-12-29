@@ -11,5 +11,6 @@ enum class Blend {
     Difference, Exclusion, Subtract, Divide, Hue, Saturation, Color, Luminosity, Count
 };
 QString blendName(Blend);
+QRgb brushBlendColor(QRgb premultiplied,QRgb source,Blend mode,bool alphaLocked);
 void blendImage(QImage &dest,const QImage &source,double opacity,Blend);
 } // namespace cel

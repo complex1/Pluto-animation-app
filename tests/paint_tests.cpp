@@ -118,6 +118,37 @@ void tabletOnEmptyFrame() {
     check(s.history(true) && s.version == version && !s.drawing(), "Undo left an empty cel behind");
 }
 
+void automaticAndSmartFill() {
+    Fixture f({96,96});
+    auto &s=f.session;
+    auto &options=f.canvas.fillOptions;
+    options.mode=PaintMode::Automatic;
+    options.smartRecolor=true;
+    QImage plate(s.project.doc.size,QImage::Format_ARGB32_Premultiplied);
+    plate.fill(0);
+    QPainter p(&plate);
+    p.fillRect(30,0,66,96,QColor(0,0,255,115));p.end();
+    s.pixels().importImage(plate);
+    options.expand=1;
+    f.click({10,12});
+    check(s.pixels().tiles.value(0).pixelColor(10,12)==Qt::red,"Smart recolor must allow a transparent fill");
+    check(s.pixels().tiles.value(0).pixelColor(30,12).blue()==115,"Automatic must expand behind a boundary");
+    check(s.history(true),"Cannot undo automatic fill");
+    f.click({52,31});
+    const auto recolored=s.pixels().tiles.value(0).pixelColor(52,31);
+    check(recolored.alpha()==115 && recolored.red()==255,"Smart recolor must preserve destination alpha");
+    check(s.history(true),"Cannot undo smart recolor");
+    options.mode=PaintMode::Behind;
+    f.click({52,31});
+    check(s.pixels().tiles.value(0).pixelColor(52,31).alpha()==255,"Behind must ignore smart recolor");
+    check(s.history(true),"Cannot undo behind fill");
+    options.mode=PaintMode::Automatic;
+    options.smartRecolor=false;
+    options.threshold=255;
+    f.click({10,12});
+    check(s.pixels().tiles.value(0).pixelColor(52,31)==Qt::red,
+          "Automatic must inspect the whole connected target region");
+}
 void floodGestures() {
     Fixture f;
     auto &s = f.session;
@@ -314,6 +345,7 @@ int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
     try {
+        automaticAndSmartFill();
         floodGestures();
         referencesAndGaps();
         selections();

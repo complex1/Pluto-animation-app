@@ -4,6 +4,7 @@ class QLabel;
 class QComboBox;
 class QSpinBox;
 class QPushButton;
+class QMenu;
 
 namespace cel {
 class FigurePanel final : public QWidget {
@@ -11,7 +12,7 @@ public:
     explicit FigurePanel(Canvas &canvas);
     static QIcon toolIcon();
     void sync();
-    void showMenu(QPoint global);
+    void addChoices(QMenu &menu);
     std::function<void()> selected;
 private:
     Canvas &canvas;
@@ -19,6 +20,7 @@ private:
     QLabel *name,*hint;
     QComboBox *style;
     QSpinBox *sides;
+    QPushButton *constraint;
     void choose(FigureKind kind);
 };
 }

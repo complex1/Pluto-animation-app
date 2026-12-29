@@ -1,4 +1,5 @@
 #pragma once
+#include "style_track.h"
 #include <QColor>
 #include <QJsonObject>
 #include <QRectF>
@@ -20,6 +21,7 @@ struct Title {
     Qt::Alignment alignment=Qt::AlignHCenter;
     double letterSpacing=0, lineSpacing=1;
     bool bold=false, italic=false;
+    Track trimStart{},trimEnd{100,{}};
     bool operator==(const Title &) const = default;
 };
 
@@ -29,7 +31,7 @@ bool titleClipped(const Title &);
 // Caret positions in the same layout and coordinates as drawTitle.
 QVector<QLineF> titleCarets(const Title &);
 void titleFontsChanged();
-void drawTitle(QPainter &,const Title &,double progress=1.);
+void drawTitle(QPainter &,const Title &,double progress=1.,int frame=0);
 QJsonObject encodeTitle(const Title &);
 std::optional<Title> decodeTitle(const QJsonObject &);
 } // namespace cel

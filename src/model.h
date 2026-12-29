@@ -9,6 +9,7 @@
 #include "blend.h"
 #include "skeleton.h"
 #include "mesh.h"
+#include "puppet_animation.h"
 #include "titles.h"
 #include <QColor>
 #include <QImage>
@@ -24,11 +25,12 @@ namespace cel {
 inline constexpr int Width = 1920, Height = 1080, Frames = 36, Rate = 12;
 // Frames is the default shot size used by the older 36-frame examples.
 // Scene length and project frame rate have independent limits.
-inline constexpr int MaxVideoBytes=256*1024*1024, MaxVideoFrames=4320;
 inline constexpr int MaxFps = 36;
+inline constexpr int MaxMediaSeconds=600;
+inline constexpr int MaxVideoBytes=1024*1024*1024, MaxVideoFrames=MaxMediaSeconds*MaxFps;
 inline constexpr int MaxFrames = 100000;
-inline constexpr int MaxDimension = 4096, MaxLayers = 32, TileEdge = 256;
-inline constexpr int MaxScenes = 32, SampleRate = 44100, MaxClipSamples = SampleRate * 120;
+inline constexpr int MaxDimension = 4096, MaxLayers = 128, TileEdge = 256;
+inline constexpr int MaxScenes = 32, SampleRate = 44100, MaxClipSamples = SampleRate * MaxMediaSeconds;
 inline constexpr int MaxAudioAssets=64, MaxAssetFolders=64;
 inline constexpr int MaxSymbols = 32, MaxMarkers = 256;
 inline constexpr qint64 frameSample(int frame, int fps) {
@@ -89,6 +91,7 @@ template<class Items> int stackParent(const Items &items, int i) {
         if (items[j].stack.depth < items[i].stack.depth) return j;
     return -1;
 }
+
 template<class Items> bool stackVisible(const Items &items, int i) {
     for (; i >= 0; i = stackParent(items, i))
         if (!items[i].visible) return false;
@@ -134,20 +137,6 @@ template<class T> int stackInsertionPoint(const QVector<T> &items, int index) {
     }
     return index;
 }
-struct Artwork {
-    QString name = "Ink";
-    Surface pixels;
-    bool visible = true;
-    bool locked = false;
-    double opacity = 1;
-    bool alphaLocked = false;
-    Stack stack{};
-};
-struct Drawing {
-    int id, begin, end;
-    QVector<Artwork> artwork{Artwork{}};
-    void composite(QPainter &p, double opacity = 1) const;
-};
 enum class Playback { Once, Loop, PingPong, Hold, Freeze };
 // Source markers name half-open frame ranges. A placed action captures
 // those frames so renaming or removing a preset never retimes a scene.
@@ -155,6 +144,8 @@ struct FrameMarker {
     QString name;
     int begin = 0, end = 1;
     bool loop = false;
+    QColor color{};
+    QString comment{};
     bool operator==(const FrameMarker &) const = default;
 };
 struct TimeKey {
@@ -172,6 +163,10 @@ struct Instance {
     // Visibility is independent of the original playback clock. Splitting a
     // mixed-rate clip must not reset a fractional phase or a playing action.
     int inFrame = 0, outFrame = MaxFrames;
+    // Host frames before frame zero, when a trimmed placement is slid left.
+    // Keep the phase in host units, including at non-integral rate ratios.
+    int preroll = 0;
+    int origin() const { return start-preroll; }
     int first() const { return std::max(start,inFrame); }
     bool operator==(const Instance &) const = default;
 };
@@ -181,6 +176,36 @@ bool moveTime(Instance &instance, int frame, int destination, int extent);
 bool validTime(const Instance &instance);
 bool validMarkers(const QVector<FrameMarker> &markers);
 int actionFrame(const Instance &instance, int frame);
+
+struct Artwork {
+    QString name = "Ink";
+    Surface pixels;
+    bool visible = true;
+    bool locked = false;
+    double opacity = 1;
+    bool alphaLocked = false;
+    Stack stack{};
+    std::optional<PuppetAnimation> puppet{};
+    Motion motion{};
+    Effects effects{};
+    std::optional<VectorArt> vectorArt{};
+    std::optional<Title> title{};
+    Reveal reveal{};
+    Morph morph{};
+    Instance instance{};
+    bool graphic() const {return vectorArt || title;}
+    bool special() const {return graphic() || !instance.source.isEmpty();}
+    bool animated() const {return !effects.isEmpty() || !motion.empty();}
+    QTransform transform(QSize size,int frame,int fps) const {
+        if (effects.isEmpty()) return motion.matrix(size,frame);
+        return modifiedMotion(motion,effects,frame,fps).matrix(size,frame);
+    }
+};
+struct Drawing {
+    int id, begin, end;
+    QVector<Artwork> artwork{Artwork{}};
+    void composite(QPainter &p, double opacity = 1) const;
+};
 // Source and visibility intervals are half-open. Zero until means
 // automatic duration (one source pass, or the remainder of the scene).
 struct GroupPlayback {
@@ -200,6 +225,13 @@ struct Binding {
     BindMode mode=BindMode::Auto;
     QVector<int> bones{};
     bool operator==(const Binding &) const = default;
+};
+// Optional half-open visibility range for a title or a raw picture track.
+// offset is the raw video frame at begin. Title properties stay on scene time.
+struct ClipSpan {
+    int begin, end, offset=0;
+    bool contains(int frame) const {return frame>=begin && frame<end;}
+    bool operator==(const ClipSpan &) const = default;
 };
 struct Layer {
     int id;
@@ -229,6 +261,8 @@ struct Layer {
     std::optional<Mesh> mesh{};
     Binding binding{};
     Effects effects{};
+    std::optional<ClipSpan> clip{};
+    int pictureFrame(int frame) const {return clip ? frame-clip->begin+clip->offset : frame;}
     VectorArt vectorAt(int frame) const { return morphArt(*vectorArt,morph,frame); }
     bool graphic() const { return vectorArt || title; }
     QRectF graphicBounds(int frame) const {
@@ -242,14 +276,52 @@ struct Layer {
     bool split(int frame, int newId);
     bool resize(int index, int first, int end);
 };
+// Project a drawing child onto the same editable tracks as a timeline layer.
+// Pixels and rig sampling belong to the renderer, never to this adapter.
+inline Layer artworkLayer(const Artwork &art,int id=1) {
+    Layer row{id,art.name,art.visible,art.locked,{}};
+    row.opacity=art.opacity;
+    row.stack=art.stack;
+    row.motion=art.motion;
+    row.effects=art.effects;
+    row.vectorArt=art.vectorArt;
+    row.title=art.title;
+    row.reveal=art.reveal;
+    row.morph=art.morph;
+    row.instance=art.instance;
+    return row;
+}
+inline void setGraphic(Artwork &art,const Layer &row) {
+    art.name=row.name;
+    art.vectorArt=row.vectorArt;
+    art.title=row.title;
+    art.reveal=row.reveal;
+    art.morph=row.morph;
+}
+
+inline QTransform artworkSpace(const Drawing &drawing,int index,QSize size,int frame,int fps,bool includeSelf=true) {
+    QTransform space;
+    const auto &items=drawing.artwork;
+    if (index<0 || index>=items.size()) return space;
+    for (int i=includeSelf?index:stackParent(items,index);i>=0;i=stackParent(items,i))
+        space=space*items[i].transform(size,frame,fps);
+    return space;
+}
+
+inline bool validPcm(const QByteArray &pcm,int channels) {
+    return (channels==1 || channels==2) && !pcm.isEmpty() &&
+        pcm.size()%(2*channels)==0 && pcm.size()<=2*channels*MaxClipSamples;
+}
 struct AudioClip {
     QString name;
-    QByteArray pcm; // Mono signed 16-bit little endian at SampleRate.
+    QByteArray pcm; // Interleaved signed 16-bit little endian. Timing is in sample frames.
     qint64 start = 0;
     int offset = 0, count = 0;
     double gainDb = 0;
     bool muted = false;
     QMap<int,double> gainKeys{}; // Absolute dB at source sample positions, preserved across trims and splits.
+    int channels=1;
+    qsizetype samples() const {return channels==1 || channels==2 ? pcm.size()/(2*channels) : 0;}
     double gainAt(int sourceIndex) const;
     bool operator==(const AudioClip &) const = default;
 };
@@ -262,6 +334,7 @@ struct Scene {
     QVector<AudioClip> audio;
     QVector<FrameMarker> markers{};
     SpacingGuide spacing{};
+    bool infiniteBackground=true,includeBackgroundInSymbols=true;
     int extent() const;
     // Mono 16-bit PCM, padded with silence past the end. Both helpers
     // reject more than MaxClipSamples, so stream long scenes in windows.
@@ -288,11 +361,12 @@ struct Symbol {
     bool image=false, video=false;
     DrawingTools tools{};
 };
-QByteArray mixSceneRange(const Scene &,const QVector<Symbol> &,int fps,qint64 first,qint64 count,bool includeReferences=false);
+QByteArray mixSceneRange(const Scene &,const QVector<Symbol> &,int fps,qint64 first,qint64 count,bool includeReferences=false,int channels=1);
 bool sceneHasSound(const Scene &,const QVector<Symbol> &,bool includeReferences=false);
 struct AudioAsset {
     QString id,name,folder;
     QByteArray pcm;
+    int channels=1;
     bool operator==(const AudioAsset &) const = default;
 };
 int symbolFrame(const Symbol &, const Instance &, int frame, int hostFps);

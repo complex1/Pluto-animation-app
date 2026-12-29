@@ -289,6 +289,20 @@ QImage live(double zoom,bool symmetry) {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     try {
+        auto options=tap();
+        auto &b=options.brush;
+        b.blend=Blend::Multiply;b.behind=true;b.pixelPerfect=true;
+        b.depthPressure=40;b.depthSpeed=-65;b.depthTilt=30;b.depthJitter=25;
+        b.light=12;b.medium=39;b.firm=72;b.gap=7;b.catchUp=26;
+        b.falloff=34;b.autoFill=true;b.target=InkTarget::VectorStroke;
+        CHECK(decodeBrush(encodeBrush(b))==b);
+        CHECK(qFuzzyCompare(b.pressureAt(.5),.39));
+        auto ink=paint(options);
+        CHECK(ink.pixelColor(center)==options.color);
+        for (int i=0;i<ink.width();++i) {
+            auto a=qAlpha(ink.pixel(i,128));
+            CHECK(a==0 || a==255);
+        }
         scatter();
         sensors();
         shape();

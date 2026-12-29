@@ -22,6 +22,70 @@ void paint(Layer &layer, QColor c) {
     surface.importImage(page);
 }
 
+void artworkLinks() {
+    auto s=shot();
+    auto &doc=s.project.doc;
+    Symbol source{"star",Document::create(false,doc.size,doc.fps,"Star",4),doc.size,doc.fps};
+    paint(source.scene.layers.first(),Qt::red);
+    source.scene.audio.append({"Note",QByteArray(128,'\1'),0,0,64});
+    doc.symbols.append(source);
+    auto &hold=doc.layers.first().drawings.first();
+    hold.begin=2;
+    hold.end=4;
+    s.select({0,2,0});
+    s.artworkScope=true;
+    Layer placement{0,"Star",true,false,{}};
+    placement.instance.source="star";
+    CHECK(s.addArtworkContent(placement) && doc.valid() && uses(doc,"star")==1);
+    CHECK(doc.layers.size()==1 && s.drawing()->artwork.size()==2 && s.artwork()->instance.start==2);
+    CHECK(doc.image(1).pixelColor(14,11).alpha()==0 && doc.image(2).pixelColor(14,11)==Qt::red);
+    CHECK(doc.image(4).pixelColor(14,11).alpha()==0);
+    const QByteArray silent(128,0);
+    CHECK(doc.hasSound() && doc.mixRange(doc.fps,0,64)==silent);
+    CHECK(doc.mixRange(doc.fps,frameSample(2,doc.fps),64)!=silent);
+    CHECK(doc.mixRange(doc.fps,frameSample(4,doc.fps),64)==silent);
+    CHECK(s.history(true) && uses(doc,"star")==0 && !doc.hasSound());
+    CHECK(s.history(false) && uses(doc,"star")==1);
+    CHECK(independent(s).error.isEmpty() && s.artwork()->instance.source!="star");
+    CHECK(uses(doc,"star")==0 && doc.valid());
+    CHECK(s.history(true) && s.artwork()->instance.source=="star");
+    auto bad=doc;
+    auto &nested=bad.symbols[0].scene.layers[0].drawings[0].artwork[0];
+    nested.pixels.tiles.clear();
+    nested.instance.source="star";
+    CHECK(!bad.valid());
+    nested.instance.source="unknown";
+    CHECK(!bad.valid());
+    bad=doc;
+    s.propertyArt(bad).visible=false;
+    CHECK(!bad.hasSound() && bad.image(2).pixelColor(14,11).alpha()==0);
+}
+
+void selections() {
+    auto s=shot();
+    auto &doc=s.project.doc;
+    doc.layers.first().drawings.first().end=4;
+    doc.layers.first().drawings.append(doc.blankDrawing(4,8));
+    s.select({0,5,0});
+    auto result=convertSelection(s,"Only this",{0},true);
+    CHECK(result && doc.layers.size()==2 && doc.symbols.first().scene.length==4);
+    CHECK(doc.layers.first().instance.first()==4 && doc.layers.first().instance.outFrame==8);
+    CHECK(doc.layers.last().at(0) && !doc.layers.last().at(5));
+    CHECK(s.history(true) && doc.layers.first().at(5));
+    s=shot();
+    paint(doc.layers.first(),Qt::red);
+    doc.layers.first().stack.blend=Blend::Multiply;
+    doc.layers.append(Layer{doc.nextId++,"Empty",true,false,{doc.blankDrawing(0,Frames)}});
+    doc.layers.append(Layer{doc.nextId++,"Blue",true,false,{doc.blankDrawing(0,Frames)}});
+    paint(doc.layers.last(),Qt::blue);
+    const auto original=doc.image(0);
+    CHECK(original.pixelColor(15,15)==Qt::black);
+    CHECK(convertSelection(s,"Pair",{0,1},false));
+    CHECK(doc.valid() && doc.layers.size()==2 && doc.layers.first().stack.blend==Blend::PassThrough);
+    CHECK(doc.image(0)==original);
+    doc.layers.first().stack.blend=Blend::Normal;
+    CHECK(doc.image(0).pixelColor(15,15)==Qt::red);
+}
 void linked() {
     auto s=shot();
     auto &doc=s.project.doc;
@@ -258,7 +322,23 @@ void dialogs() {
     CHECK(uses(s.project.doc,source)==2);
     const auto initial=s.row().instance;
     modal(s,SymbolAction::Settings,[](QDialog &dialog) {
-        field<QSpinBox>(dialog,"Source frame")->setValue(2);
+        auto *count=dialog.findChild<QLabel *>("symbolLinkedUses");
+        CHECK(count && count->text()=="2 linked placements");
+        auto *frame=field<QSpinBox>(dialog,"Source frame");
+        CHECK(frame->height()>=40);
+        const QPointF p(frame->rect().center());
+        for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+            QMouseEvent e(type,p,p,p,Qt::LeftButton,type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(frame,&e);
+        }
+        auto *pad=QApplication::activePopupWidget();
+        CHECK(pad && pad->objectName()=="penPad");
+        auto *two=pad->findChild<QPushButton *>("pen2");
+        auto *apply=pad->findChild<QPushButton *>("penApply");
+        CHECK(two && apply);
+        two->click();
+        apply->click();
+        CHECK(frame->value()==2);
         dialog.reject();
     });
     CHECK(s.row().instance==initial);
@@ -276,7 +356,7 @@ void dialogs() {
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
     app.setStyle(QStyleFactory::create("Fusion"));
-    try { linked(); group(); settings(); dialogs(); longSources(); }
+    try { artworkLinks(); selections(); linked(); group(); settings(); dialogs(); longSources(); }
     catch (const std::exception &e) {std::cerr<<e.what()<<'\n'; return 1;}
     return 0;
 }

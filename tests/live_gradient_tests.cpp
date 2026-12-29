@@ -1,4 +1,5 @@
 #include "live_gradient.h"
+#include "color_studio.h"
 #include "inline_color.h"
 #include <QtWidgets>
 #include <iostream>
@@ -64,6 +65,87 @@ struct Studio {
     }
 };
 
+void sharedPalette(const QString &folder) {
+    ColorStudio library;
+    Studio a;
+    a.ui.setLibrary(&library);
+    auto *paints=a.get<QComboBox>("gradientLibrary");
+    CHECK(paints->iconSize()==QSize(10,10));
+    auto *palettes=a.get<QComboBox>("gradientPalette");
+    const auto old=library.paints().size();
+    CHECK(paints->count()==old && old>0 && library.paletteNames().size()==3);
+    const auto axis=a.g();
+    const Gradient pair{false,{0,.5},{1,.5},Qt::yellow,Qt::black};
+    CHECK(a.ui.useGradient(pair,true));
+    CHECK(a.g().first==pair.first && a.g().last==pair.last && a.g().start==axis.start && a.g().end==axis.end);
+    Gradient gradient{true,{68,73},{143,91},QColor("#cc215ebe"),QColor("#40f4986c")};
+    gradient.stops={{.16,QColor(201,45,92,212)},{.62,QColor(27,143,177,92)}};
+    gradient.spread=QGradient::ReflectSpread;
+    CHECK(a.ui.useGradient(gradient));
+    a.click("gradientSave");
+    CHECK(library.paints().size()==old+1 && library.paints().last().gradient==gradient);
+    CHECK(paints->currentIndex()==old && a.g()==gradient);
+    const auto path=folder+"/Full.celpalette";
+    QString error;
+    CHECK(library.exportPalette(path,error));
+    a.get<QComboBox>("fillType")->setCurrentIndex(1);
+    CHECK(!a.path().gradient && paints->isVisible());
+    a.click("gradientUse");
+    CHECK(a.g()==gradient);
+    CHECK(a.s.history(true) && !a.path().gradient);
+    CHECK(a.s.history(false) && a.g()==gradient);
+    a.ui.sync();
+    paints->setCurrentIndex(0);
+    a.click("gradientUse");
+    CHECK(a.g().first==library.paints().first().color && a.g().stops==gradient.stops);
+    paints->setCurrentIndex(old);
+    a.click("gradientDelete");
+    CHECK(library.paints().size()==old);
+    CHECK(library.importPalette(path,error));
+    a.ui.open();
+    CHECK(palettes->currentIndex()==library.activePalette() && paints->count()==old+1);
+    paints->setCurrentIndex(old);
+    a.click("gradientStroke");
+    a.click("gradientUse");
+    CHECK(a.path().strokeGradient==gradient);
+    ColorStudio reopened;
+    CHECK(reopened.paints().last().gradient==gradient && reopened.paints().last().complete);
+    palettes->setCurrentIndex(1);
+    CHECK(library.activePalette()==1);
+    // A full palette rolls over to a new palette without replacing any color.
+    a.click("gradientSave");
+    CHECK(library.paints().size()==1 && library.paints().first().gradient==gradient);
+
+    auto &doc=a.s.project.doc;
+    a.s.select({1,0,0});
+    a.s.artworkScope=true;
+    auto holder=doc.layers.first();
+    CHECK(a.s.addArtworkContent(holder));
+    a.ui.open(0);
+    CHECK(a.ui.useGradient(gradient));
+    CHECK(a.s.artwork()->vectorArt->shapes.first().gradient==gradient && doc.layers[1].drawings.size()==1);
+}
+
+void migratePresets() {
+    QSettings colors(QSettings::IniFormat,QSettings::UserScope,"Cel Studio","colors");
+    const auto old=colors.value("studio/v2");
+    colors.remove("studio/v2");
+    colors.setValue("studio/v1",old);
+    colors.sync();
+    VectorShape shape;
+    shape.path.addRect(0,0,1,1);
+    shape.gradient=Gradient{false,{40,20},{80,25},Qt::red,Qt::blue,{{.35,Qt::yellow}}};
+    const auto bytes=QJsonDocument(encodeVector({{shape}})).toJson(QJsonDocument::Compact);
+    const QVariantList raw{bytes,QByteArray("invalid")};
+    QSettings().setValue("gradients/v1",raw);
+    ColorStudio library;
+    const int count=library.paletteNames().size();
+    library.selectPalette(count-1);
+    CHECK(library.paints().size()==1 && library.paints().first().gradient==shape.gradient);
+    ColorStudio reopened;
+    CHECK(reopened.paletteNames().size()==count && QSettings().value("gradients/v1").toList()==raw);
+}
+
 void gestures() {
     Studio a;
     CHECK(!a.s.dirty() && a.get<QSpinBox>("gradientShape")->value()==1);
@@ -107,6 +189,52 @@ void gestures() {
     CHECK(!a.press({20,60}));
     a.get<QComboBox>("gradientLayer")->setCurrentIndex(0);
     CHECK(a.s.target.row==0);
+}
+void moveGrip() {
+    Studio a;
+    a.click("gradientAdd");
+    const auto original=a.g();
+    const auto line=QLineF(a.screen(original.start),a.screen(original.end));
+    const auto normal=line.normalVector().unitVector();
+    const auto grip=line.center()+36.*(normal.p2()-normal.p1());
+    CHECK(a.ui.cursorAt(grip,a.view)==Qt::OpenHandCursor);
+    const QPointF d(15,-8);
+    CHECK(a.ui.press(grip,a.view,{}));
+    a.ui.move(grip+a.screen(d)-a.screen({}),a.view,{},true);
+    CHECK(a.g().stops==original.stops && a.s.before.size()==2);
+    CHECK(QLineF(a.g().start,original.start+d).length()<.001 && QLineF(a.g().end,original.end+d).length()<.001);
+    CHECK(a.s.history(true) && a.g()==original);
+    a.ui.sync();
+    a.click("gradientEndPrecision");
+    CHECK(a.get<QDoubleSpinBox>("gradientEndX")->isVisible() && !a.get<QDoubleSpinBox>("gradientStartX")->isVisible());
+}
+void stopBar() {
+    Studio a;
+    a.click("gradientAdd");
+    auto find=[&] {
+        QImage surface(820,600,QImage::Format_ARGB32_Premultiplied);
+        QPainter p(&surface);
+        a.ui.overlay(p,a.view);
+        QRectF bar;
+        for (int y=0;y<600;y+=6) for (int x=0;x<820;x+=6)
+            if (a.ui.cursorAt({double(x),double(y)},a.view)==Qt::PointingHandCursor)
+                bar|=QRectF(x,y,1,1);
+        CHECK(bar.width()>130);
+        return bar;
+    };
+    auto press=[&](QPointF point) {
+        CHECK(a.ui.press(point,a.view,{}));
+        a.ui.move(point,a.view,{},true);
+    };
+    press(find().center());
+    auto *editor=dynamic_cast<InlineColor *>(a.get<QWidget>("stopColor"));
+    CHECK(editor);
+    editor->changed(QColor(15,61,98,92),true);
+    CHECK(a.g().stops.first().second==QColor(15,61,98,92));
+    editor->window()->close();
+    const auto bar=find();
+    press({bar.right()-10,bar.center().y()});
+    CHECK(a.g().stops.isEmpty() && a.g().first==Qt::red && a.g().last==Qt::blue && !a.path().strokeGradient);
 }
 void stops() {
     Studio a;
@@ -154,9 +282,19 @@ void stops() {
 
 int main(int argc,char **argv) {
     QApplication app(argc,argv);
+    QTemporaryDir folder;
+    if (!folder.isValid()) return 1;
+    app.setOrganizationName("Pluto tests");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,folder.path());
+    QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,folder.path());
     try {
+        sharedPalette(folder.path());
+        migratePresets();
         gestures();
+        moveGrip();
         stops();
+        stopBar();
         std::cout<<"Live gradient controls and gestures passed\n";
     } catch (const std::exception &e) {std::cerr<<e.what()<<'\n';return 1;}
 }

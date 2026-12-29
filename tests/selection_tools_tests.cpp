@@ -226,6 +226,11 @@ void layerReferences() {
     f.click({208, 80});
     check(f.weight(144, 80) && !f.weight(208, 80) && !f.weight(100, 80),
           "Visible wand ignored the active layer's local coordinates");
+    check(f.c.canRefineWand() && f.c.beginSelectionEdit(), "Wand did not remember a valid pick");
+    f.c.findChild<QToolButton *>("refineSource")->click();
+    f.key(Qt::Key_Return);
+    check(!f.c.wandOptions.visible && f.weight(208, 80) && f.weight(100, 80) && !f.weight(220, 80),
+          "Source switch did not reuse the original local pick");
     f.c.wandOptions.visible = false;
     f.click({208, 80});
     check(f.weight(144, 80) && f.weight(208, 80) && f.weight(100, 80) && !f.weight(220, 80) &&
@@ -241,6 +246,120 @@ void layerReferences() {
     f.click({220, 80});
     check(primary == Qt::cyan && secondary == lake && f.c.selectionMask() == mask && f.s.version == version,
           "Picker sampled the wrong layer or changed the wand selection");
+}
+
+void contextualControls() {
+    Fixture f;
+    auto &c=f.c;
+    f.islands();
+    const auto clean=f.image();
+    c.show();
+    QApplication::processEvents();
+    c.selectionOptions.shape=Shape::Polygon;
+    for (auto point:QPolygonF{{50,35},{140,35},{140,140},{50,140}}) f.tap(point);
+    auto *close=c.findChild<QToolButton *>("polygonClose");
+    auto *undo=c.findChild<QToolButton *>("polygonUndoPoint");
+    check(close && undo && close->isEnabled(),"Polygon strip not available");
+    auto penOnControl=[&](QWidget *widget,QPoint at) {
+        for (auto type:{QEvent::TabletPress,QEvent::TabletMove,QEvent::TabletRelease}) {
+            const bool up=type==QEvent::TabletRelease;
+            QTabletEvent event(type,&f.pen,at,widget->mapToGlobal(at),up?0:.7,0,0,0,0,0,Qt::NoModifier,
+                type==QEvent::TabletMove?Qt::NoButton:Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+            QApplication::sendEvent(widget,&event);
+        }
+    };
+    penOnControl(undo,undo->rect().center());
+    penOnControl(undo->parentWidget(),{2,2});
+    check(c.polygonCorners()==4,"Toolbar pen added a polygon corner");
+    undo->click();
+    undo->click();
+    check(c.polygonCorners()==2 && !close->isEnabled(),"Close remained active with only two vertices");
+    penOnControl(close,close->rect().center());
+    check(c.polygonCorners()==2,"Disabled control passed a pen tap to the polygon");
+    f.tap({140,140});
+    close->click();
+    check(c.hasSelection() && !c.polygonActive() && f.weight(115,70),"Polygon strip did not close");
+    const auto triangle=c.selectionMask();
+    f.tap({40,30});
+    c.findChild<QToolButton *>("polygonCancel")->click();
+    check(!c.polygonActive() && c.selectionMask()==triangle,"Polygon cancel lost prior selection");
+
+    c.selectionOptions.shape=Shape::Ellipse;
+    c.selectionOptions.feather=4;
+    f.drag({40,30},{160,110});
+    const auto ellipse=c.selectionMask();
+    check(c.canAdjustOutline() && c.beginSelectionEdit(),"Ellipse cannot adjust");
+    c.findChild<QToolButton *>("selectionEqual")->click();
+    f.drag({100,70},{220,70});
+    f.key(Qt::Key_Escape);
+    check(c.selectionMask()==ellipse && f.image()==clean && !c.editingSelection(),
+          "Cancel moved the artwork or lost the original ellipse");
+    QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    check(c.beginSelectionEdit(),"Cancelled ellipse cannot be adjusted again");
+    c.findChild<QToolButton *>("selectionEqual")->click();
+    f.drag({140,110},{170,130});
+    f.drag({100,70},{220,70});
+    f.key(Qt::Key_Return);
+    auto r=c.pixelSelection().outline.boundingRect();
+    check(qAbs(r.width()-110)<.01 && qAbs(r.height()-110)<.01 && !f.weight(100,70) && f.weight(230,70),
+          "Circle lock, corner resize or move failed");
+    QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+    c.selectionOptions.shape=Shape::Rectangle;
+    c.selectionOptions.feather=0;
+    f.drag({40,20},{430,220});
+    c.selectionOptions.shape=Shape::Wand;
+    c.wandOptions={0,true,false};
+    f.tap({170,84},Qt::AltModifier);
+    check(c.beginSelectionEdit(),"Subtract wand cannot refine");
+    auto *tolerance=c.findChild<QSlider *>("refineTolerance");
+    tolerance->setValue(80);
+    tolerance->setValue(0);
+    c.findChild<QToolButton *>("refineContiguous")->click();
+    c.findChild<QToolButton *>("selectionEditApply")->click();
+    check(!f.weight(170,84) && !f.weight(382,84) && f.weight(290,84) && !f.weight(12,84),
+          "Refinement accumulated stale picks or lost its subtract baseline");
+    check(f.image()==clean && f.s.before.empty() && !f.s.dirty(),"Refinement changed artwork or document history");
+    f.s.select({0,1,0});
+    check(!c.canRefineWand(),"A different frame reused a stale wand pick");
+}
+
+void fillRetryAndSampling() {
+    Fixture f;
+    f.islands();
+    f.s.project.doc.background=QColor{};
+    const auto exportBefore=f.image();
+    f.c.previewBackdrop=2;
+    const auto black=f.c.grab().toImage();
+    f.c.previewBackdrop=0;
+    const auto checks=f.c.grab().toImage();
+    check(black!=checks && exportBefore==f.image() && !f.s.dirty(),"View matte changed exported pixels");
+    check(f.s.addRow("Paint"),"New paint row");
+    auto &c=f.c;
+    c.tool=Tool::Picker;
+    c.pickerVisible=false;
+    f.tap({110,80});
+    auto *offer=c.findChild<QPushButton *>("pickerUseVisible");
+    check(offer && !offer->isHidden(),"Empty artwork should offer visible sampling");
+    offer->click();
+    check(c.pickerVisible && c.color==lake && f.s.target.row==0,"Visible sampling changed target");
+    const auto clean=f.image();
+    const auto history=f.s.before.size();
+    c.tool=Tool::Fill;
+    c.color=Qt::red;
+    c.fillOptions.reference=FillOptions::Reference::Row;
+    c.fillOptions.rowId=f.s.project.doc.layers.at(1).id;
+    c.fillOptions.threshold=0;
+    f.tap({110,80});
+    check(c.canRetryFill() && f.image().pixelColor(285,80)==nearLake,"Exact fill seed was lost");
+    const auto original=f.image();
+    auto options=c.fillOptions;
+    options.threshold=60;
+    check(c.previewFillRetry(options) && f.image()==original,"Fill preview changed saved pixels");
+    check(c.cancelFillRetry() && f.image()==original,"Fill retry cancelled the first fill");
+    check(c.previewFillRetry(options) && c.applyFillRetry(),"Apply fill retry");
+    check(f.image().pixelColor(285,80)==Qt::red && f.s.before.size()==history+1,"Retry created an extra undo step");
+    check(c.history(true) && f.image()==clean && !c.canRetryFill(),"Retry did not restore original paint layer");
 }
 
 void pickerGestures() {
@@ -277,6 +396,8 @@ int main(int argc, char **argv) {
         polygonGestures();
         wandGestures();
         layerReferences();
+        contextualControls();
+        fillRetryAndSampling();
         pickerGestures();
         std::cout << "Selection gestures, pen input, wand references, clipping, transforms and color picking passed.\n";
     } catch (const std::exception &e) {

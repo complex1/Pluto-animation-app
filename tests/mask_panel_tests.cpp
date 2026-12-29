@@ -123,6 +123,17 @@ void clipChain() {
     w.select(2);
     w.click("maskClip");
     CHECK(rows[0].stack.clipped && rows[2].stack.clipped && !rows[1].stack.clipped);
+    CHECK(w.button("maskClear")->text()=="Release all (2)");
+    CHECK(w.button("maskClip")->text()=="Detach this layer");
+    CHECK(w.tree->topLevelItem(0)->data(0,Qt::UserRole+3).toInt()==-4);
+    CHECK(w.tree->topLevelItem(2)->data(0,Qt::UserRole+3).toInt()==-4);
+    CHECK(w.tree->topLevelItem(3)->data(0,Qt::UserRole+3).toInt()==4);
+    const auto detachedId=rows[2].id,dependentId=rows[0].id,baseId=rows[3].id;
+    w.click("maskClip");
+    CHECK(rows[0].id==detachedId && !rows[0].stack.clipped && w.s.target.row==0);
+    CHECK(rows[1].id==dependentId && rows[1].stack.clipped && rows[nextPaint(rows,1)].id==baseId);
+    w.undo();
+    CHECK(rows[0].id==dependentId && rows[2].id==detachedId && rows[2].stack.clipped);
     w.select(0);
     w.click("maskInvert");
     CHECK(rows[3].stack.mask==Mask::Invert && w.s.target.row==0);

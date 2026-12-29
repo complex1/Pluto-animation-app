@@ -17,7 +17,7 @@ bool bakeEffects(Session &session,QString &error) {
         return false;
     }
     if (doc.layers.size()>=MaxLayers) {
-        error="Make room for the new pixel layer first. Each scene can have 32 layers.";
+        error="Make room for the new pixel layer first. Each scene can have 128 layers.";
         return false;
     }
     // Isolate the source with its entire dependency graph still available.

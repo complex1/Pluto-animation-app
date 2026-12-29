@@ -1,4 +1,5 @@
 #include "exposure_edit.h"
+#include "puppet_timing.h"
 #include <algorithm>
 #include <utility>
 
@@ -108,7 +109,9 @@ SheetResult editSheet(const Document &doc,SheetRequest req) {
         for (int i=first;i<after;++i) {
             auto &pose=poses[i];
             if (path) {
+                if (point>=path->points.size()) return fail("The path needs one distinct frame per drawing.");
                 pose.begin=path->points.at(point++).frame;
+                while (point<path->points.size() && path->points[point].frame==pose.begin) ++point;
                 pose.end=point<path->points.size()?path->points.at(point).frame:path->last+1;
             } else {
                 if (req.ripple) pose.begin+=shift;
@@ -117,6 +120,7 @@ SheetResult editSheet(const Document &doc,SheetRequest req) {
             if (pose.end>MaxFrames) return fail(overflow);
             shift=pose.end-old.at(i).end;
             changed|=shift!=0 || pose.begin!=old.at(i).begin;
+            if (!relocatePuppetKeys(pose,old.at(i).begin,old.at(i).end)) return fail(overflow);
             include(old.at(i),pose.end);
         }
         if (!changed) return fail({});
@@ -137,6 +141,7 @@ SheetResult editSheet(const Document &doc,SheetRequest req) {
             pose.begin+=shift;
             pose.end+=shift;
             if (pose.end>MaxFrames) return fail(overflow);
+            if (!relocatePuppetKeys(pose,old.at(i).begin,old.at(i).end)) return fail(overflow);
             include(old.at(i),pose.end);
         }
     }
@@ -145,6 +150,7 @@ SheetResult editSheet(const Document &doc,SheetRequest req) {
         copy.id=next.nextId++;
         copy.begin=frame;
         copy.end=frame+(start->end-start->begin);
+        if (!relocatePuppetKeys(copy,start->begin,start->end)) return fail(overflow);
         include(*start,copy.end);
         poses.insert(after,std::move(copy));
     } else if (req.action==A::Delete) {

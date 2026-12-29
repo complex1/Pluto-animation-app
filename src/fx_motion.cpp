@@ -1,4 +1,5 @@
 #include "model.h"
+#include "effect_inspection.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -92,6 +93,15 @@ QPointF restingHeading(const Motion &motion,int frame,QPointF position) {
 }
 }
 
+QPointF pathHeading(const Motion &motion,int f,bool hold) {
+    auto position=[&](int at){return QPointF(motion.value(PositionX,at),motion.value(PositionY,at));};
+    const auto p=position(f);
+    auto delta=position(f+1)-p;
+    if (delta.isNull() && f>0) delta=p-position(f-1);
+    if (delta.isNull() && hold) delta=restingHeading(motion,f,p);
+    return delta;
+}
+
 Motion modifiedMotion(const Motion &motion,const Effects &effects,int f,int fps) {
     Motion pose=motion;
     auto put=[&](int c,double v){pose.tracks[c]={std::clamp(v,channelMin(c),channelMax(c)),{}};};
@@ -111,11 +121,7 @@ Motion modifiedMotion(const Motion &motion,const Effects &effects,int f,int fps)
             const double angle=spinDegrees(fx,f,std::max(1,fps))+n(1);
             put(Rotation,std::remainder(pose.value(Rotation,f)+angle,360.));
         } else if (fx.type==Fx::Orient) {
-            auto position=[&](int at){return QPointF(motion.value(PositionX,at),motion.value(PositionY,at));};
-            const auto p=position(f);
-            auto delta=position(f+1)-p;
-            if (delta.isNull() && f>0) delta=p-position(f-1);
-            if (delta.isNull() && n(1)!=0) delta=restingHeading(motion,f,p);
+            const auto delta=pathHeading(motion,f,n(1)!=0);
             if (!delta.isNull()) put(Rotation,pose.value(Rotation,f)+qRadiansToDegrees(std::atan2(delta.y(),delta.x()))+n(0));
         }
     }

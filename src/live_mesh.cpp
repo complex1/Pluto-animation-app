@@ -1,4 +1,6 @@
+#include "inline_curve.h"
 #include "live_mesh.h"
+#include "pen_value.h"
 #include "ui_theme.h"
 #include "rig.h"
 #include "workspace_icons.h"
@@ -9,7 +11,7 @@
 namespace cel {
 namespace {
 const QColor meshColor(ui::accent),activeColor(ui::playhead),warning(ui::danger),dark(ui::well);
-enum class MeshTool { Move, Insert, Cut, Push };
+enum class MeshTool { Move, Insert, Cut, Push, Box };
 QRect ink(const QImage &texture) {
     QRect result;
     for (int y=0;y<texture.height();++y) {
@@ -60,7 +62,10 @@ bool subdivide(Mesh &m,QPointF p) {
                     auto it=m.offsets.constFind(t[i]);
                     if (it==m.offsets.cend() || w[i]<1.e-9) continue;
                     key.value+=pointAt(*it,f)*w[i];
-                    if (it->contains(f)) key.ease=it->value(f).ease;
+                    if (it->contains(f)) {
+                        key.ease=it->value(f).ease;
+                        key.curve=it->value(f).curve;
+                    }
                 }
                 next.offsets[added].insert(f,key);
             }
@@ -129,7 +134,7 @@ struct Projection {
     }
     int hit(QPointF p) const {
         int nearest=-1;
-        double distance=10.;
+        double distance=12.;
         for (int i=0;i<points.size();++i) {
             const auto d=QLineF(p,points[i]).length();
             if (d<distance) {distance=d;nearest=i;}
@@ -202,6 +207,7 @@ template<typename T> T *field(QHBoxLayout *host,QString name,QString prefix,doub
     control->setKeyboardTracking(false);
     control->setButtonSymbols(QAbstractSpinBox::NoButtons);
     control->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    penValue(control);
     host->addWidget(control,1);
     return control;
 }
@@ -210,9 +216,10 @@ template<typename T> T *field(QHBoxLayout *host,QString name,QString prefix,doub
 struct LiveMesh::Panel {
     LiveMesh &ui;
     Session &s;
+    InlineCurve *inlineCurve=nullptr;
     QComboBox *layers,*scope,*timing;
     QLabel *counts,*message,*coverage,*selection;
-    QPushButton *setup,*animate,*wire,*move,*insert,*cut,*push,*pin,*remove,*removePoint,
+    QPushButton *setup,*animate,*wire,*move,*insert,*cut,*push,*boxSelect,*pin,*clearPins,*remove,*removePoint,
                 *reset,*generate,*key,*keyAll,*clear,*previous,*next,*check;
     QWidget *restPage,*posePage,*common;
     QDoubleSpinBox *x,*y;
@@ -293,7 +300,9 @@ struct LiveMesh::Panel {
             const int start=firstFrame();
             if (t>start) track.insert(start,{{},ease});
         }
-        track.insert(t,{offset,track.value(t,{{},ease}).ease});
+        auto key=track.value(t,{{},ease});
+        key.value=offset;
+        track.insert(t,key);
     }
     void eraseKey(Mesh &m,int i) const {
         auto it=m.offsets.find(i);
@@ -302,16 +311,16 @@ struct LiveMesh::Panel {
         if (it->isEmpty()) m.offsets.erase(it);
     }
     bool allKeyed(const Mesh &m) const {
+        if (selected.isEmpty()) return false;
         const int time=local();
-        for (int i=0;i<m.vertices.size();++i)
-            if ((selected.isEmpty() || selected.contains(i)) && !m.offsets.value(i).contains(time)) return false;
+        for (int i:selected) if (!m.offsets.value(i).contains(time)) return false;
         return true;
     }
     void keyPoints(bool every,bool toggle) {
-        if (!anim) return;
+        if (!anim || (!every && selected.isEmpty())) return;
         edit([&](Mesh &m) {
             const bool erase=toggle && allKeyed(m);
-            for (int i=0;i<m.vertices.size();++i) if (every || selected.isEmpty() || selected.contains(i)) {
+            for (int i=0;i<m.vertices.size();++i) if (every || selected.contains(i)) {
                 if (erase) eraseKey(m,i);
                 else putKey(m,i,pointAt(m.offsets.value(i),local()));
             }
@@ -384,8 +393,13 @@ struct LiveMesh::Panel {
                              .convertToFormat(QImage::Format_ARGB32_Premultiplied));
             if (!content.isEmpty()) bounds=content.adjusted(-4,-4,4,4).intersected(bounds);
         }
-        auto m=gridMesh(bounds,columns->value(),rows->value());
-        if (!validMesh(m)) {warn("Choose a smaller mesh grid.");return;}
+        const int x=columns->value(),y=rows->value();
+        auto m=s.row().mesh ? regenerateMesh(*s.row().mesh,bounds,x,y) :
+                              std::optional<Mesh>{gridMesh(bounds,x,y)};
+        if (!m || !validMesh(*m)) {
+            warn("Cannot keep all keys at this density. Try a smaller grid. The current mesh is unchanged.");
+            return;
+        }
         selected.clear();
         pinned.clear();
         tool=MeshTool::Move;
@@ -393,7 +407,7 @@ struct LiveMesh::Panel {
         const auto cell=std::max(double(bounds.width())/columns->value(),double(bounds.height())/rows->value());
         radius->setValue(std::clamp(qRound(cell*1.8),5,4096));
         spacing->setValue(std::clamp(qRound(cell*.7),5,120));
-        accept(std::move(m));
+        accept(std::move(*m));
     }
     void checkCoverage() {
         if (!begin() || !s.row().mesh) return;
@@ -489,6 +503,29 @@ struct LiveMesh::Panel {
         auto &d=*drag;
         const auto &m=*s.row().mesh;
         const auto &map=d.initial;
+        if (tool==MeshTool::Box) {
+            // Work in screen coordinates so bone poses, rotation and mirrored
+            // views all select the points actually visible under the pen.
+            d.last=pt;
+            const auto box=QRectF(d.start,pt).normalized();
+            selected.clear();
+            if (QLineF(d.start,pt).length()<=5.) {
+                // A tap toggles just the nearest posed vertex. Empty space
+                // clears the picks without changing pins, keys or geometry.
+                const int i=map.hit(d.start);
+                if (i>=0) {
+                    selected=d.selected;
+                    if (!selected.remove(i)) selected.insert(i);
+                }
+            } else {
+                for (int i=0;i<map.points.size();++i)
+                    if (box.contains(map.points.at(i))) selected.insert(i);
+            }
+            if (final) drag.reset();
+            sync();
+            redraw();
+            return;
+        }
         if (tool==MeshTool::Insert || tool==MeshTool::Cut) {
             const double scale=std::hypot(map.layer.m11(),map.layer.m12());
             const double step=tool==MeshTool::Insert ? std::max(1.,scale*spacing->value()) : 3.;
@@ -585,6 +622,15 @@ struct LiveMesh::Panel {
                                         at+QPointF(0,r+1),at-QPointF(r+1,0)});
             } else p.drawEllipse(at,r,r);
         }
+        if (tool==MeshTool::Box && drag) {
+            const auto box=QRectF(drag->start,drag->last).normalized();
+            p.setBrush(ui::alpha(activeColor,30));
+            p.setPen(QPen(dark,2.5));
+            p.drawRect(box);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(activeColor,1.5,Qt::DashLine));
+            p.drawRect(box);
+        }
         if (tool==MeshTool::Push && drag) {
             auto brush=map.layer;
             const auto center=brush.inverted().map(drag->start);
@@ -602,7 +648,7 @@ struct LiveMesh::Panel {
         cancel();
         anim=pose;
         tool=t;
-        if (tool!=MeshTool::Move) selected.clear();
+        if (tool!=MeshTool::Move && tool!=MeshTool::Box) selected.clear();
         wire->setChecked(true);
         sync();
         redraw();
@@ -656,6 +702,7 @@ struct LiveMesh::Panel {
         else if (!s.atSource()) issue=frameEditWarning(doc(),s.target.row,s.target.frame);
         else if (!enabled) issue="Unlock this layer and its parents to edit.";
         else if (drag) issue=drag->warning;
+        else if (tool==MeshTool::Box) issue="Tap points or drag a box. Tap empty space to clear.";
         message->setText(issue);
         message->setVisible(!issue.isEmpty());
         common->setVisible(m);
@@ -681,13 +728,18 @@ struct LiveMesh::Panel {
         insert->setChecked(tool==MeshTool::Insert);
         cut->setChecked(tool==MeshTool::Cut);
         push->setChecked(tool==MeshTool::Push);
+        boxSelect->setText(tool==MeshTool::Box?"Done":"Select");
+        boxSelect->setChecked(tool==MeshTool::Box);
         insert->setVisible(!anim);
         cut->setVisible(!anim);
         push->setVisible(anim);
         pin->setVisible(anim);
         const bool any=!selected.isEmpty();
-        pin->setEnabled(any || !pinned.isEmpty());
+        pin->setEnabled(any && !drag);
         pin->setChecked(any && pinned.contains(selected));
+        pin->setText(pin->isChecked()?"Unpin":"Pin");
+        clearPins->setVisible(anim);
+        clearPins->setEnabled(!pinned.isEmpty() && !drag);
         removePoint->setVisible(!anim);
         removePoint->setEnabled(any);
         spacing->setVisible(!anim && tool==MeshTool::Insert);
@@ -704,14 +756,20 @@ struct LiveMesh::Panel {
         const auto keys=frames();
         previous->setEnabled(!keys.isEmpty() && keys.first()<s.target.frame);
         next->setEnabled(!keys.isEmpty() && keys.last()>s.target.frame);
-        if (keys.contains(local())) {
+        inlineCurve->hide();
+        if (any && keys.contains(local())) {
             for (auto i=m->offsets.cbegin();i!=m->offsets.cend();++i)
-                if ((selected.isEmpty() || selected.contains(i.key())) && i->contains(local())) {
+                if (selected.contains(i.key()) && i->contains(local())) {
                     ease=i->value(local()).ease;
+                    inlineCurve->showKey(ease,i->value(local()).curve);
                     break;
                 }
         }
-        key->setIcon(workspaceIcon(allKeyed(*m)?Glyph::Keyed:keys.isEmpty()?Glyph::Key:Glyph::KeyBetween,meshColor));
+        const bool keyed=allKeyed(*m);
+        key->setIcon(workspaceIcon(keyed?Glyph::Keyed:!any || keys.isEmpty()?Glyph::Key:Glyph::KeyBetween,meshColor));
+        key->setText(keyed ? "Remove keys" : "Key selected");
+        key->setEnabled(any && !drag);
+        timing->setEnabled(any && !drag);
         clear->setEnabled(any && keys.contains(local()));
         reset->setEnabled(any);
         timing->setCurrentIndex(int(ease));
@@ -780,24 +838,35 @@ struct LiveMesh::Panel {
         insert=button(modes,"Insert","Add",Glyph::Plus,"Split faces with a click or a continuous stroke",true);
         cut=button(modes,"Cut","Cut",Glyph::Eraser,"Cut triangles, including the artwork they contain",true);
         push=button(modes,"Push","Push",Glyph::Liquify,"Drag to pose nearby vertices",true);
-        pin=button(modes,"Pin",{},Glyph::Lock,
-            "Protect the selection from Push while editing. With no selection, clear all pins.",true);
+        boxSelect=button(modes,"Box","Select",Glyph::Frame,"Tap to toggle vertices or drag a box. Switch to Move to pose.",true);
+        boxSelect->setIcon({});
+        connect(boxSelect,&QPushButton::clicked,&ui,[this]{setMode(anim,tool==MeshTool::Box?MeshTool::Move:MeshTool::Box);});
         connect(move,&QPushButton::clicked,&ui,[this]{setMode(anim);});
         connect(insert,&QPushButton::clicked,&ui,[this]{setMode(false,MeshTool::Insert);});
         connect(cut,&QPushButton::clicked,&ui,[this]{setMode(false,MeshTool::Cut);});
         connect(push,&QPushButton::clicked,&ui,[this]{setMode(true,MeshTool::Push);});
-        connect(pin,&QPushButton::clicked,&ui,[this]{
-            if (selected.isEmpty()) pinned.clear();
-            else if (pinned.contains(selected)) pinned.subtract(selected);
-            else pinned.unite(selected);
-            sync();redraw();
-        });
         auto *sel=line(tools);
         selection=caption(sel);
+        selection->setObjectName("meshSelection");
         auto *all=button(sel,"SelectAll",{},Glyph::Frame,"Select all vertices");
         removePoint=button(sel,"Delete",{},Glyph::Trash,"Remove selected points and adjacent triangles");
         connect(all,&QPushButton::clicked,&ui,[this]{selectAll();});
         connect(removePoint,&QPushButton::clicked,&ui,[this]{removeSelected();});
+        auto *protection=line(tools);
+        pin=button(protection,"Pin","Pin",Glyph::Lock,"Protect selected vertices from Push",true);
+        clearPins=button(protection,"ClearPins","Clear all pins",Glyph::Unlock,"Clear all Push protection on this mesh");
+        protection->setStretch(0,2);
+        protection->setStretch(1,3);
+        connect(pin,&QPushButton::clicked,&ui,[this]{
+            if (selected.isEmpty() || drag || !editable()) return;
+            if (pinned.contains(selected)) pinned.subtract(selected);
+            else pinned.unite(selected);
+            sync();redraw();
+        });
+        connect(clearPins,&QPushButton::clicked,&ui,[this]{
+            if (drag || !editable()) return;
+            pinned.clear();sync();redraw();
+        });
         auto *coords=line(tools);
         x=field<QDoubleSpinBox>(coords,"X","X   ",-HandleLimit,HandleLimit,0);
         y=field<QDoubleSpinBox>(coords,"Y","Y   ",-HandleLimit,HandleLimit,0);
@@ -820,7 +889,7 @@ struct LiveMesh::Panel {
         auto *grid=line(rest);
         columns=field<QSpinBox>(grid,"Columns","Cols   ",1,63,8);
         rows=field<QSpinBox>(grid,"Rows","Rows   ",1,63,6);
-        generate=button(rest,"Generate","Create mesh",Glyph::Grid,"Build a new grid, replacing existing vertices and keys");
+        generate=button(rest,"Generate","Create mesh",Glyph::Grid,"Rebuild the grid and keep keyed vertices and their animation");
         connect(generate,&QPushButton::clicked,&ui,[this]{generateGrid();});
         check=button(rest,"Check","Check coverage",Glyph::Eye,"Measure coverage on this source frame. Missing pixels appear in red.");
         connect(check,&QPushButton::clicked,&ui,[this]{checkCoverage();});
@@ -832,24 +901,36 @@ struct LiveMesh::Panel {
         caption(pose,"POINT KEYS");
         auto *nav=line(pose);
         previous=button(nav,"Previous",{},Glyph::Previous,"Previous point key");
-        key=button(nav,"Key",{},Glyph::Key,"Toggle selected keys or all keys if nothing is selected");
         timing=choice(nav,"Ease","Outgoing easing for point keys");
-        for (int i=0;i<int(Ease::Custom);++i) timing->addItem(easeName(Ease(i)));
+        for (int i=0;i<int(Ease::Count);++i) timing->addItem(easeName(Ease(i)));
         next=button(nav,"Next",{},Glyph::Next,"Next point key");
         connect(previous,&QPushButton::clicked,&ui,[this]{jump(-1);});
         connect(next,&QPushButton::clicked,&ui,[this]{jump(1);});
-        connect(key,&QPushButton::clicked,&ui,[this]{keyPoints(false,true);});
         connect(timing,&QComboBox::activated,&ui,[this](int index) {
-            if (updating || index<0 || index>=int(Ease::Custom)) return;
+            if (updating || selected.isEmpty() || index<0 || index>=int(Ease::Count)) return;
             ease=Ease(index);
             edit([&](Mesh &m) {
                 for (auto i=m.offsets.begin();i!=m.offsets.end();++i)
-                    if ((selected.isEmpty() || selected.contains(i.key())) && i->contains(local()))
+                    if (selected.contains(i.key()) && i->contains(local()))
                         (*i)[local()].ease=ease;
             });
         });
+        inlineCurve=new InlineCurve(pose,"meshInlineCurve");
+        inlineCurve->changed=[this](EaseCurve c) {
+            if (updating || !anim) return;
+            edit([&](Mesh &m){
+                for (auto i=m.offsets.begin();i!=m.offsets.end();++i)
+                    if (selected.contains(i.key()) && i->contains(local()))
+                        (*i)[local()].curve=c;
+            });
+        };
+        auto *keys=line(pose);
+        key=button(keys,"Key","Key selected",Glyph::Key,"Toggle keys for selected vertices at the playhead");
+        keyAll=button(keys,"KeyAll","Key all",Glyph::KeyAll,"Key all vertices at the playhead");
+        keys->setStretch(0,3);
+        keys->setStretch(1,2);
+        connect(key,&QPushButton::clicked,&ui,[this]{keyPoints(false,true);});
         auto *actions=line(pose);
-        keyAll=button(actions,"KeyAll","Key all",Glyph::KeyAll,"Key all vertices at the playhead");
         reset=button(actions,"Reset","Reset",Glyph::Reset,"Key zero offsets on the selected vertices");
         clear=button(actions,"Clear",{},Glyph::Trash,"Delete this frame’s selected point keys");
         connect(keyAll,&QPushButton::clicked,&ui,[this]{keyPoints(true,false);});

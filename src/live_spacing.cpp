@@ -1,5 +1,8 @@
+#include "pen_value.h"
+#include "slider_style.h"
 #include "live_spacing.h"
 #include "ui_theme.h"
+#include "inline_curve.h"
 #include "spacing_paint.h"
 #include "workspace_icons.h"
 #include <QtWidgets>
@@ -9,9 +12,18 @@
 namespace cel {
 namespace {
 const QColor tints[]={QColor("#55e3d0"),QColor("#ff98bc"),QColor("#86baff"),QColor("#ffd17b"),QColor("#f3f3ff")};
-constexpr int manual=4;
-int heldUntil(const SpacingPath &p,int i) {
-    return i+1<p.points.size()?p.points.at(i+1).frame-1:p.last;
+constexpr int manual=int(SpacingEase::Manual),custom=int(SpacingEase::Custom);
+const QStringList options{"Linear","Ease In","Ease Out","Ease In Out","Manual","Custom"};
+// Changing the curve preserves poses, frame assignments and holds. Only the
+// explicit reset command and changing the drawing interval replace the marks.
+void redistribute(SpacingPath &p) {
+    if (p.ease==SpacingEase::Manual || p.points.isEmpty()) return;
+    const auto layout=spaceEvenly(0,int(p.points.size())-1,1,p.ease,p.curve);
+    if (layout.size()!=p.points.size()) return;
+    for (int i=0;i<p.points.size();++i) {
+        p.points[i].distance=layout[i].distance;
+        p.points[i].offset={};
+    }
 }
 }
 
@@ -65,6 +77,8 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
     };
     auto spin=[](QBoxLayout *r,QString name,QString help) {
         auto *box=new QSpinBox;
+        box->setProperty("penRate",.125);
+        penValue(box);
         box->setObjectName("spacing"+name);
         box->setRange(1,MaxFrames);
         box->setAlignment(Qt::AlignCenter);
@@ -97,20 +111,7 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
         if (!path() || guide().locked) return;
         change([this](auto &g){g.paths.removeAt(index);});
     });
-    auto *tools=row(column);
-    const Glyph glyphs[]={Glyph::Pen,Glyph::SpacingLine,Glyph::Spacing,Glyph::Move};
-    const QString names[]={"Freehand","Line","Points","Move"};
-    const QString tips[]={"Draw a freehand path","Draw a straight path",
-        "Add or drag a timing point. Option/Alt frees it from the line.","Move the entire path"};
-    for (int i=0;i<4;++i) {
-        modes[i]=tool(tools,names[i],glyphs[i],tips[i],[this,i]{
-            if (i<2 && !creating) newPath();
-            setMode(Mode(i));
-        });
-        modes[i]->setCheckable(true);
-        modes[i]->setFixedSize(36,30);
-    }
-    tools->addStretch();
+    auto *tools=pathBar;
     labels=new QPushButton("123");
     labels->setFixedSize(40,28);labels->setObjectName("spacingLabels");labels->setCheckable(true);
     labels->setToolTip("Frame numbers and hold ranges");labels->setAccessibleName(labels->toolTip());
@@ -127,15 +128,17 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
         colors[i]=swatch;
         connect(swatch,&QPushButton::clicked,this,[this,i]{change([=](auto &g){g.color=tints[i];});});
     }
-    opacity=new QSlider(Qt::Horizontal);
+    text(appearance,"Opacity");
+    opacity=makePropertySlider();
     opacity->setRange(0,100);opacity->setObjectName("spacingOpacity");
     opacity->setAccessibleName("Timing guide opacity");opacity->setToolTip(opacity->accessibleName());
     appearance->addWidget(opacity,1);
-    alpha=text(appearance,"85%");alpha->setFixedWidth(36);alpha->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
+    auto *alpha=percentageReadout(opacity);
+    penValue(alpha);
+    appearance->addWidget(alpha);
     connect(opacity,&QSlider::sliderPressed,this,[this]{startDrag(Drag::Opacity);});
     connect(opacity,&QSlider::valueChanged,this,[this](int value){
         if (busy) return;
-        alpha->setText(QString::number(value)+"%");
         if (drag==Drag::Opacity) {
             draft.opacity=value;
             if (repaintCanvas) repaintCanvas();
@@ -165,15 +168,49 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
     step->setMaximumWidth(64);
     ease=new QComboBox;
     ease->setObjectName("spacingEase");ease->setAccessibleName("Point distribution");
-    ease->addItems({"Even","Slow start","Slow end","Ease both","Manual"});
+    ease->addItems(options);
     distribution->addWidget(ease,2);
     regenerate=tool(distribution,"Space",Glyph::Reset,"Replace points using this step and spacing",[this]{
         if (!path() || guide().locked || ease->currentIndex()==manual) return;
         auto g=guide();
-        if (generate(g.paths[index])) write(std::move(g));
+        if (generate(g.paths[index])) {clearPoints();write(std::move(g));}
     });
-    connect(ease,&QComboBox::currentIndexChanged,this,[this]{if (!busy) refresh();});
-    connect(step,&QSpinBox::valueChanged,this,[this]{if (!busy) refresh();});
+    connect(ease,&QComboBox::currentIndexChanged,this,[this](int i){if (!busy) distribute(i);});
+    connect(step,&QSpinBox::valueChanged,this,[this]{
+        if (busy) return;
+        if (!path() || ease->currentIndex()==manual) {refresh();return;}
+        if (prepare) prepare();
+        auto g=guide();
+        const auto old=g.paths.at(index);
+        if (!generate(g.paths[index])) {refresh();return;}
+        if (!old.points.isEmpty() && g.paths.at(index).points!=old.points) {
+            const auto rev=s.version;
+            const int target=index;
+            QMenu menu;
+            menu.setObjectName("stepPreview");
+            menu.addSection(QString("%1 marks → %2 · Manual positions will reset")
+                            .arg(old.points.size()).arg(g.paths.at(index).points.size()));
+            auto *replace=menu.addAction("Replace marks");
+            menu.setDefaultAction(menu.addAction("Cancel"));
+            if (menu.exec(step->mapToGlobal(QPoint(0,step->height())))!=replace ||
+                s.version!=rev || index!=target || !path() || *path()!=old) {refresh();return;}
+        }
+        clearPoints();write(std::move(g));
+    });
+    graph=new CurveGraph;
+    graph->setObjectName("spacingCurve");
+    graph->setAccessibleName("Spacing curve");
+    graph->adjust=[this](EaseCurve curve,bool final){
+        if (!path() || guide().locked) return;
+        if (drag==Drag::None) startDrag(Drag::Curve);
+        if (drag!=Drag::Curve) return;
+        auto &p=draft.paths[index];
+        p.curve=curve;
+        redistribute(p);
+        if (final) finishDrag();
+        else if (repaintCanvas) repaintCanvas();
+    };
+    range->addWidget(graph);
     auto *details=section(markPane);
     auto *pointBar=row(details);
     text(pointBar,"POINT",true);pointBar->addStretch();
@@ -204,13 +241,17 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
         types->addWidget(kinds[i],1);
         connect(kinds[i],&QPushButton::clicked,this,[this,i]{
             if (mark>=0 && path() && !guide().locked)
-                change([=,this](auto &g){g.paths[index].points[mark].kind=SpacingKind(i);});
+                change([=,this](auto &g){
+                    auto &points=g.paths[index].points;
+                    if (selected.isEmpty()) points[mark].kind=SpacingKind(i);
+                    else for (int j:selected) points[j].kind=SpacingKind(i);
+                });
         });
     }
     create=new QPushButton("Create timed drawings");
     create->setObjectName("spacingCreate");
     create->setIcon(workspaceIcon(Glyph::Drawing));
-    create->setToolTip("Add a new drawing layer with a blank exposure for each point and its hold. Existing artwork stays in place.");
+    create->setToolTip("Add a new drawing layer with one blank exposure per distinct frame and its hold. Existing artwork stays in place.");
     create->setFixedHeight(30);
     create->setStyleSheet(ui::style("QPushButton{background:@selected;border:1px solid @edge;"
                           "color:@onSelected;font-weight:600;border-radius:6px;}"
@@ -225,14 +266,151 @@ LiveSpacing::LiveSpacing(Session &session) : s(session) {
     newPath();
 }
 
+void LiveSpacing::attach(QWidget *canvas) {
+    bar=new QWidget(canvas);
+    bar->setObjectName("spacingBar");
+    bar->setAttribute(Qt::WA_StyledBackground);
+    bar->hide();
+    bar->setStyleSheet(ui::style(R"(
+        QWidget#spacingBar {background:@panel;border:1px solid @line;border-radius:9px;}
+        QComboBox,QSpinBox {background:@well;color:@text;border-radius:4px;border:1px solid @line;padding:2px;}
+    )"));
+    auto *row=new QHBoxLayout(bar);
+    row->setContentsMargins(5,4,5,4);
+    row->setSpacing(3);
+    auto button=[&](QString id,Glyph icon,QString tip,auto fn) {
+        auto *b=new QPushButton;
+        b->setObjectName("spacing"+id);
+        iconButton(b,icon,tip,29);
+        row->addWidget(b);
+        connect(b,&QPushButton::clicked,this,fn);
+        return b;
+    };
+    drawButton=button("Draw",Glyph::Pen,"Draw a new path",[this]{if (!creating) newPath();else refresh();});
+    editButton=button("Edit",Glyph::Edit,"Move points or drag a box around them",[this]{
+        selectPath(std::clamp(index,0,std::max(0,int(guide().paths.size())-1)));
+    });
+    for (auto *button:{drawButton,editButton}) {
+        button->setCheckable(true);
+        button->setText(button==drawButton?"Draw":"Edit");
+        button->setFixedWidth(68);
+    }
+    lineButton=button("Line",Glyph::SpacingLine,"Straight line",[this](bool on){straight=on;});
+    lineButton->setCheckable(true);
+    quickEase=new QComboBox;
+    quickEase->setObjectName("spacingQuickEase");
+    quickEase->setAccessibleName("Point distribution");
+    quickEase->addItems(options);
+    quickEase->setFixedSize(110,28);
+    row->addWidget(quickEase);
+    connect(quickEase,&QComboBox::activated,ease,&QComboBox::setCurrentIndex);
+    barFrame=new QSpinBox;
+    barFrame->setProperty("penRate",.125);
+    penValue(barFrame);
+    barFrame->setObjectName("spacingGroupFrame");
+    barFrame->setRange(1,MaxFrames);
+    barFrame->setFixedSize(86,28);
+    barFrame->setPrefix("F ");
+    barFrame->setKeyboardTracking(false);
+    barFrame->setToolTip("Assign the selected points to one frame");
+    barFrame->setAccessibleName(barFrame->toolTip());
+    row->addWidget(barFrame);
+    connect(barFrame,&QSpinBox::valueChanged,this,[this](int f){if (!busy) setFrame(f-1);});
+    assign=button("Assign",Glyph::KeyAll,"Put selected points on the playhead frame",[this]{setFrame(s.target.frame);});
+    deletePoints=button("DeletePoints",Glyph::Trash,"Remove selected points",[this]{removeMark();});
+    overflow=button("More",Glyph::More,"More spacing actions",[this]{
+        QMenu menu;
+        menu.setObjectName("spacingOverflow");
+        for (int i=0;i<options.size();++i) {
+            auto *a=menu.addAction(options[i],this,[this,i]{ease->setCurrentIndex(i);});
+            a->setCheckable(true);a->setChecked(i==ease->currentIndex());
+        }
+        if (!selected.isEmpty()) {
+            menu.addSeparator();
+            menu.addAction("Set to playhead frame",this,[this]{setFrame(s.target.frame);});
+            menu.addAction("Remove selected points",this,[this]{removeMark();});
+        }
+        menu.exec(overflow->mapToGlobal(QPoint(0,0)));
+    });
+    canvas->installEventFilter(this);
+    sync();
+}
+
+bool LiveSpacing::eventFilter(QObject *object,QEvent *event) {
+    if (bar && object==bar->parentWidget() && event->type()==QEvent::Resize) layoutBar();
+    return CanvasInspector::eventFilter(object,event);
+}
+
+void LiveSpacing::showBar(bool visible) {
+    if (!bar || visible==!bar->isHidden()) return;
+    bar->setVisible(visible);
+    if (visible) {layoutBar();bar->raise();}
+}
+
+void LiveSpacing::layoutBar() {
+    if (!bar) return;
+    const auto *canvas=bar->parentWidget();
+    const int width=canvas->width();
+    const bool editing=mode==Mode::Edit;
+    const bool picked=editing && !selected.isEmpty();
+    drawButton->setChecked(!editing);
+    editButton->setChecked(editing);
+    drawButton->setEnabled(guide().paths.size()<MaxSpacingPaths);
+    editButton->setEnabled(!guide().paths.isEmpty());
+    lineButton->setVisible(!editing);
+    lineButton->setChecked(straight);
+    const bool full=width>=(picked?438:315);
+    quickEase->setVisible(full);
+    overflow->setVisible(!full);
+    for(auto *b:{drawButton,editButton}) {
+        b->setText(width>=350?(b==drawButton?"Draw":"Edit"):"");
+        b->setFixedWidth(width>=350?68:30);
+    }
+    quickEase->setCurrentIndex(ease->currentIndex());
+    assign->setVisible(picked && selected.size()>1 && width>=205);
+    deletePoints->setVisible(picked && width>=328);
+    barFrame->setVisible(picked && width>=285);
+    if (picked) {
+        const QSignalBlocker block(barFrame);
+        barFrame->setValue(when->value());
+    }
+    bar->setEnabled(!guide().locked && guide().visible && guide().opacity);
+    bar->adjustSize();
+    bar->move(std::max(0,(width-bar->width())/2),std::max(0,canvas->height()-bar->height()-12));
+}
+
+void LiveSpacing::distribute(int choice) {
+    if (!path() || guide().locked) {refresh();return;}
+    auto g=guide();
+    auto &p=g.paths[index];
+    p.ease=SpacingEase(choice);
+    if (p.points.isEmpty() && choice!=manual) {
+        if (!generate(p)) {refresh();return;}
+    } else redistribute(p);
+    write(std::move(g));
+}
+
 const SpacingPath *LiveSpacing::path() const {
     return !creating && index>=0 && index<guide().paths.size() ? &guide().paths[index] : nullptr;
 }
 
+void LiveSpacing::clearPoints() {
+    selected.clear();
+    selectedFrame=-1;
+    mark=-1;
+}
+
+void LiveSpacing::selectPoints(QSet<int> points,int primary) {
+    selected=std::move(points);
+    mark=primary;
+    selectedFrame=s.target.frame;
+}
+
 void LiveSpacing::newPath() {
+    clearPoints();
     creating=true;
-    mode=Mode::Freehand;
-    index=-1;
+    mode=Mode::Draw;
+    straight=false;
     busy=true;
     first->setValue(s.target.frame+1);
     last->setValue(std::min(MaxFrames,s.target.frame+s.project.doc.fps));
@@ -245,26 +423,23 @@ void LiveSpacing::open(int i,int point) {
     const bool switched=scene!=s.project.doc.activeScene;
     scene=s.project.doc.activeScene;
     if (guide().paths.isEmpty()) {newPath();return;}
-    selectPath(i<0 ? (switched?0:std::max(0,index)) : i);
+    selectPath(std::clamp(i<0 ? (switched?0:index) : i,0,int(guide().paths.size())-1));
     if (path() && point>=0) choose(point);
 }
 
 void LiveSpacing::selectPath(int i) {
     if (i<0 || i>=guide().paths.size()) return;
+    clearPoints();
     creating=false;
     index=i;
-    mode=Mode::Points;
+    mode=Mode::Edit;
     refresh();
 }
 
 void LiveSpacing::choose(int point) {
     if (!path() || point<0 || point>=path()->points.size()) return;
     if (seek) seek(path()->points.at(point).frame);
-    refresh();
-}
-
-void LiveSpacing::setMode(Mode nextMode) {
-    mode=nextMode;
+    selectPoints({point},point);
     refresh();
 }
 
@@ -283,7 +458,8 @@ void LiveSpacing::sync() {
         scene=s.project.doc.activeScene;
         index=g.paths.isEmpty()?-1:0;
         creating=g.paths.isEmpty();
-        mode=creating?Mode::Freehand:Mode::Points;
+        mode=creating?Mode::Draw:Mode::Edit;
+        clearPoints();
         busy=true;
         first->setValue(s.target.frame+1);
         last->setValue(std::min(MaxFrames,s.target.frame+s.project.doc.fps));
@@ -297,7 +473,6 @@ void LiveSpacing::sync() {
     visibility->setIcon(workspaceIcon(g.visible?Glyph::Eye:Glyph::EyeOff));
     lock->setIcon(workspaceIcon(g.locked?Glyph::Lock:Glyph::Unlock));
     labels->setChecked(g.labels);
-    alpha->setText(QString::number(g.opacity)+"%");
     opacity->setValue(g.opacity);
     for (int i=0;i<5;++i) colors[i]->setChecked(g.color==tints[i]);
     if (paths->count()!=g.paths.size()+int(creating) ||
@@ -311,19 +486,24 @@ void LiveSpacing::sync() {
     erasePath->setEnabled(p && editable);
     addPath->setEnabled(editable && g.paths.size()<MaxSpacingPaths);
     create->setEnabled(p && !p->points.isEmpty());
-    for (int i=0;i<4;++i) {
-        modes[i]->setChecked(i==int(mode));
-        modes[i]->setEnabled(editable && (i<2?g.paths.size()<MaxSpacingPaths:bool(p)));
-    }
     rangePane->setEnabled(editable);
-    if (p) {first->setValue(p->first+1);last->setValue(p->last+1);}
+    if (p) {
+        first->setValue(p->first+1);last->setValue(p->last+1);
+        step->setValue(p->step);
+        ease->setCurrentIndex(int(p->ease));
+        graph->sync(p->curve,std::clamp(double(s.target.frame-p->first)/std::max(1,p->last-p->first),0.,1.));
+    }
+    graph->setVisible(ease->currentIndex()==custom);
     const int span=last->value()-first->value()+1;
     const bool automatic=ease->currentIndex()!=manual;
     step->setEnabled(automatic);
     regenerate->setEnabled(p && automatic);
     counter->setText(QString("%1 pts · %2 s").arg(p?p->points.size():automatic?1+(span-1)/step->value():0)
                      .arg(double(span)/s.project.doc.fps,0,'f',2));
-    mark=(!p?-1:spacingIndexAt(*p,s.target.frame));
+    if (!p || (selected.size()<2 && selectedFrame!=s.target.frame) ||
+        std::any_of(selected.cbegin(),selected.cend(),[&](int i){return i<0 || i>=p->points.size();}))
+        clearPoints();
+    if (selected.isEmpty()) mark=(!p?-1:spacingIndexAt(*p,s.target.frame));
     markPane->setVisible(bool(p));
     if (p) {
         const bool active=mark>=0;
@@ -335,9 +515,9 @@ void LiveSpacing::sync() {
         when->setEnabled(active && editable);hold->setEnabled(active && editable);
         if (active) {
             const auto &pt=p->points.at(mark);
-            when->setRange(mark?p->points[mark-1].frame+2:p->first+1,heldUntil(*p,mark)+1);
+            when->setRange(1,MaxFrames);
             when->setValue(pt.frame+1);
-            const int count=heldUntil(*p,mark)-pt.frame+1;
+            const int count=spacingHoldEnd(*p,mark)-pt.frame+1;
             hold->setRange(1,MaxFrames-p->last-1+count);
             hold->setValue(count);
         } else {when->setRange(1,MaxFrames);when->setValue(s.target.frame+1);hold->setValue(1);}
@@ -346,11 +526,12 @@ void LiveSpacing::sync() {
             kinds[i]->setChecked(active && int(p->points[mark].kind)==i);
         }
     }
+    layoutBar();
     hint->setText(g.locked?"Unlock the layer to edit points.":
         !g.visible || !g.opacity?"Show the layer and raise its opacity to edit.":
-        creating? (automatic?"Drag a path on the canvas. Points follow the selected step.":"Draw a path, then tap to place points at the playhead.") :
-        mode==Mode::Move?"Drag to move the entire path.":
-        "Tap to place. Drag to slide. Option/Alt-drag to move freely.");
+        creating?"Draw a path. Hold Shift for a straight line.":
+        selected.size()>1?QString("%1 points · Choose a frame or use the diamond to share the playhead frame.").arg(selected.size()):
+        "Drag points or the path. Drag a box to select. Tap the line to add a point.");
 }
 
 bool LiveSpacing::write(SpacingGuide g) {
@@ -371,8 +552,11 @@ void LiveSpacing::change(std::function<void(SpacingGuide &)> fn) {
 }
 
 bool LiveSpacing::generate(SpacingPath &p) {
-    if (ease->currentIndex()==manual) return true;
-    auto points=spaceEvenly(p.first,p.last,step->value(),SpacingEase(ease->currentIndex()));
+    p.step=step->value();
+    p.ease=SpacingEase(ease->currentIndex());
+    p.curve=graph->curve;
+    if (p.ease==SpacingEase::Manual) return true;
+    auto points=spaceEvenly(p.first,p.last,p.step,p.ease,p.curve);
     if (points.isEmpty()) {
         if (notice) notice("Increase the step or shorten the range. A path can have 4,096 points.");
         return false;
@@ -388,66 +572,101 @@ void LiveSpacing::setRange(bool fromStart) {
     if (!path()) {refresh();return;}
     if (guide().locked) return;
     const int begin=first->value()-1,end=last->value()-1;
-    if (end-begin+1<path()->points.size()) {
-        if (notice) notice("Use a wider range or remove points before shortening this path.");
+    int count=0,previous=-1;
+    for (const auto &point:path()->points) {
+        if (point.frame!=previous) ++count;
+        previous=point.frame;
+    }
+    if (end-begin+1<count) {
+        if (notice) notice("Allow one frame per pose or group points before shortening the path.");
         refresh();return;
     }
     change([=,this](auto &g) {
         auto &p=g.paths[index];
         const double rate=double(end-begin)/std::max(1,p.last-p.first);
-        int low=begin;
-        for (int i=0;i<p.points.size();++i) {
-            auto &pt=p.points[i];
-            pt.frame=std::clamp(begin+qRound((pt.frame-p.first)*rate),low,end-int(p.points.size())+i+1);
-            low=pt.frame+1;
+        int low=begin,prior=-1,remaining=count;
+        for (auto &pt:p.points) {
+            if (pt.frame!=prior) {
+                prior=pt.frame;
+                low=std::clamp(begin+qRound((prior-p.first)*rate),low,end-(--remaining))+1;
+            }
+            pt.frame=low-1;
         }
         p.first=begin;p.last=end;
     });
 }
 
 void LiveSpacing::setFrame(int frame) {
-    if (!path() || mark<0 || guide().locked) return;
-    change([=,this](auto &g){g.paths[index].points[mark].frame=frame;});
-    if (seek) seek(frame);
+    if (!path() || mark<0 || guide().locked || frame<0 || frame>=MaxFrames) return;
+    const QSet<int> indices=selected.isEmpty()?QSet<int>{mark}:selected;
+    auto g=guide();
+    auto &p=g.paths[index];
+    QVector<SpacingPoint> moved;
+    for (int i=0;i<p.points.size();++i)
+        if (indices.contains(i)) {
+            moved.append(p.points[i]);
+            moved.last().frame=frame;
+        }
+    for (int i=int(p.points.size())-1;i>=0;--i) if (indices.contains(i)) p.points.removeAt(i);
+    const int at=int(std::upper_bound(p.points.cbegin(),p.points.cend(),frame,
+        [](int f,const SpacingPoint &point){return f<point.frame;})-p.points.cbegin());
+    auto rest=p.points.mid(at);
+    p.points.resize(at);
+    p.points+=moved;
+    p.points+=rest;
+    p.first=std::min(p.first,frame);
+    p.last=std::max(p.last,frame);
+    clearPoints();
+    if (write(std::move(g))) {
+        if (seek) seek(frame);
+        QSet<int> result;
+        for (int i=0;i<moved.size();++i) result.insert(at+i);
+        selectPoints(result,at);
+        refresh();
+    }
 }
 
 void LiveSpacing::setHold(int count) {
     if (!path() || mark<0 || guide().locked) return;
     const int frame=path()->points.at(mark).frame;
-    const int delta=frame+count-1-heldUntil(*path(),mark);
+    const int delta=frame+count-1-spacingHoldEnd(*path(),mark);
     change([=,this](auto &g){
         auto &p=g.paths[index];
-        for (int i=mark+1;i<p.points.size();++i) p.points[i].frame+=delta;
+        for (auto &point:p.points) if (point.frame>frame) point.frame+=delta;
         p.last+=delta;
     });
     if (seek) seek(frame);
 }
 
 void LiveSpacing::removeMark() {
-    if (path() && mark>=0 && !guide().locked)
-        change([this](auto &g){g.paths[index].points.removeAt(mark);});
+    if (!path() || mark<0 || guide().locked) return;
+    const QSet<int> indices=selected.isEmpty()?QSet<int>{mark}:selected;
+    clearPoints();
+    change([this,indices](auto &g){
+        auto &p=g.paths[index];
+        for (int i=int(p.points.size())-1;i>=0;--i) if (indices.contains(i)) p.points.removeAt(i);
+        p.ease=SpacingEase::Manual;
+    });
 }
 
 void LiveSpacing::setPoint(QPointF pos) {
     if (!path() || guide().locked) return;
     const int frame=s.target.frame;
-    change([=,this](auto &g){
-        auto &p=g.paths[index];
-        const SpacingCurve curve(p.line);
-        auto it=std::lower_bound(p.points.begin(),p.points.end(),frame,
-            [](const SpacingPoint &p,int f){return p.frame<f;});
-        if (it==p.points.end() || it->frame!=frame) {
-            if (p.points.size()>=MaxSpacingPoints) {
-                if (notice) notice("A path can have 4,096 points.");
-                return;
-            }
-            it=p.points.insert(it,SpacingPoint{frame,0,p.points.isEmpty()?SpacingKind::Key:SpacingKind::Inbetween});
-        }
-        it->distance=curve.nearest(pos);
-        it->offset={};
-        p.first=std::min(p.first,frame);
-        p.last=std::max(p.last,frame);
-    });
+    if (path()->points.size()>=MaxSpacingPoints) {
+        if (notice) notice("A path can have 4,096 points.");
+        return;
+    }
+    auto g=guide();
+    auto &p=g.paths[index];
+    const SpacingCurve curve(p.line);
+    const auto it=std::upper_bound(p.points.cbegin(),p.points.cend(),frame,
+        [](int f,const SpacingPoint &p){return f<p.frame;});
+    const int at=int(it-p.points.cbegin());
+    p.points.insert(at,SpacingPoint{frame,curve.nearest(pos),p.points.isEmpty()?SpacingKind::Key:SpacingKind::Inbetween});
+    p.first=std::min(p.first,frame);
+    p.last=std::max(p.last,frame);
+    p.ease=SpacingEase::Manual;
+    if (write(std::move(g))) {selectPoints({at},at);refresh();}
 }
 
 int LiveSpacing::hit(QPointF at,const QTransform &stage) const {
@@ -476,7 +695,8 @@ void LiveSpacing::finishDrag() {
     if (drawing) {
         creating=false;
         index=int(draft.paths.size())-1;
-        mode=Mode::Points;
+        mode=Mode::Edit;
+        clearPoints();
     }
     if (!write(std::exchange(draft,{})) && drawing) newPath();
 }
@@ -486,7 +706,7 @@ bool LiveSpacing::press(QPointF pos,const QTransform &stage,Qt::KeyboardModifier
     start=stage.inverted().map(pos);
     const QRectF paper({},s.project.doc.size);
     if (!paper.contains(start)) return false;
-    if (mode==Mode::Freehand || mode==Mode::Line) {
+    if (mode==Mode::Draw) {
         if (guide().paths.size()>=MaxSpacingPaths) {
             if (notice) notice("A timing layer can contain 32 paths.");
             return false;
@@ -498,75 +718,99 @@ bool LiveSpacing::press(QPointF pos,const QTransform &stage,Qt::KeyboardModifier
         return true;
     }
     if (!path()) return false;
-    if (mode==Mode::Move) {startDrag(Drag::Path);return true;}
-    const int target=mods.testFlag(Qt::ShiftModifier)?-1:hit(pos,stage);
+    const bool extend=mods.testFlag(Qt::ShiftModifier) || mods.testFlag(Qt::ControlModifier);
+    const int target=hit(pos,stage);
     if (target>=0) {
         const int frame=path()->points[target].frame;
-        if (seek && frame!=s.target.frame) seek(frame);
+        if (extend) {
+            auto points=selected;
+            if (points.contains(target)) points.remove(target);else points.insert(target);
+            const int primary=points.isEmpty()?-1:points.contains(target)?target:*std::min_element(points.cbegin(),points.cend());
+            selectPoints(points,primary);
+            refresh();
+            return true;
+        }
+        const bool group=selected.contains(target) && selected.size()>1;
+        if (!group && seek && frame!=s.target.frame) seek(frame);
         if (!path() || target>=path()->points.size()) return false;
+        selectPoints(group?selected:QSet<int>{target},target);
         startDrag(Drag::Point);
-        mark=target;
         grab=SpacingCurve(path()->line).position(path()->points[target])-start;
     } else {
-        const int frame=s.target.frame;
-        const bool inserting=mark<0 || path()->points[mark].frame!=frame;
-        if (inserting && path()->points.size()>=MaxSpacingPoints) {
-            if (notice) notice("A path can have 4,096 points.");
-            return false;
-        }
-        startDrag(Drag::Point);
-        auto &p=draft.paths[index];
-        if (inserting) {
-            ++mark;
-            if (frame>p.last) mark=int(p.points.size());
-            p.points.insert(mark,SpacingPoint{frame,0,p.points.isEmpty()?SpacingKind::Key:SpacingKind::Inbetween});
-            p.first=std::min(p.first,frame);
-            p.last=std::max(p.last,frame);
-        }
-        auto &pt=p.points[mark];
-        pt.distance=SpacingCurve(p.line).nearest(start);
-        pt.offset={};
-        grab={};
+        const SpacingCurve curve(path()->line);
+        const bool onPath=QLineF(stage.map(curve.at(curve.nearest(start))),pos).length()<=8;
+        prior=selected;
+        box=QRectF(pos,pos);
+        startDrag(onPath && !extend ? Drag::Path : Drag::Box);
     }
     return true;
 }
 
 void LiveSpacing::move(QPointF pos,const QTransform &stage,Qt::KeyboardModifiers mods,bool final) {
-    if (drag==Drag::None || drag==Drag::Opacity) return;
+    if (drag==Drag::None || drag==Drag::Opacity || drag==Drag::Curve) return;
     if (version!=s.version || scene!=s.project.doc.activeScene) {cancel();return;}
     auto v=stage.inverted().map(pos);
     const auto size=s.project.doc.size;
     v={std::clamp(v.x(),0.,double(size.width())),std::clamp(v.y(),0.,double(size.height()))};
     if (drag==Drag::Draw) {
         auto &line=draft.paths.last().line;
-        if (mode==Mode::Line) line.last()=v;
+        if (straight || mods.testFlag(Qt::ShiftModifier)) line={start,v};
         else if (final || QLineF(stage.map(line.last()),pos).length()>=1.) {
             if (line.size()>=MaxSpacingVertices*2) line=simplifySpacingLine(line,.5);
             line.append(v);
         }
         if (final) {
             const double scale=std::hypot(stage.m11(),stage.m12());
-            if (mode==Mode::Freehand) line=simplifySpacingLine(line,.65/std::max(.001,scale));
+            if (!straight) line=simplifySpacingLine(line,.65/std::max(.001,scale));
             if (SpacingCurve(line).length()*scale<5) {cancel();return;}
         }
-    } else if (drag==Drag::Path) {
-        auto &line=draft.paths[index].line;
-        for (int i=0;i<line.size();++i) line[i]=path()->line.at(i)+v-start;
+    } else if (drag==Drag::Box || drag==Drag::Path) {
+        box=QRectF(stage.map(start),pos).normalized();
+        const bool tap=box.width()+box.height()<5;
+        if (final && tap) {
+            const bool addHere=drag==Drag::Path || mods.testFlag(Qt::ShiftModifier);
+            drag=Drag::None;
+            draft={};
+            clearPoints();
+            if (addHere) setPoint(start);
+            else refresh();
+            return;
+        }
+        if (drag==Drag::Path) {
+            auto &line=draft.paths[index].line;
+            for (int i=0;i<line.size();++i) line[i]=path()->line.at(i)+v-start;
+        } else {
+            const bool extend=mods.testFlag(Qt::ShiftModifier) || mods.testFlag(Qt::ControlModifier);
+            QSet<int> points=extend?prior:QSet<int>{};
+            const SpacingCurve curve(path()->line);
+            for (int i=0;i<path()->points.size();++i)
+                if (box.contains(stage.map(curve.position(path()->points[i])))) points.insert(i);
+            selectPoints(points,points.isEmpty()?-1:*std::min_element(points.cbegin(),points.cend()));
+        }
     } else {
         auto &p=draft.paths[index];
-        auto &pt=p.points[mark];
         const SpacingCurve curve(p.line);
-        if (mods.testFlag(Qt::AltModifier)) pt.offset=v+grab-curve.at(pt.distance);
-        else if (v!=start) {
-            pt.distance=curve.nearest(v+grab);
-            pt.offset={};
+        const bool free=mods.testFlag(Qt::AltModifier);
+        const double shift=curve.nearest(v+grab)-path()->points[mark].distance;
+        for (int i:selected) {
+            auto &pt=p.points[i];
+            pt=path()->points[i];
+            if (v==start) continue;
+            if (free) pt.offset+=v-start;
+            else {
+                pt.distance=std::clamp(pt.distance+shift,0.,1.);
+                pt.offset={};
+            }
         }
+        p.ease=p.points==path()->points?path()->ease:SpacingEase::Manual;
     }
     if (final) finishDrag();
 }
 
 bool LiveSpacing::cancel() {
     if (drag==Drag::None) return false;
+    if (drag==Drag::Box) selectPoints(prior,prior.isEmpty()?-1:*std::min_element(prior.cbegin(),prior.cend()));
+    if (drag==Drag::Curve) graph->cancel();
     drag=Drag::None;
     draft={};
     if (opacity->isSliderDown()) {
@@ -580,13 +824,27 @@ bool LiveSpacing::cancel() {
 void LiveSpacing::overlay(QPainter &p,const QTransform &stage) const {
     const auto &g=drag==Drag::None?guide():draft;
     const int selected=drag==Drag::Draw?int(g.paths.size())-1:index;
-    paintSpacing(p,g,s.target.frame,stage,selected,mark);
+    paintSpacing(p,g,s.target.frame,stage,selected,mark,this->selected);
+    if (drag==Drag::Box) {
+        p.save();
+        p.resetTransform();
+        QColor fill(ui::accent);
+        p.setPen(QPen(fill,1.5,Qt::DashLine));
+        fill.setAlpha(38);
+        p.setBrush(fill);
+        p.drawRect(box);
+        p.restore();
+    }
 }
 
 Qt::CursorShape LiveSpacing::cursorAt(QPointF pos,const QTransform &stage) const {
     if (guide().locked || !guide().visible || !guide().opacity) return Qt::ForbiddenCursor;
-    if (mode==Mode::Move) return Qt::SizeAllCursor;
-    if (mode==Mode::Points && hit(pos,stage)>=0) return Qt::OpenHandCursor;
+    if (mode==Mode::Edit && path()) {
+        if (hit(pos,stage)>=0) return Qt::OpenHandCursor;
+        const SpacingCurve curve(path()->line);
+        if (QLineF(pos,stage.map(curve.at(curve.nearest(stage.inverted().map(pos))))).length()<=8)
+            return Qt::SizeAllCursor;
+    }
     return Qt::CrossCursor;
 }
 } // namespace cel

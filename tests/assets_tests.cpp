@@ -1,4 +1,5 @@
 #include "assets.h"
+#include "symbols.h"
 #include "sound.h"
 #include <QtWidgets>
 #include <iostream>
@@ -27,6 +28,14 @@ void imports() {
     CHECK(!assetops::changeFolder(s,{},"sky"));
     CHECK(!assetops::changeFolder(s,{},QString(97,'a')));
     CHECK(doc.assetFolders==QStringList{"Sky"});
+    {
+        auto folders=s;
+        CHECK(assetops::changeFolder(folders,{},"Sky/Clouds"));
+        CHECK(assetops::changeFolder(folders,"Sky","Weather"));
+        CHECK(folders.project.doc.assetFolders.contains("Weather/Clouds"));
+        CHECK(assetops::changeFolder(folders,"Weather/Clouds",{}));
+        CHECK(assetops::changeFolder(folders,"Weather","Sky"));
+    }
     CHECK(!assetops::importFiles(s,{one,two},"Unknown"));
     CHECK(!assetops::importFiles(s,{one,two,dir.filePath("missing.png")},"Sky"));
     CHECK(doc.symbols.isEmpty() && s.before.size()==1);
@@ -54,6 +63,20 @@ void imports() {
     CHECK(assetops::changeFolder(s,"Weather",{}));
     CHECK(doc.symbols.size()==2 && doc.assetFolders.isEmpty() && doc.symbol(first)->folder.isEmpty());
     CHECK(s.history(true) && doc.symbol(first)->folder=="Weather");
+}
+
+void stereoReuse() {
+    auto s=shot();
+    auto &doc=s.project.doc;
+    const auto samples=QByteArray(4096,char(32));
+    doc.audio.append({"Stereo",samples,0,0,1024,0,false,{},2});
+    doc.audio.append({"Same bytes mono",samples,0,0,2048});
+    const auto entries=assetops::catalog(doc);
+    CHECK(entries.size()==2 && entries.first().channels==2 && entries.last().channels==1);
+    CHECK(assetops::place(s,entries.first().id));
+    CHECK(doc.audio.last().count==1024 && doc.audio.last().channels==2);
+    auto copy=assetops::duplicate(s,entries.first().id);
+    CHECK(copy && doc.audioAssets.size()==2 && doc.audioAssets.last().channels==2);
 }
 
 void audioReuse() {
@@ -143,7 +166,7 @@ QPushButton *button(QDialog *d,const QString &text) {
     throw std::runtime_error("Missing "+text.toStdString());
 }
 
-template<class F> QString browser(Session &s,F interact) {
+template<class F> QString browser(Session &s,F interact,AssetLocation *location=nullptr) {
     std::exception_ptr error;
     QTimer::singleShot(0,[&] {
         auto *d=qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -156,7 +179,7 @@ template<class F> QString browser(Session &s,F interact) {
             if (d) d->reject();
         }
     });
-    const auto edit=assetDialog(nullptr,s);
+    const auto edit=assetDialog(nullptr,s,location);
     if (error) std::rethrow_exception(error);
     return edit;
 }
@@ -176,6 +199,27 @@ void interactions() {
     doc.symbols.prepend(parent);
     doc.audio.append({"Chirp",QByteArray(128,'\1'),0,0,64});
     CHECK(doc.valid() && !assetops::remove(s,id));
+    const auto shared=dir.filePath("Shared.celproj");
+    CHECK(assetops::saveAssets(doc,{"parent"},shared));
+    auto destination=shot();
+    CHECK(assetops::mergeAssets(destination,shared,{}));
+    const auto &merged=destination.project.doc;
+    CHECK(merged.symbols.size()==2 && merged.audio.isEmpty() && merged.audioAssets.isEmpty());
+    CHECK(merged.symbols.first().scene.layers.first().instance.source==merged.symbols.last().id);
+    CHECK(merged.symbols.last().id!=id && destination.history(true) && merged.symbols.isEmpty());
+    auto nested=doc;
+    auto &child=nested.symbols.first().scene.layers.first();
+    child.instance={};
+    child.drawings={Drawing{nested.symbols.first().scene.nextId++,0,1}};
+    auto &item=child.drawings.first().artwork.first();
+    item.pixels.size={24,14};
+    item.instance.source=id;
+    const auto artwork=dir.filePath("Nested.celproj");
+    CHECK(nested.valid() && assetops::saveAssets(nested,{"parent"},artwork));
+    CHECK(assetops::mergeAssets(destination,artwork,{}));
+    CHECK(merged.valid() && merged.symbols.size()==2 && merged.symbols.last().id!=id);
+    CHECK(merged.symbols.first().scene.layers.first().drawings.first().artwork.first().instance.source==merged.symbols.last().id);
+    CHECK(destination.history(true) && merged.symbols.isEmpty());
     auto second=still(dir,"Stars.png",Qt::blue);
     auto third=still(dir,"Sun.jpg",Qt::yellow);
     const auto edit=browser(s,[&](QDialog *d) {
@@ -185,6 +229,35 @@ void interactions() {
         auto *type=control<QComboBox>(d,"Asset type");
         auto *picture=control<QLabel>(d,"Asset preview");
         CHECK(list->count()==3 && folders->count()==3);
+        CHECK(search->findChild<QAction *>("penTextEntry"));
+        auto *select=d->findChild<QPushButton *>("assetSelect");
+        auto *clear=d->findChild<QPushButton *>("assetClear");
+        CHECK(select && clear);
+        const auto revision=s.version;
+        select->click();
+        CHECK(list->selectedItems().isEmpty() && !list->dragEnabled());
+        using Cap=QInputDevice::Capability;
+        QPointingDevice pen("Asset pen",802,QInputDevice::DeviceType::Stylus,
+            QPointingDevice::PointerType::Pen,Cap::Position|Cap::Pressure,1,1);
+        auto tap=[&](int index){
+            auto *entry=list->item(index);
+            const QPoint point=list->visualItemRect(entry).center();
+            for (auto type:{QEvent::TabletPress,QEvent::TabletRelease}) {
+                const bool up=type==QEvent::TabletRelease;
+                QTabletEvent e(type,&pen,point,list->viewport()->mapToGlobal(point),up?0.:.7,0,0,0,0,0,
+                    Qt::NoModifier,Qt::LeftButton,up?Qt::NoButton:Qt::LeftButton);
+                QApplication::sendEvent(list->viewport(),&e);
+                CHECK(e.isAccepted());
+            }
+            CHECK(entry->checkState()==Qt::Checked);
+        };
+        tap(0);tap(2);
+        CHECK(list->selectedItems().size()==2 && button(d,"Move")->isEnabled() && !button(d,"Remove")->isEnabled());
+        clear->click();
+        CHECK(list->selectedItems().isEmpty());
+        tap(0);
+        select->click();
+        CHECK(list->dragEnabled() && s.version==revision && list->selectedItems().size()==1);
         auto center=[](QPixmap pix) {return pix.toImage().pixelColor(pix.width()/2,pix.height()/2);};
         CHECK(center(list->item(0)->icon().pixmap({64,42}))==Qt::red);
         CHECK(center(picture->pixmap())==Qt::red);
@@ -231,6 +304,28 @@ void interactions() {
         button(d,"Place at frame 7")->click();
     }).isEmpty());
     CHECK(s.row().instance.start==6 && !s.row().instance.source.isEmpty() && s.before.size()==6);
+    const auto placed=s.row().instance.source;
+    CHECK(browser(s,[&](QDialog *d){
+        auto *more=button(d,"Place and continue");
+        more->click();
+        more->click();
+        CHECK(d->isVisible() && s.before.size()==8);
+        button(d,"3 placements")->click();
+        auto *locations=d->findChild<QListWidget *>("assetLocations");
+        CHECK(locations && locations->isVisible() && locations->count()==3);
+        CHECK(locations->item(0)->text().contains("F7"));
+        button(d,"Edit source")->click();
+    })==placed);
+    CHECK(s.history(true) && symbolops::uses(doc,placed)==2);
+    AssetLocation location;
+    CHECK(browser(s,[&](QDialog *d){
+        button(d,"2 placements")->click();
+        auto *locations=d->findChild<QListWidget *>("assetLocations");
+        CHECK(locations && locations->count()==2);
+        locations->itemActivated(locations->item(1));
+    },&location).isEmpty());
+    CHECK(location.scene==doc.activeScene && location.source.isEmpty() && location.target.frame==6);
+    CHECK(doc.layers.at(location.target.row).instance.source==placed);
 }
 
 void videoAssets() {
@@ -304,6 +399,7 @@ int main(int argc,char **argv) {
     try {
         imports();
         audioReuse();
+        stereoReuse();
         saveAndReopen();
         interactions();
         videoAssets();

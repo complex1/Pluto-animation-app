@@ -1,4 +1,5 @@
 #include "mesh.h"
+#include "mesh_raster.h"
 #include "model.h"
 #include <QColorSpace>
 #include <algorithm>
@@ -29,24 +30,6 @@ bool topology(const Mesh &mesh) {
     }
     return true;
 }
-
-// All four components, including coverage, are interpolated in premultiplied space.
-QRgb mix(QRgb a,QRgb b,unsigned t) {
-    constexpr unsigned lanes=0x00ff00ffu;
-    auto pair=[t](unsigned a,unsigned b) {
-        return (((a&lanes)*(256-t)+(b&lanes)*t+0x00800080u)>>8)&lanes;
-    };
-    return pair(a,b)|(pair(a>>8,b>>8)<<8);
-}
-QRgb sample(const QImage &image,QPointF p) {
-    if (p.x()<0 || p.x()>image.width() || p.y()<0 || p.y()>image.height()) return 0;
-    const double x=std::max(0.,p.x()-.5),y=std::max(0.,p.y()-.5);
-    const int left=int(x),top=int(y),right=std::min(left+1,image.width()-1);
-    const auto *a=reinterpret_cast<const QRgb *>(image.constScanLine(top));
-    const auto *b=reinterpret_cast<const QRgb *>(image.constScanLine(std::min(top+1,image.height()-1)));
-    const auto u=qRound((x-left)*256),v=qRound((y-top)*256);
-    return mix(mix(a[left],a[right],u),mix(b[left],b[right],u),v);
-}
 }
 
 Mesh gridMesh(QRectF bounds,int columns,int rows) {
@@ -71,6 +54,98 @@ Mesh gridMesh(QRectF bounds,int columns,int rows) {
     return topology(mesh) ? mesh : Mesh{};
 }
 
+namespace {
+std::array<double,3> barycentric(const Mesh &m,Triangle t,QPointF p) {
+    const auto a=m.vertices[t[0]],b=m.vertices[t[1]],c=m.vertices[t[2]];
+    const auto d=cross(b-a,c-a);
+    return {cross(b-p,c-p)/d,cross(c-p,a-p)/d,cross(a-p,b-p)/d};
+}
+bool inside(const std::array<double,3> &w) {
+    return std::min({w[0],w[1],w[2]})>=-1.e-10;
+}
+
+// Insert every keyed rest point into the new triangulation. Split both
+// triangles along a shared edge so coarsening cannot leave a T junction.
+int keepAnchor(Mesh &m,QPointF p) {
+    for (int i=0;i<m.vertices.size();++i)
+        if (m.vertices.at(i)==p) return i;
+    if (m.vertices.size()>=MaxMeshVertices) return -1;
+    const int id=m.vertices.size();
+    bool inserted=false;
+    QVector<Triangle> faces;
+    faces.reserve(m.triangles.size()+2);
+    for (const auto &t:std::as_const(m.triangles)) {
+        const auto w=barycentric(m,t,p);
+        if (!inside(w)) {faces.append(t);continue;}
+        inserted=true;
+        for (int k=0;k<3;++k)
+            if (w[k]>1.e-10) faces.append({t[(k+1)%3],t[(k+2)%3],id});
+    }
+    if (!inserted || faces.size()>MaxMeshTriangles) return -1;
+    m.vertices.append(p);
+    m.triangles=std::move(faces);
+    return id;
+}
+}
+
+std::optional<Mesh> regenerateMesh(const Mesh &old,QRectF bounds,int columns,int rows) {
+    if (!validMesh(old) || !bounds.isValid()) return {};
+    for (auto it=old.offsets.cbegin();it!=old.offsets.cend();++it) {
+        const auto p=old.vertices.at(it.key());
+        bounds.setLeft(std::min(bounds.left(),p.x()));
+        bounds.setTop(std::min(bounds.top(),p.y()));
+        bounds.setRight(std::max(bounds.right(),p.x()));
+        bounds.setBottom(std::max(bounds.bottom(),p.y()));
+    }
+    Mesh mesh=gridMesh(bounds,columns,rows);
+    if (mesh.vertices.isEmpty()) return {};
+    if (old.offsets.isEmpty()) return mesh;
+    int budget=MaxPointKeys;
+    const int gridPoints=mesh.vertices.size();
+    for (auto it=old.offsets.cbegin();it!=old.offsets.cend();++it) {
+        const auto i=keepAnchor(mesh,old.vertices.at(it.key()));
+        if (i<0 || mesh.offsets.contains(i)) return {};
+        mesh.offsets.insert(i,*it);
+        budget-=it->size();
+    }
+    // Match the prior displacement at each neighboring key. A single
+    // influencing track also retains its full easing between keys.
+    for (int i=0;i<gridPoints;++i) {
+        if (mesh.offsets.contains(i)) continue;
+        for (const auto &t:old.triangles) {
+            const auto w=barycentric(old,t,mesh.vertices.at(i));
+            if (!inside(w)) continue;
+            QSet<int> frames;
+            std::array<const PointTrack *,3> tracks{};
+            for (int k=0;k<3;++k) {
+                auto it=old.offsets.constFind(t[k]);
+                if (w[k]<=1.e-10 || it==old.offsets.cend()) continue;
+                tracks[k]=&*it;
+                for (auto key=it->cbegin();key!=it->cend();++key) frames.insert(key.key());
+            }
+            if (frames.size()>budget) return {};
+            budget-=frames.size();
+            for (int frame:std::as_const(frames)) {
+                PointKey sample;
+                double best=0;
+                for (int k=0;k<3;++k) if (tracks[k]) {
+                    sample.value+=pointAt(*tracks[k],frame)*w[k];
+                    auto key=tracks[k]->constFind(frame);
+                    if (key!=tracks[k]->cend() && w[k]>best) {
+                        sample.ease=key->ease;
+                        sample.curve=key->curve;
+                        best=w[k];
+                    }
+                }
+                mesh.offsets[i].insert(frame,sample);
+            }
+            break;
+        }
+    }
+    if (!validMesh(mesh)) return {};
+    return mesh;
+}
+
 bool validMesh(const Mesh &mesh) {
     if (!topology(mesh)) return false;
     qsizetype count=0;
@@ -79,7 +154,7 @@ bool validMesh(const Mesh &mesh) {
         if (it.key()<0 || it.key()>=mesh.vertices.size() || count>MaxPointKeys ||
             it->isEmpty() || it->firstKey()<0 || it->lastKey()>=MaxFrames) return false;
         for (const auto &k : *it)
-            if (!bounded(k.value) || k.ease<Ease::Linear || k.ease>=Ease::Custom) return false;
+            if (!bounded(k.value) || k.ease<Ease::Linear || k.ease>=Ease::Count || !k.curve.valid()) return false;
     }
     return true;
 }
@@ -106,7 +181,7 @@ QJsonObject encodeMesh(const Mesh &mesh) {
     for (auto it=mesh.offsets.cbegin();it!=mesh.offsets.cend();++it) {
         QJsonArray keys;
         for (auto k=it->cbegin();k!=it->cend();++k)
-            keys.append(QJsonArray{k.key(),k->value.x(),k->value.y(),int(k->ease)});
+            keys.append(pointTuple(k.key(),*k));
         offsets.append(QJsonArray{it.key(),keys});
     }
     return {{"vertices",vertices},{"triangles",triangles},{"offsets",offsets}};
@@ -139,10 +214,11 @@ std::optional<Mesh> decodeMesh(const QJsonObject &object) {
         auto &track=mesh.offsets[index];
         for (auto item : keys) {
             const auto key=item.toArray();
-            if (key.size()!=4 || !key[1].isDouble() || !key[2].isDouble()) return {};
+            const auto sample=readPointTuple(key);
+            if (!sample) return {};
             const int f=key[0].toInt(-1);
             if (!track.isEmpty() && f<=track.lastKey()) return {};
-            track.insert(f,{{key[1].toDouble(),key[2].toDouble()},Ease(key[3].toInt(-1))});
+            track.insert(f,*sample);
         }
     }
     if (!validMesh(mesh)) return {};
@@ -160,44 +236,21 @@ QImage warpMesh(const QImage &source,const Mesh &mesh,const QVector<QPointF> &de
     image.setColorSpace(source.colorSpace());
     image.fill(Qt::transparent);
     const bool rest=dest==mesh.vertices && texture.size()==size;
-    // Bound work under pathological fold-over while allowing several complete
-    // overlapping surfaces. In ordinary use only the covered pixels are visited.
-    qint64 budget=8LL*size.width()*size.height()+1048576;
-    for (auto face : mesh.triangles) {
-        const auto [i,j,k]=face;
-        const auto a=dest[i],u=dest[j]-a,v=dest[k]-a;
-        const auto area=cross(u,v);
-        if (std::abs(area)<1.e-9) continue;
-        const auto s=mesh.vertices[i],du=mesh.vertices[j]-s,dv=mesh.vertices[k]-s;
-        const auto dx=(du*v.y()-dv*u.y())/area,dy=(dv*u.x()-du*v.x())/area;
-        // Evaluate each edge from its lower Y coordinate, whichever triangle
-        // owns it. Half-open pixel-center spans meet exactly on shared edges.
-        std::sort(face.begin(),face.end(),[&](int l,int r){return dest[l].y()<dest[r].y();});
-        const auto top=dest[face[0]],mid=dest[face[1]],bottom=dest[face[2]];
-        auto edge=[](QPointF p,QPointF q,double y){
-            return p.x()+(y-p.y())*(q.x()-p.x())/(q.y()-p.y());
-        };
-        auto clip=[](double x,int limit){return int(std::ceil(std::clamp(x-.5,0.,double(limit))));};
-        for (int y=clip(top.y(),size.height()),end=clip(bottom.y(),size.height());y<end;++y) {
-            const double cy=y+.5;
-            int x0=clip(edge(top,bottom,cy),size.width());
-            int x1=clip(cy<mid.y()?edge(top,mid,cy):edge(mid,bottom,cy),size.width());
-            if (x0>x1) std::swap(x0,x1);
-            budget-=x1-x0;
-            if (budget<0) return {};
-            auto *line=reinterpret_cast<QRgb *>(image.scanLine(y));
-            if (rest) {
-                const auto *in=reinterpret_cast<const QRgb *>(texture.constScanLine(y));
-                std::copy(in+x0,in+x1,line+x0);
-                continue;
-            }
-            auto uv=s+dy*(cy-a.y())+dx*(x0+.5-a.x());
+    const mesh_raster::Texture<QRgb> sample(texture);
+    const auto draw=[&](int y,int x0,int x1,QPointF uv,QPointF dx) {
+        auto *line=reinterpret_cast<QRgb *>(image.scanLine(y));
+        if (rest) {
+            const auto *in=reinterpret_cast<const QRgb *>(texture.constScanLine(y));
+            std::copy(in+x0,in+x1,line+x0);
+        } else {
             for (int x=x0;x<x1;++x,uv+=dx) {
-                auto color=sample(texture,uv);
+                auto color=sample(uv);
                 if (color) line[x]=color;
             }
         }
-    }
+        return true;
+    };
+    if (!mesh_raster::spans(mesh.triangles,mesh.vertices,dest,size,draw)) return {};
     return image;
 }
 } // namespace cel

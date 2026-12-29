@@ -140,5 +140,17 @@ int main(int argc,char **argv) {
     panel.show();
     CHECK(!record->isChecked() && !panel.cancel() && unwanted==0);
     CHECK(!QApplication::activeModalWidget() && !panel.isWindow());
+    add("Select all","Edit",{QKeySequence("Ctrl+A")});
+    auto *select=add("Select","Draw",{Qt::Key_V});
+    panel.refresh();
+    search->setText("Brush");
+    CHECK(panel.focusCommand("Select") && list->currentItem()->text()=="Select");
+    record->click();
+    press(record,Qt::Key_Q);
+    CHECK(select->shortcut()==Qt::Key_Q && list->currentItem()->toolTip().contains("Q"));
+    outside.setFocus();
+    outside.clear();
+    press(&outside,Qt::Key_Q,Qt::NoModifier,"q");
+    CHECK(outside.text()=="q" && unwanted==0 && !panel.focusCommand("Unknown"));
     std::cout<<"Shortcut recording, conflict transfer, aliases, search and reset passed.\n";
 }

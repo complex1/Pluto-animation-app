@@ -85,12 +85,16 @@ GroupPlayback groupRange(const Document &doc,int row) {
             first=std::min(first,layer.drawings.first().begin);
             end=std::max(end,layer.drawings.last().end);
         }
+        if (layer.clip) {
+            first=std::min(first,layer.clip->begin);
+            end=std::max(end,layer.clip->end);
+        }
         if (const auto *clip=doc.symbol(layer.instance.source)) {
             const auto &ins=layer.instance;
             const int span=clip->scene.length-ins.offset;
             const int count=ins.matchFrames ? span : (span*doc.fps+clip->fps-1)/clip->fps;
             first=std::min(first,ins.first());
-            end=std::max(end,std::min(ins.outFrame,std::max(ins.start+count,ins.first()+1)));
+            end=std::max(end,std::min(ins.outFrame,std::max(ins.origin()+count,ins.first()+1)));
         }
         for (const auto &track : layer.motion.tracks) if (!track.keys.isEmpty()) {
             first=std::min(first,track.keys.firstKey());

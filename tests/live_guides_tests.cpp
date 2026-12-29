@@ -55,6 +55,10 @@ void liveGrid() {
     auto initial=a.render();
     CHECK(!a.s.dirty() && !doc.guide.visible && !a.panel.allowsDrawing());
     auto *slider=a.get<QSlider>("guideOpacity");
+    auto *readout=a.get<QSpinBox>("guideOpacityValue");
+    CHECK(slider->height()==26 && readout->height()==24 && slider->width()>=38);
+    CHECK(slider->geometry().center().y()==readout->geometry().center().y() &&
+          slider->geometry().right()<readout->geometry().left());
     auto pointer=[slider](QEvent::Type type,double ratio) {
         const QPointF pos(ratio*slider->width(),slider->height()*.5);
         QMouseEvent event(type,pos,pos,pos,type==QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
@@ -102,10 +106,13 @@ void perspective() {
     mode->setCurrentIndex(int(GuideMode::TwoPoint));
     CHECK(g.first.x()==.16);
     mode->setCurrentIndex(int(GuideMode::ThreePoint));
+    a.click("guidePrecision1");
+    CHECK(a.get<QDoubleSpinBox>("guide1X")->isVisible() && !a.get<QDoubleSpinBox>("guide0X")->isVisible());
     a.render();
     CHECK(a.panel.press({335,17},a.view,{})); // Point C is offscreen.
     a.panel.move({335,62},a.view,{},true);
     CHECK(qAbs(g.third.y()+.18)<1.e-8);
+    CHECK(!a.get<QDoubleSpinBox>("guide1X")->isVisible() && a.get<QDoubleSpinBox>("guide2Y")->isVisible());
     a.click("guideColor2");
     a.panel.pick=[](auto receive){receive(QColor("#ffc674"));};
     a.click("inlinePick");
@@ -126,6 +133,7 @@ void mirrors() {
     Studio a;
     auto &s=a.s.project.doc.symmetry;
     a.panel.open(true);
+    CHECK(!a.get<QDoubleSpinBox>("symmetryX")->isVisible());
     CHECK(!a.s.dirty() && a.panel.symmetryPage());
     const auto axes=a.render();
     a.click("symmetryExample");
@@ -134,6 +142,7 @@ void mirrors() {
     CHECK(a.panel.press(a.view.map(QPointF(200,150)),a.view,{}));
     a.panel.move(a.view.map(QPointF(180,120)),a.view,{},true);
     CHECK(s.enabled && s.center==QPointF(.45,.4));
+    CHECK(a.get<QDoubleSpinBox>("symmetryX")->isVisible());
     a.click("symmetryRecenter");
     CHECK(a.panel.press(a.view.map(QPointF(200,70)),a.view,{}));
     a.panel.move(a.view.map(QPointF(274,76)),a.view,Qt::ShiftModifier,true);

@@ -1,4 +1,5 @@
 #pragma once
+#include "motion.h"
 #include <QColor>
 #include <QPointF>
 #include <QVector>
@@ -14,10 +15,14 @@ struct SpacingPoint {
     QPointF offset{};
     bool operator==(const SpacingPoint &) const = default;
 };
+enum class SpacingEase { Linear, SlowIn, SlowOut, Smooth, Manual, Custom };
 struct SpacingPath {
     int first=0,last=0;
     QVector<QPointF> line;
-    QVector<SpacingPoint> points; // sorted, unique frames. Hold each until the next.
+    QVector<SpacingPoint> points; // Sorted by frame. Points on the same frame share a hold.
+    SpacingEase ease=SpacingEase::Manual;
+    int step=1;
+    EaseCurve curve{};
     bool operator==(const SpacingPath &) const = default;
 };
 struct SpacingGuide {

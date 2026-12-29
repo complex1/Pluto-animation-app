@@ -1,8 +1,10 @@
+#include "pen_value.h"
 #include "timeline_inputs.h"
 #include "frame_rate.h"
 #include "ui_theme.h"
 #include "workspace_icons.h"
 #include <QCheckBox>
+#include <QComboBox>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -49,7 +51,10 @@ TimelineInputs::TimelineInputs(QWidget *parent):QWidget(parent) {
         box->setAccessibleName(hint);
         box->setToolTip(hint);
         box->setAlignment(Qt::AlignCenter);
-        box->setFixedSize(width,28);
+        box->setFixedSize(width,32);
+        box->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        box->setProperty("penRate",name=="Seconds"?.02:.125);
+        penValue(box);
         bar->addWidget(box);
     };
     symbol=label("Symbol");
@@ -68,11 +73,18 @@ TimelineInputs::TimelineInputs(QWidget *parent):QWidget(parent) {
     field(last,"Last","Last frame of loop",94);
     last->setKeyboardTracking(false);
     markOut=button("Out",Glyph::Next,"End loop at the playhead");
-    reset=button("Full",Glyph::Reset,"Loop the full scene");
+    selection=button("Selection",Glyph::Loop,"Loop selection");
+    reset=button("Full",Glyph::Reset,"Full scene");
     holds=new QCheckBox("Continue holds");
     holds->setObjectName("timelineHolds");
     holds->setToolTip("Extend the final drawings, including locked backgrounds");
     bar->addWidget(holds);
+    playback=new QComboBox;
+    playback->setObjectName("timelinePlayback");
+    playback->setAccessibleName("Playback mode");
+    playback->addItems({"Loop","Once","Boomerang"});
+    playback->setToolTip("Preview this range once, on repeat or forward and backward");
+    bar->addWidget(playback);
     rewind=new QCheckBox("Return on pause");
     rewind->setObjectName("timelineRewind");
     rewind->setToolTip("Return to the playback start position when paused");
@@ -120,6 +132,13 @@ TimelineInputs::TimelineInputs(QWidget *parent):QWidget(parent) {
         first->interpretText();
         last->setValue(playheadValue());
     });
+    connect(selection,&QPushButton::clicked,this,[this]{
+        if (drawingRange) if (const auto range=drawingRange()) {
+            first->setValue(range->first+1);
+            last->setValue(range->second+1);
+            playback->setCurrentIndex(0);
+        }
+    });
     connect(reset,&QPushButton::clicked,this,[this]{
         first->setValue(1);
         last->setValue(length);
@@ -154,8 +173,9 @@ void TimelineInputs::open(Mode mode,int frame,int end,int duration,int rate,Loop
         seconds->setSingleStep(1./fps);
     }
     holds->setChecked(count);
+    playback->setCurrentIndex(int(range.mode));
     rewind->setChecked(range.returnToStart);
-    showFields(loop?"Loop":count?"Duration":"Go to frame");
+    showFields(loop?"Preview":count?"Duration":"Go to frame");
     first->setFocus(Qt::ShortcutFocusReason);
     first->selectAll();
 }
@@ -209,6 +229,12 @@ void TimelineInputs::showFields(QString label) {
     markIn->setVisible(loop);
     markOut->setVisible(loop);
     reset->setVisible(loop);
+    selection->setVisible(loop && drawingRange && drawingRange().has_value());
+    // Keep both preview shortcuts and the range visible on a narrow timeline.
+    symbol->setVisible(!loop);
+    first->setFixedWidth(loop ? 76 : 94);
+    last->setFixedWidth(76);
+    playback->setVisible(loop);
     rewind->setVisible(loop);
     keepDuration->setVisible(rate);
     refresh();
@@ -278,7 +304,7 @@ void TimelineInputs::submit() {
     if (!apply->isEnabled()) return;
     if (current==Mode::Loop) {
         last->interpretText();
-        if (rangeAccepted) rangeAccepted({first->value()-1,last->value()-1,rewind->isChecked()});
+        if (rangeAccepted) rangeAccepted({first->value()-1,last->value()-1,rewind->isChecked(),PreviewMode(playback->currentIndex())});
     } else {
         if (current==Mode::Duration) seconds->interpretText();
         const bool option=current==Mode::Rate ? keepDuration->isChecked() : current!=Mode::Number && holds->isChecked();

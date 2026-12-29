@@ -1,4 +1,6 @@
 #include "title_editor.h"
+#include "pen_text.h"
+#include "pen_value.h"
 #include <QtWidgets>
 #include <algorithm>
 #include <array>
@@ -122,6 +124,9 @@ QDoubleSpinBox *number(const QString &name,double min,double max,double value,do
     box->setMinimumWidth(84);
     box->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     box->setKeyboardTracking(false);
+    box->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    box->setMinimumHeight(34);
+    penValue(box);
     return box;
 }
 
@@ -195,6 +200,7 @@ bool editTitle(QWidget *parent,Title &title,QSize page,const QImage &backdrop) {
     side->addLayout(top);
     auto *text=new QPlainTextEdit(draft.text);
     text->setObjectName("titleText");
+    top->addWidget(penKeyboard(text));
     text->setAccessibleName("Text content");
     text->setMinimumSize(322,70);
     text->setMaximumHeight(140);

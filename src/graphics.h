@@ -1,4 +1,5 @@
 #pragma once
+#include "style_track.h"
 #include <QColor>
 #include <QJsonObject>
 #include <QPainter>
@@ -32,6 +33,12 @@ struct VectorShape {
     Qt::PenCapStyle cap=Qt::RoundCap;
     Qt::PenJoinStyle join=Qt::RoundJoin;
     std::optional<Gradient> gradient{};
+    std::optional<Gradient> strokeGradient{};
+    int alignment=0; // center, inside, outside
+    Track trimStart{},trimEnd{100,{}},corners{};
+    // Reversible stroke cuts in source segment space. Each line or cubic
+    // occupies one unit across the subpaths, independent of its pose.
+    QVector<QPair<double,double>> hiddenSegments{};
     bool operator==(const VectorShape &) const = default;
 };
 struct VectorArt {
@@ -39,7 +46,9 @@ struct VectorArt {
     bool operator==(const VectorArt &) const = default;
 };
 bool validVector(const VectorArt &);
-void drawVector(QPainter &,const VectorArt &,double progress=1.);
+QPainterPath visibleStroke(const VectorShape &,int frame=0,double progress=1.);
+QPainterPath roundedPath(const QPainterPath &,double radius);
+void drawVector(QPainter &,const VectorArt &,double progress=1.,int frame=0);
 QRectF vectorBounds(const VectorArt &);
 QJsonObject encodeVector(const VectorArt &);
 std::optional<VectorArt> decodeVector(const QJsonObject &);

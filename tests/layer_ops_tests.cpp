@@ -58,6 +58,45 @@ struct Inspector {
     }
 };
 
+void mixedArtwork() {
+    Inspector view;
+    auto &s=view.session;
+    view.button("layerArtwork")->click();
+    Layer paths{0,"Paths",true,false,{}};
+    paths.vectorArt=VectorArt{};
+    check(s.addArtworkContent(paths),"Could not insert typed artwork");
+    view.panel.sync();
+    view.select(0);
+    check(s.graphicChild() && !s.blocked().isEmpty(),"Vector child accepted pixel paint");
+    view.panel.resolveTransform=[] { return false; };
+    view.select(1);
+    check(s.target.art==0 && view.tree->currentItem()==view.tree->topLevelItem(0),
+          "Cancelled artwork navigation left a different selection highlighted");
+    view.button("layerTimeline")->click();
+    check(s.artworkScope && view.button("layerArtwork")->isChecked(),
+          "Cancelled scope change left the wrong tab selected");
+    view.panel.resolveTransform={};
+    view.tree->topLevelItem(1)->setSelected(true);
+    view.choose("Group selected siblings");
+    check(s.artwork()->stack.group && s.drawing()->artwork.size()==3 &&
+          s.drawing()->artwork[1].vectorArt && !s.drawing()->artwork[2].special(),
+          "Grouping lost the typed or pixel child");
+    auto next=s.project.doc;
+    auto &group=s.propertyArt(next);
+    group.motion.tracks[PositionX].keys={{0,{0}},{8,{40}}};
+    group.effects.append(makeEffect(Fx::Blur));
+    check(s.commit(std::move(next),s.target),"Invalid animated artwork group");
+    view.panel.sync();
+    view.select(0);
+    check(!view.action("Ungroup")->isEnabled(),"Ungroup could discard artwork effects");
+    view.choose("Duplicate layers");
+    const auto &art=s.drawing()->artwork;
+    check(art.size()==6 && art[0].motion==art[3].motion && art[0].effects==art[3].effects &&
+          art[1].vectorArt && art[4].vectorArt,"Duplicating a mixed group lost content or animation");
+    view.undo();
+    check(s.drawing()->artwork.size()==3,"Group duplication was not one edit");
+}
+
 void parentClipboard() {
     Inspector view;
     auto &rows=view.doc.layers;
@@ -214,6 +253,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     try {
         parentClipboard();
+        mixedArtwork();
         grouping();
         masking();
     } catch (const std::exception &e) {

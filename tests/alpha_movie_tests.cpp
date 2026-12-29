@@ -29,7 +29,7 @@ QByteArray run(const QString &tool, const QStringList &args) {
 
 QJsonArray tracks(const QString &probe, const QString &path) {
     const auto bytes=run(probe,{"-v","error","-show_entries",
-        "stream=codec_name,profile,codec_tag_string,pix_fmt,width,height,duration,r_frame_rate","-of","json",path});
+        "stream=codec_name,profile,codec_tag_string,pix_fmt,width,height,duration,r_frame_rate:stream_tags=alpha_mode","-of","json",path});
     return QJsonDocument::fromJson(bytes).object()["streams"].toArray();
 }
 
@@ -132,6 +132,35 @@ void roundTrip(QDir dir,const QString &probe,bool audio) {
     check(writeMovie(doc,options).status==SequenceStatus::Failed,"Overwrote existing MOV");
 }
 
+void webm(QDir dir,const QString &probe) {
+    if (!webmAlphaError(false).isEmpty() ||
+        !run(ffmpegPath(),{"-hide_banner","-decoders"}).contains(" libvpx-vp9 ")) return;
+    const auto doc=fixture();
+    const bool sound=webmAlphaError(true).isEmpty();
+    MovieOptions o{dir.filePath("Transparent.webm"),false,1,3,doc.size,12,sound,false,true};
+    o.webmAlpha=true;
+    encode(doc,o);
+    const auto streams=tracks(probe,o.path);
+    check(streams.size()==(sound?2:1),"Unexpected WebM stream count");
+    const auto stream=streams.first().toObject();
+    check(stream["codec_name"]=="vp9" &&
+          stream["tags"].toObject()["alpha_mode"]=="1","VP9 alpha was lost");
+    if (sound) check(streams.last().toObject()["codec_name"]=="opus","WebM lost its Opus track");
+    const auto data=run(ffmpegPath(),{"-v","error","-c:v","libvpx-vp9","-i",o.path,"-an",
+                                      "-vf","alphaextract","-f","rawvideo","-"});
+    check(data.size()==3*65*35,"WebM frame count or resolution changed");
+    for (int i=0;i<3;++i) {
+        int x=6;
+        for (int alpha:{0,64,128,192,255}) {
+            const auto value=static_cast<uchar>(data.at(i*65*35+17*65+x));
+            check(std::abs(int(value)-alpha)<=5,"VP9 decoded an incorrect alpha level");
+            x+=13;
+        }
+    }
+    o.path=dir.filePath("Invalid.mov");
+    check(writeMovie(doc,o).status==SequenceStatus::Failed,"Accepted wrong WebM extension");
+}
+
 void safeguards(QDir dir) {
     auto doc=fixture();
     MovieOptions options{dir.filePath("wrong.mp4"),false,1,4,doc.size,12,false,true,true};
@@ -152,17 +181,18 @@ void safeguards(QDir dir) {
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     try {
+        auto probe=QStandardPaths::findExecutable("ffprobe",{QFileInfo(ffmpegPath()).absolutePath()});
+        if (probe.isEmpty()) probe=QStandardPaths::findExecutable("ffprobe");
+        if (probe.isEmpty()) return 77;
+        QTemporaryDir root;
+        check(root.isValid(),"Cannot create movie test folder");
+        webm(QDir(root.path()),probe);
         const auto error=alphaMovieError();
         if (!error.isEmpty()) {
             check(error.contains("PNG"),"Missing transparent PNG fallback advice");
             std::cout<<error.toStdString()<<'\n';
             return 77;
         }
-        auto probe=QStandardPaths::findExecutable("ffprobe",{QFileInfo(ffmpegPath()).absolutePath()});
-        if (probe.isEmpty()) probe=QStandardPaths::findExecutable("ffprobe");
-        if (probe.isEmpty()) return 77;
-        QTemporaryDir root;
-        check(root.isValid(),"Cannot create movie test folder");
         const bool audio=run(ffmpegPath(),{"-hide_banner","-encoders"}).contains(" aac ");
         roundTrip(QDir(root.path()),probe,audio);
         safeguards(QDir(root.path()));

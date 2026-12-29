@@ -110,9 +110,27 @@ bool retimeLayerTracks(Layer &row,const FrameScale &scale,QString &error) {
     }
     if (row.mesh) for (auto &track:row.mesh->offsets)
         if (!remap(track,scale,error)) return false;
+    for (auto &drawing:row.drawings)
+        for (auto &art:drawing.artwork) {
+            if (art.animated() || art.graphic()) {
+                auto sub=artworkLayer(art);
+                if (!retimeLayerTracks(sub,scale,error)) return false;
+                if (art.graphic()) setGraphic(art,sub);
+                art.motion=std::move(sub.motion);
+                art.effects=std::move(sub.effects);
+            }
+            if (art.puppet) for (auto &pin:art.puppet->pins)
+                for (auto *track:{&pin.x,&pin.y,&pin.rotation})
+                    if (!remap(track->keys,scale,error)) return false;
+        }
     for (auto &track:row.morph)
         if (!remap(track,scale,error)) return false;
 
+    if (row.title && (!remap(row.title->trimStart.keys,scale,error) ||
+        !remap(row.title->trimEnd.keys,scale,error))) return false;
+    if (row.vectorArt) for (auto &shape:row.vectorArt->shapes)
+        for (auto *track:{&shape.trimStart,&shape.trimEnd,&shape.corners})
+            if (!remap(track->keys,scale,error)) return false;
     if (row.graphic()) {
         auto &reveal=row.reveal;
         const int end=scale.frame(reveal.start+reveal.duration);

@@ -61,7 +61,7 @@ Document fixture() {
 }
 
 QJsonArray streams(const QString &probe, const QString &path) {
-    auto data = run(probe, {"-v", "error", "-show_entries", "stream=codec_name,width,height,duration,r_frame_rate",
+    auto data = run(probe, {"-v", "error", "-show_entries", "stream=codec_name,channels,width,height,duration,r_frame_rate",
                             "-of", "json", path});
     return QJsonDocument::fromJson(data).object()["streams"].toArray();
 }
@@ -100,6 +100,29 @@ void clicks(const MovieOptions &settings, const QVector<int> &expectedFrames) {
         last = i;
     }
     check(events == expectedFrames.size(), "Missing audio cue");
+}
+
+void stereoExport(const QString &probe,QDir root) {
+    auto doc=Document::create(false,{64,32},12,"Stereo",12);
+    // The first half plays on the left. The second plays on the right.
+    AudioClip clip{"Stereo",QByteArray(4*SampleRate,char(0)),0,0,SampleRate,0,false,{},2};
+    for (int i=0;i<SampleRate;++i)
+        qToLittleEndian<qint16>(qRound(15000*std::sin(.15*i)),clip.pcm.data()+4*i+(i<SampleRate/2?0:2));
+    doc.audio={clip};
+    MovieOptions o{root.filePath("Stereo.mp4"),false,1,12,doc.size,12,true};
+    check(writeMovie(doc,o).status==SequenceStatus::Completed,"Stereo export failed");
+    check(streams(probe,o.path).at(1).toObject()["channels"]==2,"AAC was downmixed");
+    const auto pcm=run(ffmpegPath(),{"-v","error","-i",o.path,"-vn","-ar","44100","-f","s16le","-"});
+    check(pcm.size()>=4*SampleRate,"AAC shortened the stereo mix");
+    for (int ch=0;ch<2;++ch) {
+        int present=0,other=0;
+        for (int i=0;i<SampleRate/4;++i) {
+            const auto *p=pcm.constData()+4*(i+ch*SampleRate/2+SampleRate/8);
+            present+=std::abs(int(qFromLittleEndian<qint16>(p+2*ch)));
+            other+=std::abs(int(qFromLittleEndian<qint16>(p+2*(1-ch))));
+        }
+        check(present>1000000 && other<present/20,"AAC crossed stereo channels");
+    }
 }
 
 void verifyExport(const QString &probe, QDir root) {
@@ -246,6 +269,7 @@ int main(int argc, char **argv) {
         QTemporaryDir root;
         check(root.isValid(), "Cannot create test directory");
         verifyExport(probe, QDir(root.path()));
+        stereoExport(probe,QDir(root.path()));
         longRange(QDir(root.path()));
         safeguards(QDir(root.path()));
         std::cout << "H.264/AAC export passed with 72 decoded frames and synchronized cues\n";

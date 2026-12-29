@@ -1,11 +1,26 @@
 #include "sound.h"
+#include "pen_value.h"
 #include "ui_theme.h"
 #include <QtWidgets>
 #include <algorithm>
 
 namespace cel {
 namespace {
-constexpr int MaxClips = 32;
+// Keep mono sources bit-exact and fold surround down to a stereo pair.
+// Audio-only installs may provide FFmpeg without its stream probe.
+int soundChannels(const QString &path) {
+    QString probe=QStandardPaths::findExecutable("ffprobe",{QFileInfo(ffmpegPath()).absolutePath()});
+    if (probe.isEmpty()) probe=QStandardPaths::findExecutable("ffprobe");
+    if (probe.isEmpty()) return 1;
+    QProcess p;
+    p.start(probe,{"-v","error","-protocol_whitelist","file","-select_streams","a:0",
+                   "-show_entries","stream=channels","-of","csv=p=0",path},QIODevice::ReadOnly);
+    if (!p.waitForFinished(3000)) {
+        if (p.state()!=QProcess::NotRunning) {p.kill();p.waitForFinished(1000);}
+        return 1;
+    }
+    return p.readAllStandardOutput().trimmed().toInt()>1 ? 2 : 1;
+}
 }
 
 std::optional<AudioClip> decodeSound(const QString &path, qint64 start, QString &error, QWidget *parent) {
@@ -18,11 +33,12 @@ std::optional<AudioClip> decodeSound(const QString &path, qint64 start, QString 
     if (!error.isEmpty()) return {};
 
     QProcess process;
-    // Decode one extra sample to distinguish an exact two-minute clip from a truncated one.
+    const int channels=soundChannels(file.absoluteFilePath());
+    // Decode one extra frame to distinguish an exact ten-minute clip from a truncated one.
     const QString filter = QString("aresample=%1,atrim=end_sample=%2").arg(SampleRate).arg(MaxClipSamples + 1);
     const QStringList args{"-v", "error", "-nostdin", "-xerror", "-protocol_whitelist", "file,pipe",
                            "-i", file.absoluteFilePath(), "-map", "0:a:0", "-af", filter,
-                           "-ac", "1", "-ar", QString::number(SampleRate), "-f", "s16le", "pipe:1"};
+                           "-ac", QString::number(channels), "-ar", QString::number(SampleRate), "-f", "s16le", "pipe:1"};
     QEventLoop loop;
     QTimer deadline;
     QByteArray diagnostics;
@@ -50,27 +66,27 @@ std::optional<AudioClip> decodeSound(const QString &path, qint64 start, QString 
         QObject::connect(progress.get(), &QProgressDialog::canceled, &process, &QProcess::kill);
         progress->show();
     }
-    deadline.start(30000);
+    deadline.start(120000);
     process.start(decoder, args, QIODevice::ReadOnly);
     if (process.state() != QProcess::NotRunning) loop.exec();
     if (progress && progress->wasCanceled()) return {};
     if (!error.isEmpty()) return {};
 
     auto pcm = process.readAllStandardOutput();
-    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() || pcm.isEmpty() || pcm.size() % 2) {
+    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() || pcm.isEmpty() || pcm.size() % (2*channels)) {
         error = "Could not decode the selected audio track. " + QString::fromUtf8(diagnostics).trimmed();
         return {};
     }
-    if (pcm.size() > MaxClipSamples * 2) {
-        error = "Choose an audio clip up to two minutes long.";
+    if (pcm.size() > MaxClipSamples * 2 * channels) {
+        error = "Choose an audio clip up to ten minutes long.";
         return {};
     }
-    const int count = int(pcm.size() / 2);
-    return AudioClip{file.fileName(), std::move(pcm), start, 0, count};
+    const int count = int(pcm.size() / (2*channels));
+    return AudioClip{file.fileName(), std::move(pcm), start, 0, count,0,false,{},channels};
 }
 
 bool importSound(QWidget *parent, Document &doc, int frame) {
-    if (doc.audio.size() >= MaxClips) {
+    if (doc.audio.size() >= MaxSoundClips) {
         QMessageBox::warning(parent, "Import sound", "A scene supports up to 32 audio clips.");
         return false;
     }
@@ -153,7 +169,7 @@ public:
 };
 } // namespace
 
-bool editSound(QWidget *parent, Document &doc, int frame) {
+bool editSound(QWidget *parent, Document &doc, int frame,int preferred) {
     if (doc.audio.isEmpty()) {
         QMessageBox::information(parent, "Edit sound", doc.hasSound(true) ?
             "This audio is inside a symbol. Select its layer and choose Symbols → Edit source to edit the clips." :
@@ -182,20 +198,27 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
         box->setSingleStep(1. / doc.fps);
         box->setSuffix(" s");
         box->setKeyboardTracking(false);
+        box->setAccessibleName(label);
+        box->setProperty("penRate",1./(8*doc.fps));
+        penValue(box);
         form->addRow(label, box);
         return box;
     };
     auto *start = seconds("Timeline start");
+    start->setObjectName("soundStart");
     start->setMaximum(MaxFrames); // Absolute seconds, even after a frame-rate change.
     auto *offset = seconds("Source offset");
     offset->setObjectName("sourceOffset");
     auto *duration = seconds("Duration");
+    duration->setObjectName("soundDuration");
     duration->setMinimum(1. / SampleRate);
     auto *gain = new QDoubleSpinBox;
     gain->setObjectName("gainDb");
     gain->setRange(-60, 12);
     gain->setDecimals(2);
     gain->setSuffix(" dB");
+    gain->setAccessibleName("Base gain");
+    penValue(gain);
     form->addRow("Base gain", gain);
     gain->setToolTip("Used when the clip has no volume keys.");
     auto *mute = new QCheckBox("Mute clip");
@@ -230,10 +253,15 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
     position->setToolTip("Time from the start of this clip. Each step is one project frame.");
     position->setSingleStep(1./doc.fps);
     position->setKeyboardTracking(false);
+    position->setAccessibleName("Volume key time");
+    position->setProperty("penRate",1./(8*doc.fps));
+    penValue(position);
     auto *level=new QDoubleSpinBox;
     level->setObjectName("keyGain");
     level->setRange(-96,12);
     level->setSuffix(" dB");
+    level->setAccessibleName("Volume key gain");
+    penValue(level);
     auto *insert=new QPushButton("Set key");
     insert->setObjectName("setGainKey");
     auto *erase=new QPushButton("Delete key");
@@ -244,11 +272,14 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
     auto *fades=new QHBoxLayout;
     auto *span=new QDoubleSpinBox;
     span->setObjectName("fadeSeconds");
-    span->setRange(.001,120);
+    span->setRange(.001,MaxMediaSeconds);
     span->setDecimals(3);
     span->setSingleStep(.05);
     span->setValue(.35);
     span->setSuffix(" s");
+    span->setAccessibleName("Fade duration");
+    span->setProperty("penRate",.01);
+    penValue(span);
     auto *fadeIn=new QPushButton("Fade in");
     auto *fadeOut=new QPushButton("Fade out");
     for (auto *button : {insert,erase,clear,fadeIn,fadeOut}) button->setAutoDefault(false);
@@ -347,7 +378,7 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
         const bool inside = cut > clip.start && cut < clip.start + clip.count;
         trimLeft->setEnabled(inside);
         trimRight->setEnabled(inside);
-        split->setEnabled(inside && clips.size() < MaxClips);
+        split->setEnabled(inside && clips.size() < MaxSoundClips);
         const int first = int(((qint64(clip.start) + 1) * doc.fps - 1) / SampleRate) + 1;
         const int last = int((qint64(clip.start + clip.count) * doc.fps - 1) / SampleRate) + 1;
         QString text = QString("Frames %1–%2").arg(first).arg(last);
@@ -359,9 +390,9 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
             const auto &clip = clips.at(index);
             const QSignalBlocker a(start), b(offset), c(duration), d(gain), e(mute);
             start->setValue(double(clip.start) / SampleRate);
-            offset->setMaximum(double(clip.pcm.size() / 2 - 1) / SampleRate);
+            offset->setMaximum(double(clip.samples() - 1) / SampleRate);
             offset->setValue(double(clip.offset) / SampleRate);
-            duration->setMaximum(double(clip.pcm.size() / 2 - clip.offset) / SampleRate);
+            duration->setMaximum(double(clip.samples() - clip.offset) / SampleRate);
             duration->setValue(double(clip.count) / SampleRate);
             gain->setValue(clip.gainDb);
             mute->setChecked(clip.muted);
@@ -384,7 +415,7 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
     QObject::connect(offset, &QDoubleSpinBox::valueChanged, &dialog, [&](double time) {
         auto &clip = current();
         clip.offset = qRound(time * SampleRate);
-        duration->setMaximum(double(clip.pcm.size() / 2 - clip.offset) / SampleRate);
+        duration->setMaximum(double(clip.samples() - clip.offset) / SampleRate);
         summarize();
     });
     QObject::connect(duration, &QDoubleSpinBox::valueChanged, &dialog, [&](double time) {
@@ -394,27 +425,15 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
     QObject::connect(gain, &QDoubleSpinBox::valueChanged, &dialog, [&](double value) { current().gainDb = value; graph->pick(graph->cursor); });
     QObject::connect(mute, &QCheckBox::toggled, &dialog, [&](bool value) { current().muted = value; stop(); listen->setEnabled(!value); });
     QObject::connect(move, &QPushButton::clicked, &dialog, [&] { start->setValue(double(cut) / SampleRate); });
-    QObject::connect(trimRight, &QPushButton::clicked, &dialog, [&] {
-        duration->setValue(double(cut - current().start) / SampleRate);
-    });
-    QObject::connect(trimLeft, &QPushButton::clicked, &dialog, [&] {
-        auto &clip = current();
-        const int removed = int(cut - clip.start);
-        clip.start = cut;
-        clip.offset += removed;
-        clip.count -= removed;
-        showClip(clipList->currentIndex());
-    });
-    QObject::connect(split, &QPushButton::clicked, &dialog, [&] {
+    auto applyCut=[&](SoundCut how) {
         const int index = clipList->currentIndex();
-        auto tail = current();
-        current().count = int(cut - tail.start);
-        tail.start = cut;
-        tail.offset += current().count;
-        tail.count -= current().count;
-        clips.insert(index + 1, std::move(tail));
-        refreshList(index + 1);
-    });
+        if (!cutSound(clips,index,cut,how)) return;
+        if (how==SoundCut::Split) refreshList(index+1);
+        else showClip(index);
+    };
+    QObject::connect(trimRight,&QPushButton::clicked,&dialog,[&]{ applyCut(SoundCut::TrimEnd); });
+    QObject::connect(trimLeft,&QPushButton::clicked,&dialog,[&]{ applyCut(SoundCut::TrimStart); });
+    QObject::connect(split,&QPushButton::clicked,&dialog,[&]{ applyCut(SoundCut::Split); });
     QObject::connect(remove, &QPushButton::clicked, &dialog, [&] {
         const int index = clipList->currentIndex();
         clips.removeAt(index);
@@ -423,13 +442,14 @@ bool editSound(QWidget *parent, Document &doc, int frame) {
     int selected = int(clips.size()) - 1;
     while (selected && (clips.at(selected).start > cut || clips.at(selected).start + clips.at(selected).count <= cut))
         --selected;
-    refreshList(selected);
+    refreshList(preferred>=0 && preferred<clips.size() ? preferred : selected);
     if (dialog.exec() != QDialog::Accepted || clips == doc.audio) return false;
     doc.audio = std::move(clips);
     return true;
 }
 
 void SoundPlayer::Stream::reset(const Scene &scene, int rate, qint64 first, qint64 count,const QVector<Symbol> &symbols) {
+    reversed=false;
     cursor = end = 0;
     source={};
     library.clear();
@@ -443,8 +463,11 @@ void SoundPlayer::Stream::reset(const Scene &scene, int rate, qint64 first, qint
 
 QByteArray SoundPlayer::Stream::take() {
     const auto count = std::min<qint64>(end - cursor, 3 * SampleRate);
-    auto pcm = mixSceneRange(source,library,fps,cursor,count,true);
-    cursor += count;
+    auto pcm = mixSceneRange(source,library,fps,reversed ? end-count : cursor,count,true,2);
+    if (reversed) {
+        reversePcm(pcm,2);
+        end-=count;
+    } else cursor+=count;
     return pcm;
 }
 
@@ -455,21 +478,21 @@ struct SoundPlayer::Backend {
 
     Backend() {
         QObject::connect(&player, &QProcess::bytesWritten, &player, [this] {
-            if (stream.cursor >= stream.end || player.bytesToWrite() > 2 * SampleRate) return;
+            if (stream.cursor >= stream.end || player.bytesToWrite() > 4 * SampleRate) return;
             player.write(stream.take());
             if (stream.cursor >= stream.end) player.closeWriteChannel();
         });
     }
 
-    void begin(const QByteArray &pcm) {
-        if (pcm.isEmpty() || pcm.size() % 2) return;
+    void begin(const QByteArray &pcm,int channels=2) {
+        if (!validPcm(pcm,channels)) return;
         const auto ffplay = QStandardPaths::findExecutable("ffplay");
         if (ffplay.isEmpty()) {
             qWarning() << "Install ffplay for audio preview.";
             return;
         }
         player.start(ffplay, {"-v", "error", "-autoexit", "-nodisp", "-f", "s16le",
-                              "-ar", QString::number(SampleRate), "-ch_layout", "mono", "-i", "pipe:0"});
+                              "-ar", QString::number(SampleRate), "-ch_layout", channels==1?"mono":"stereo", "-i", "pipe:0"});
         player.write(pcm);
         if (stream.cursor >= stream.end) player.closeWriteChannel();
     }
@@ -491,14 +514,15 @@ void SoundPlayer::stop() {
     player.waitForFinished(500);
 }
 
-void SoundPlayer::play(const QByteArray &pcm) {
+void SoundPlayer::play(const QByteArray &pcm,int channels) {
     stop();
-    backend->begin(pcm);
+    backend->begin(pcm,channels);
 }
 
-void SoundPlayer::playRange(const Scene &scene, int fps, qint64 firstSample, qint64 sampleCount,const QVector<Symbol> &library) {
+void SoundPlayer::playRange(const Scene &scene, int fps, qint64 firstSample, qint64 sampleCount,const QVector<Symbol> &library,bool reverse) {
     stop();
     backend->stream.reset(scene, fps, firstSample, sampleCount,library);
+    backend->stream.reversed=reverse;
     backend->begin(backend->stream.take());
 }
 #endif

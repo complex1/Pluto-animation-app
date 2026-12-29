@@ -2,6 +2,7 @@
 
 #include "ui_theme.h"
 #include <QIcon>
+#include <QIconEngine>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmapCache>
@@ -20,14 +21,14 @@ enum class Glyph {
     Reveal, Edit, Text, Import, Input, Magnet, Move, Symmetry, Path, Clip,
     Previous, Next, Graphic, Demo, KeyList, Frame, Parent,
     Eraser, Hand, Fill, Transform, Liquify, Gradient, Colors, Background, Layers, Spacing, SpacingLine, Pin, Sheet, References, Grayscale, Workspace, Keyboard,
-    Navigator, AutoFit, MirrorX, MirrorY, Level, Mask
+    Navigator, AutoFit, MirrorX, MirrorY, Level, Mask, Smudge
 };
 
-inline QIcon workspaceIcon(Glyph glyph, QColor tint=QColor("#D5D9DF")) {
+inline QPixmap glyphPixmap(Glyph glyph, QColor tint) {
     // Only one drawing per icon/tint, even if the playhead updates at 36 fps.
     const auto cacheKey=QString("pluto-%1-%2").arg(int(glyph)).arg(tint.rgba());
     QPixmap cached;
-    if (QPixmapCache::find(cacheKey,&cached)) return QIcon(cached);
+    if (QPixmapCache::find(cacheKey,&cached)) return cached;
     QPixmap px(48,48);
     px.fill(Qt::transparent);
     QPainter p(&px);
@@ -320,6 +321,18 @@ inline QIcon workspaceIcon(Glyph glyph, QColor tint=QColor("#D5D9DF")) {
         p.setBrush(tint);
         for (int x : {5,19}) for (int y : {5,19}) p.drawRect(QRectF(x-1.5,y-1.5,3,3));
         p.drawLine(9,12,15,12);p.drawLine(12,9,12,15);break;
+    case Glyph::Smudge: {
+        // Fingertip pulling a short trail of pigment.
+        QPainterPath finger({21,9});
+        finger.lineTo(12,17);
+        finger.cubicTo(7,21,3,15,7,11);
+        finger.lineTo(16,3);
+        p.drawPath(finger);
+        p.drawLine(11,8,15,12);
+        p.drawLine(3,20,13,20);
+        p.drawLine(3,16,5,16);
+        break;
+    }
     case Glyph::Liquify: {
         QPainterPath whirl({12,12});
         whirl.cubicTo(9,9,16,7,16,12);
@@ -332,7 +345,48 @@ inline QIcon workspaceIcon(Glyph glyph, QColor tint=QColor("#D5D9DF")) {
     p.end();
     px.setDevicePixelRatio(2);
     QPixmapCache::insert(cacheKey,px);
-    return QIcon(px);
+    return px;
+}
+
+// Long-lived buttons and actions must follow the active workspace too.
+class WorkspaceGlyph final : public QIconEngine {
+    Glyph glyph;
+    QColor color;
+    const ui::Role *role=nullptr;
+public:
+    WorkspaceGlyph(Glyph g,QColor c):glyph(g),color(c) {
+        for (auto *r:ui::roles) if (c==r->color) {role=r;break;}
+    }
+    QIconEngine *clone() const override {return new WorkspaceGlyph(*this);}
+    QPixmap pixmap(const QSize &size,QIcon::Mode mode,QIcon::State state) override {
+        if (size.isEmpty()) return {};
+        QPixmap result(size);
+        result.fill(Qt::transparent);
+        QPainter painter(&result);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        paint(&painter,result.rect(),mode,state);
+        painter.end();
+        return result;
+    }
+    QPixmap scaledPixmap(const QSize &size,QIcon::Mode mode,QIcon::State state,qreal scale) override {
+#if QT_VERSION < QT_VERSION_CHECK(6,8,0)
+        auto px=pixmap(size,mode,state);
+#else
+        auto px=pixmap(size*scale,mode,state);
+#endif
+        px.setDevicePixelRatio(scale);
+        return px;
+    }
+    void paint(QPainter *p,const QRect &r,QIcon::Mode mode,QIcon::State) override {
+        p->save();
+        if (mode==QIcon::Disabled) p->setOpacity(.45*p->opacity());
+        const auto image=glyphPixmap(glyph,role ? role->color : color);
+        p->drawPixmap(r,image,image.rect());
+        p->restore();
+    }
+};
+inline QIcon workspaceIcon(Glyph glyph,QColor tint=QColor(ui::glyph)) {
+    return QIcon(new WorkspaceGlyph(glyph,tint));
 }
 
 inline void iconButton(QPushButton *b, Glyph icon, QString hint={}, int side=30) {

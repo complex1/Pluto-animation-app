@@ -18,12 +18,41 @@ LiveBackground::LiveBackground(Session &session,QWidget *parent)
     header->addWidget(close);
     connect(close,&QPushButton::clicked,this,[this]{if(closeRequested)closeRequested();});
     box->addLayout(header);
+    auto *matte=new QComboBox;
+    matte->setObjectName("canvasBackdrop");
+    matte->setAccessibleName("Preview backdrop");
+    matte->setToolTip("Only visible behind transparent paint on this canvas. Never exported.");
+    matte->addItems({"Checkerboard","White","Black"});
+    matte->setCurrentIndex(1);
+    auto *line=new QHBoxLayout;
+    line->addWidget(new QLabel("View only"));
+    line->addWidget(matte,1);
+    box->addLayout(line);
+    connect(matte,&QComboBox::currentIndexChanged,this,[this](int i){if (backdropChanged) backdropChanged(i);});
+    box->addWidget(new QLabel("Project background"));
     clear=new QPushButton("Transparent");
     clear->setObjectName("backgroundClear");
     clear->setIcon(workspaceIcon(Glyph::Background));
     clear->setCheckable(true);
     connect(clear,&QPushButton::clicked,this,[this](bool on){change(on?QColor():editor->color(),true);});
     box->addWidget(clear);
+    infinite=new QCheckBox("Infinite background");
+    infinite->setObjectName("infiniteBackground");
+    infinite->setToolTip("Fill beyond the canvas when the camera moves outside it");
+    include=new QCheckBox("Include in symbols");
+    include->setObjectName("includeBackgroundInSymbols");
+    include->setToolTip("Show the background when this source is placed in a scene");
+    for (auto *control:{infinite,include}) {
+        box->addWidget(control);
+        connect(control,&QCheckBox::clicked,this,[this,control](bool on){
+            if (prepare) prepare();
+            auto next=s.project.doc;
+            if (control==infinite) next.infiniteBackground=on;
+            else next.includeBackgroundInSymbols=on;
+            commit(std::move(next));
+            sync();
+        });
+    }
     editor=new InlineColor;
     editor->setObjectName("backgroundColor");
     editor->changed=[this](QColor c,bool final){change(c,final);};
@@ -47,6 +76,9 @@ LiveBackground::LiveBackground(Session &session,QWidget *parent)
 void LiveBackground::sync() {
     if (previewing) return;
     const auto c=s.project.doc.background;
+    infinite->setChecked(s.project.doc.infiniteBackground);
+    include->setChecked(s.project.doc.includeBackgroundInSymbols);
+    include->setVisible(!s.project.doc.excludedSources.isEmpty());
     clear->setChecked(!c.isValid());
     if (c.isValid()) editor->setColor(c);
 }

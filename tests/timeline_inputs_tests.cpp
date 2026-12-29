@@ -166,18 +166,25 @@ void rate() {
 
 void loop() {
     Studio a;
+    a.inputs.drawingRange=[] {return QPair{3,7};};
     a.inputs.open(Mode::Loop,19,100,72,24,{9,60,true});
     a.checkLayout();
     auto *last=a.get<QSpinBox>("Last");
     auto *rewind=a.get<QCheckBox>("Rewind");
+    auto *mode=a.get<QComboBox>("Playback");
+    CHECK(mode->currentIndex()==int(PreviewMode::Loop));
+    mode->setCurrentIndex(int(PreviewMode::Boomerang));
     CHECK(a.first()->value()==10 && last->value()==61 && last->maximum()==72 && rewind->isChecked());
     a.type(last,"25");
     a.key(last,Qt::Key_Return);
+    CHECK(a.range.mode==PreviewMode::Boomerang);
     CHECK(a.loops==1 && a.range.first==9 && a.range.last==24 && a.range.returnToStart);
     a.first()->setValue(50);
     CHECK(last->value()==50);
     last->setValue(9);
     CHECK(a.first()->value()==9);
+    a.click("Selection");
+    CHECK(a.first()->value()==4 && last->value()==8 && mode->currentIndex()==int(PreviewMode::Loop));
     a.click("Full");
     CHECK(a.first()->value()==1 && last->value()==72);
     a.click("In");

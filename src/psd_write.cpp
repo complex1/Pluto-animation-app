@@ -1,4 +1,5 @@
 #include "psd.h"
+#include "psd_animation.h"
 #include <QColorSpace>
 #include <QtEndian>
 #include <array>
@@ -100,7 +101,8 @@ struct Writer {
         u32(text.size());
         for (QChar c:text) u16(c.unicode());
     }
-    void header(QSize size) {
+    void header(const PsdFile &file) {
+        const auto size=file.size;
         data.append("8BPS");
         u16(1);
         data.append(6,'\0');
@@ -131,10 +133,19 @@ struct Writer {
         u32(1);
         end(version);
         data.append('\0'); // image resource sizes exclude even padding
+        data.append(psdTimelineResource(file));
+        if (!file.source.isEmpty()) {
+            data.append("8BIM");
+            u16(PlutoPsdResource);
+            u16(0);
+            u32(file.source.size());
+            data.append(file.source);
+            if (file.source.size()%2) data.append('\0');
+        }
         end(resources);
     }
 
-    void record(Record &rec,int id) {
+    void record(Record &rec,int id,const PsdFile &file) {
         const PsdLayer divider{QStringLiteral("</Layer group>"),{},{}};
         const auto &layer=rec.layer ? *rec.layer : divider;
         const auto &stack=layer.stack;
@@ -184,6 +195,7 @@ struct Writer {
             u32(!rec.layer ? 3 : stack.collapsed ? 2 : 1);
             if (rec.layer) data.append("8BIM").append(psdBlendKey(stack.blend));
         }
+        data.append(psdLayerMetadata(file,layer,id));
         end(extra);
     }
 
@@ -230,12 +242,12 @@ struct Writer {
     }
 
     bool write(const PsdFile &file,QVector<Record> &records) {
-        header(file.size);
+        header(file);
         const auto layerMask=begin();
         const auto info=begin();
         u16(-records.size()); // negative count marks merged alpha as transparency
         int id=1;
-        for (auto &rec:records) record(rec,id++);
+        for (auto &rec:records) record(rec,id++,file);
         for (const auto &rec:records) {
             const auto image=rec.layer ? rec.layer->image.convertToFormat(QImage::Format_RGBA8888) : QImage{};
             if (image.isNull() && rec.layer && !rec.layer->image.isNull()) return false;
@@ -269,6 +281,7 @@ std::optional<Blend> psdBlendMode(QByteArrayView key) {
 }
 
 QByteArray encodePsd(const PsdFile &file,QString &error) {
+    if (file.source.size()>MaxPsdBytes) {error="Embedded project exceeds the PSD limit.";return {};}
     QVector<Record> records;
     error=prepare(file,records);
     if (!error.isEmpty()) return {};

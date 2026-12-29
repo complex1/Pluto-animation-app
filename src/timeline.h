@@ -13,6 +13,7 @@ class QTimer;
 class QScrollArea;
 
 namespace cel {
+enum class SoundCut;
 class Timeline final : public QWidget {
 public:
     explicit Timeline(Document &doc);
@@ -22,19 +23,34 @@ public:
     std::function<void(int percent)> zoomChanged;
     std::function<void(int)> propertySelected;
     std::function<void(int effectIndex,int paramIndex)> effectPropertySelected;
+    std::function<void(int pin,int channel)> puppetPropertySelected;
     std::function<void()> editGraphic, editAudio, prepare, showPoses, editGroupPlayback;
+    std::function<bool()> resolveTransform;
     std::function<void(const QString &)> notice;
     std::function<void(QString,int,int,int,std::function<void(int)>)> requestNumber;
     std::function<void(int,QPoint)> layerMenu;
     std::function<void()> findLayer,addLayer;
     std::function<void(int first,int last)> rangeChanged;
     std::function<void(int path,int point)> openSpacing; // -1 for the layer label
+    std::function<void()> showMarkers;
+    std::function<void(int)> editClip;
+    std::function<void()> soundFocusChanged;
+    bool soundSelected() const;
+    void focusSound(int index);
+    void splitSound();
+    void removeSound();
+    void splitClip();
+    void setHold(int frames=0);
+    void setClipField(bool duration);
+    void retimeSelection(bool reverse);
+    void setThumbnails(bool on) {showThumbnails=on;update();}
     std::function<void(int frame)> pinOnion;
     // Nearest reference first on each side. The editor owns the pin state.
     void setOnionFrames(QVector<int> before,QVector<int> after,QColor beforeColor,QColor afterColor,
                         bool priorPinned,bool nextPinned);
     void setSpacingFocus(int path,bool editing);
     void setPlaybackRange(int first,int last);
+    double frameWidth() const {return unit();}
     int trackLabelWidth() const {return labelWidth;}
     void setTrackLabelWidth(int width);
     void renameLayer(int row);
@@ -44,16 +60,35 @@ public:
     QMenu *keyMenu();
     void setMotionMode(bool on);
     bool motionMode() const { return motion; }
+    void setPenSelect(bool on);
+    bool penSelect() const { return penSelecting; }
+    int penSelectCount() const { return int(motion ? selectedKeys.size() : marked.size()); }
+    std::function<void(int)> penSelectChanged;
     void setProperty(int channel);
     // -1 leaves FX mode. -2 shows the layer without a selected effect.
     // A parameter of -1 refers to the effect's color and alpha.
     void setEffectFocus(int effectIndex,int paramIndex);
     void setEffectPreview(const Document *draft);
+    void setArtworkFocus(int art);
+    void setRevealEditing(bool enabled) {
+        if (editReveal!=enabled) {editReveal=enabled;update();}
+    }
+    int focusedArt=-1;
+    const Artwork *keyArtwork() const;
+    bool canKeyArt(int frame) const;
+    // A negative drawing ID exits the pin lanes. Pin -1 has no active property.
+    void setPuppetFocus(int drawingId,int art,int pin,int channel);
     bool effectAnchorFirst = true;
+    bool manualFirst=false;
+    void setKeyFilters(bool all,bool keyed,bool alwaysSummary,bool focusEffectOnly);
+    std::function<void(bool all,bool keyed)> keyFiltersChanged;
     void revealFocusedProperty() { revealProperty(); }
+    bool hasSelectedKeys() const {return !selectedKeys.isEmpty();}
     void deleteSelectedKeys();
     void copySelectedKeys();
-    void pasteKeys();
+    void pasteKeys(bool preview=false);
+    std::function<void()> editKeyCurve;
+    std::function<void(int end,int previous,QVector<int> channels)> editKeyLoop;
     bool editSelected(ExposureEdit action);
     QSet<int> selectedDrawings() const { return motion ? QSet<int>{} : selection(); }
     void sync(int row, int frame);
@@ -61,8 +96,10 @@ public:
     void revealSelectedRow();
     void cancelDrag();
     void resetSelection(bool preserveAudio=false);
+    void resetThumbnails() {thumbnails.clear();}
     void setAudioRevision(quint64 revision,bool pixelsOnly=false) {
         if ((!pixelsOnly && revision!=audioRevision) || doc.activeScene!=audioScene) peaks.clear();
+        if (!pixelsOnly) artworkRevision=revision;
         audioRevision=revision;
         audioScene=doc.activeScene;
     }
@@ -143,18 +180,35 @@ private:
     QString spacingTip(QPoint pos) const;
     void paintSpacing(QPainter &,int y) const;
     void paintSpacingLabel(QPainter &,int y) const;
-    enum class Action { None, Scrub, Move, Start, End, Box, KeyMove, KeyBox, TimeMove };
+    enum class Action { None, Scrub, Move, Start, End, Box, KeyMove, KeyBox, TimeMove, Sound, Clip, RevealEdge };
+    bool editReveal=false;
+    Reveal originalReveal,previewReveal;
+    int revealEdge(int row,QPointF point) const;
+    void dragReveal(double x);
     struct Drag {
         Action action = Action::None;
         QPointF anchor, cursor;
         int row = 0, frame = 0, drawingId = 0;
         QSet<int> original;
         bool extend = false;
+        bool penSweep = false;
     };
+    struct ClipDrag {
+        int scene=-1;
+        ClipEdit edit=ClipEdit::Move;
+        TimelineClip initial{};
+        ClipSpan preview{};
+    } clipDrag;
+    ClipEdit clipHit(ClipSpan span,double x) const;
+    void dragClip(double x);
+    void releaseClip(double x);
+    QRectF clipField(int row,ClipSpan span,bool duration) const;
+    void clipMenu(int row,int frame,QPoint global);
     struct Drop {
         TimingResult change;
         QRectF target;
         int guide = -1;
+        int keys = 0;
     };
 
     static constexpr int laneHeight = 24, timeLane = -2, effectHeading = -3;
@@ -179,9 +233,19 @@ private:
     bool motion = false, routingKeys = false;
     int property = PositionX;
     int focusEffect = -1, focusParam = 0;
+    int puppetDrawing=-1,puppetArt=-1,puppetPin=-1,puppetChannel=PositionX;
+    std::optional<PuppetPinTrack> lanePin;
+    KeyClip puppetClipboard;
+    bool editingPuppet() const {return puppetDrawing>=0;}
+    const Drawing *pinDrawing() const;
+    const PuppetPinTrack *focusedPin() const;
+    bool canKeyPin(int frame) const;
+    Document pinKeySource() const;
+    KeyResult editTimelineKeys(KeyEdit edit) const;
+    int activeChannel() const {return editingPuppet()?puppetChannel:property;}
     bool editingEffects() const { return focusEffect!=-1; }
     Lane focusedLane() const {
-        return {currentRow,editingEffects() ? focusParam : property,focusEffect};
+        return {currentRow,editingEffects() ? focusParam : activeChannel(),focusEffect};
     }
     QHash<int,Effects> laneStacks;
     std::optional<Effects> effectDraft;
@@ -191,9 +255,19 @@ private:
     void setEffectEase(Ease);
     QMenu *keyContext;
     QAction *allLayers, *keyedOnly;
+    bool summaryAlways=true,selectedEffectOnly=false;
+    bool visibleEffect(int row,int effect) const {
+        return !selectedEffectOnly || row!=currentRow || focusEffect<0 || effect==focusEffect;
+    }
     QSet<int> folded; // Layer IDs. A summary remains visible when folded.
     QVector<Lane> lanes;
     KeySet selectedKeys, originalKeys;
+    KeySet pasteGhosts,pasteConflicts;
+    void previewKeyPaste(const KeyClip &,bool preview);
+    struct LoopSpan {int last,previous; QVector<int> channels;};
+    std::optional<LoopSpan> loopSpan() const;
+    void editSpan(std::function<void(Motion &,int)> change);
+    QRectF spanButton(int first,int last,int y) const;
     KeyClip keyClipboard;
     int keyDelta = 0;
     std::optional<KeyResult> keyPreview;
@@ -229,17 +303,49 @@ private:
     QMenu *context;
     QAction *magnet, *moveKeys;
     QSet<int> marked;
+    bool penSelecting=false;
+    void notifyPenSelect();
     DrawingBlock clipboard;
     Drag drag;
     std::optional<Drop> preview;
     QVector<AudioClip> audioSource;
-    quint64 audioRevision=0;
+    quint64 audioRevision=0,artworkRevision=0;
     int audioScene=-1;
     int mixedRate = 0, mixedLength = 0, mixedPixels = 0;
-    QCache<int,QVector<int>> peaks{128};
-    bool soundVisible=false;
+    QCache<qint64,QVector<int>> peaks{256};
+    bool showThumbnails=true;
+    QCache<quint64,QImage> thumbnails{256};
+    void paintThumbnail(QPainter &,const Drawing &,QRectF);
+    int soundFirst=0,soundCount=0,soundRows=0;
+    int soundFocus=-1,soundScene=-1;
+    AudioClip focusedClip;
+    bool showGain=false;
+    enum class GainDrag { None, Point, FadeIn, FadeOut };
+    struct SoundDrag {
+        int index=-1,scene=-1,edge=0;
+        AudioClip original,preview;
+        GainDrag gain=GainDrag::None;
+        int sample=0;
+    } sound;
+    struct RestorePreview {
+        int index=-1;
+        AudioClip proposed;
+        QVector<QPair<qint64,qint64>> overlaps;
+    } restoring;
+    int soundAt(double y) const;
+    bool gainButton(double x) const {return x>=labelWidth-84 && x<labelWidth-58;}
+    int fadeHit(int i,QPointF pos) const;
+    void gainMove(QPointF pos);
+    void paintGain(QPainter &,const AudioClip &,int y) const;
+    bool soundScissors(double localX) const {return localX>=labelWidth-58 && localX<labelWidth-30;}
+    void cutFocusedSound(SoundCut how,int frame);
+    void soundMenu(int index,int frame,QPoint global);
+    int soundEdge(int index,double x) const;
+    void soundMove(double x);
+    void soundPage(int delta);
+    void soundEdit(int index);
     int soundTop() const { return ruler + (doc.spacing.paths.isEmpty() ? 0 : laneHeight); }
-    int markerTop() const { return soundTop() + (soundVisible ? 36 : 0); }
+    int markerTop() const { return soundTop() + 36*soundRows; }
     int trackTop() const { return markerTop() + (doc.markers.isEmpty() ? 0 : laneHeight); }
     void paintSound(QPainter &p, int top);
 

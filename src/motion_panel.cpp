@@ -1,6 +1,9 @@
 #include "motion_panel.h"
+#include "pen_value.h"
+#include "key_intent.h"
 #include "ui_theme.h"
 #include "curve_editor.h"
+#include "inline_curve.h"
 #include "workspace_icons.h"
 #include <QtWidgets>
 #include <algorithm>
@@ -24,14 +27,27 @@ QLabel *heading(QString label) {
 MotionPanel::MotionPanel(Session &session) : s(session) {
     auto *side = new QVBoxLayout(this);
     side->setContentsMargins(13,8,13,10);
-    side->setSpacing(5);
+    side->setSpacing(3);
     auto *title = new QHBoxLayout;
     kind = heading("LAYER MOTION");
     title->addWidget(kind);
     title->addStretch();
+    mini=button("","Show or hide live camera output");
+    mini->setObjectName("cameraMini");
+    iconButton(mini,Glyph::Preview,{},24);
+    mini->setCheckable(true);
+    title->addWidget(mini);
     state = heading("");
     title->addWidget(state);
     side->addLayout(title);
+    framing=new QLabel;
+    framing->setFixedHeight(112);
+    framing->setAlignment(Qt::AlignCenter);
+    framing->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    framing->setStyleSheet(ui::style("background:@well;border-radius:4px;"));
+    framing->setAccessibleName("Live camera output");
+    side->addWidget(framing);
+    connect(mini,&QPushButton::toggled,this,&MotionPanel::updateImage);
     rows = new QComboBox;
     rows->setAccessibleName("Animation target");
     rows->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -61,6 +77,31 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
         });
     }
     side->addLayout(keys);
+    auto *locks=new QHBoxLayout;
+    locks->setSpacing(3);
+    side->addLayout(locks);
+    auto *axes=new QButtonGroup(this);
+    for (const auto &axis:QStringList{"Free","X","Y"}) {
+        auto *b=button(axis,axis=="Free"?"Move on both axes":"Move along "+axis+" only");
+        b->setObjectName("motionAxis"+axis);
+        b->setCheckable(true);
+        b->setFixedHeight(36);
+        b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        axes->addButton(b,int(axes->buttons().size()));
+        locks->addWidget(b,1);
+    }
+    axes->button(0)->setChecked(true);
+    auto *snap=button("Snap","Constrain movement, snap rotation and path handles to 15°, scale to 5% and pivot to pixels");
+    snap->setObjectName("motionSnap");
+    snap->setIcon(workspaceIcon(Glyph::Magnet));
+    snap->setCheckable(true);
+    snap->setFixedHeight(36);
+    locks->addWidget(snap);
+    auto updateConstraints=[this,axes,snap]{
+        if (constraints) constraints(axes->checkedId(),snap->isChecked());
+    };
+    connect(axes,&QButtonGroup::idClicked,this,updateConstraints);
+    connect(snap,&QPushButton::toggled,this,updateConstraints);
     auto *fields = new QGridLayout;
     fields->setSpacing(3);
     fields->setColumnStretch(1,1);
@@ -72,6 +113,7 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
         label->setFixedWidth(83);
         fields->addWidget(label,i,0);
         auto *field = values[i] = new QDoubleSpinBox;
+        field->setObjectName("motionChannel"+QString::number(i));
         field->setRange(channelMin(i),channelMax(i));
         field->setKeyboardTracking(false);
         field->setSuffix(i==Rotation ? "°" : i==ScaleX || i==ScaleY || i==Opacity ? " %" : " px");
@@ -80,11 +122,14 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
         field->setMinimumWidth(106);
         field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
         if (i==PivotX || i==PivotY) field->setToolTip("Pivot offset from canvas center");
-        if (i==Opacity) field->setToolTip("Multiplies the layer opacity");
+        if (i==Opacity) field->setToolTip("Effective layer opacity. Animated edits write at the playhead.");
         field->installEventFilter(this);
+        field->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        field->setFixedHeight(36);
+        penValue(field);
         fields->addWidget(field,i,1);
         auto *key = diamonds[i] = button("","Toggle "+channelName(i)+" key");
-        iconButton(key,Glyph::Key,{},27);
+        iconButton(key,Glyph::Key,{},36);
         key->setCheckable(true);
         fields->addWidget(key,i,2);
         connect(label,&QPushButton::clicked,this,[this,i]{focusProperty(i);});
@@ -92,6 +137,22 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
         connect(key,&QPushButton::clicked,this,[this,i]{focusProperty(i); toggleKey();});
     }
     side->addLayout(fields);
+    intent=button("","Choose an existing key to edit at its own frame");
+    intent->setObjectName("motionKeyIntent");
+    intent->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    intent->setFixedHeight(24);
+    side->addWidget(intent);
+    connect(intent,&QPushButton::clicked,this,[this]{
+        const auto keys=s.propertyMotion().tracks[current].keys;
+        if (keys.isEmpty() || !seek) return;
+        QMenu menu;
+        menu.addSection("Edit existing · "+channelName(current));
+        for(auto it=keys.cbegin();it!=keys.cend();++it) {
+            auto *a=menu.addAction(QString("Frame %1    %2").arg(it.key()+1).arg(it->value,0,'f',2));
+            a->setData(it.key());
+        }
+        if(auto *a=menu.exec(intent->mapToGlobal(QPoint(0,intent->height())))) seek(a->data().toInt());
+    });
     auto *nav = new QHBoxLayout;
     previous = button("","Previous key on this layer");
     next = button("","Next key on this layer");
@@ -118,10 +179,38 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     connect(bend,&QPushButton::clicked,this,[this](bool enable){
         if (current!=PositionX && current!=PositionY) focusProperty(PositionX);
         edit([&](Motion &m,int frame){m.setPath(frame,enable);});
-        if (notice) notice(enable ? "Drag the cyan handles to bend this path. Shift snaps to 15°."
+        if (notice) notice(enable ? "Drag the cyan handles to bend this path. Snap or Shift aligns to 15°."
                                   : "Position X and Y now use separate timing on this segment.");
     });
     connect(controls,&QPushButton::clicked,this,&MotionPanel::editHandles);
+    handleBox=new QWidget;
+    auto *grid=new QGridLayout(handleBox);
+    grid->setContentsMargins(0,0,0,0);
+    grid->setSpacing(3);
+    for (int i=0;i<4;++i) {
+        auto *spin=handles[i]=new QDoubleSpinBox;
+        spin->setObjectName("motionHandle"+QString::number(i));
+        spin->setPrefix(QString(i<2?"Out ":"In ")+(i%2?"Y  ":"X  "));
+        spin->setRange(-HandleLimit,HandleLimit);
+        spin->setDecimals(2);
+        spin->setKeyboardTracking(false);
+        spin->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        spin->setFixedHeight(38);
+        penValue(spin);
+        grid->addWidget(spin,i/2,i%2);
+        connect(spin,&QDoubleSpinBox::valueChanged,this,[this,i](double v){
+            edit([&](Motion &motion,int f){
+                const auto path=motion.pathAt(f);
+                if (!path.curved) return;
+                auto p=i>=2 ? path.incoming : path.outgoing;
+                if (i%2) p.setY(v); else p.setX(v);
+                motion.setPathHandle(f,i>=2,p);
+            });
+        });
+    }
+    side->addWidget(handleBox);
+    handleBox->hide();
     interval = heading("");
     side->addSpacing(2);
     side->addWidget(interval);
@@ -137,6 +226,10 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     step->setRange(1,MaxFrames);
     step->setKeyboardTracking(false);
     step->installEventFilter(this);
+    step->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    step->setFixedHeight(36);
+    step->setProperty("penRate",.125);
+    penValue(step);
     style->addWidget(curve,1);
     style->addWidget(step);
     side->addLayout(style);
@@ -147,13 +240,61 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     connect(step,&QSpinBox::valueChanged,this,[this](int n){
         editTiming([n](Key &k){k.step=n;});
     });
+    auto *amounts=new QHBoxLayout;
+    auto *spring=new QHBoxLayout;
+    side->addLayout(amounts);
+    side->addLayout(spring);
+    const auto tuning=[this](QHBoxLayout *row,QString label,QString help,double EaseCurve::*member,
+                             double min,double max,double scale) {
+        auto *field=new QDoubleSpinBox;
+        field->setAccessibleName(label);
+        field->setToolTip(help);
+        field->setPrefix(label+"  ");
+        field->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        field->setKeyboardTracking(false);
+        field->setDecimals(scale==1 ? 2 : 0);
+        field->setRange(min*scale,max*scale);
+        field->setSingleStep(.05*scale);
+        if (scale==100) field->setSuffix("%");
+        field->installEventFilter(this);
+        field->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        field->setFixedHeight(36);
+        penValue(field);
+        row->addWidget(field,1);
+        connect(field,&QDoubleSpinBox::valueChanged,this,[this,member,scale](double n){
+            editTiming([&](Key &k){k.curve.*member=n/scale;});
+        });
+        return field;
+    };
+    strength=tuning(amounts,"Strength","Blend from linear timing to the full preset",&EaseCurve::strength,0,1,100);
+    resetPreset=button("","Reset easing preset controls");
+    iconButton(resetPreset,Glyph::Reset,{},27);
+    amounts->addWidget(resetPreset);
+    connect(resetPreset,&QPushButton::clicked,this,[this]{
+        editTiming([](Key &key){
+            const EaseCurve defaults;
+            key.curve.strength=defaults.strength;
+            key.curve.amplitude=defaults.amplitude;
+            key.curve.period=defaults.period;
+        });
+    });
+    amplitude=tuning(spring,"Amplitude","Overshoot or rebound amount",&EaseCurve::amplitude,0,3,100);
+    period=tuning(spring,"Period","Fraction of the interval per oscillation",&EaseCurve::period,.05,2,1);
     graph = new QLabel;
     graph->setAlignment(Qt::AlignCenter);
-    graph->setFixedHeight(78);
+    graph->setFixedHeight(60);
     graph->setStyleSheet(ui::style("background:@well;border:1px solid @line;border-radius:5px;"));
     graph->setToolTip("Click to edit the custom easing curve");
     graph->installEventFilter(this);
     side->addWidget(graph);
+    inlineCurve=new InlineCurve(side,"motionInlineCurve");
+    for (auto *field:inlineCurve->findChildren<QDoubleSpinBox *>()) {
+        field->setFixedHeight(38);
+        penValue(field);
+    }
+    inlineCurve->changed=[this](EaseCurve c){
+        editTiming([&](Key &key){key.ease=Ease::Custom;key.curve=c;});
+    };
     auto *timing=new QHBoxLayout;
     timing->setSpacing(5);
     custom=button("Curve","Custom easing");
@@ -167,10 +308,50 @@ MotionPanel::MotionPanel(Session &session) : s(session) {
     timing->addWidget(custom,1);
     timing->addWidget(loop,1);
     timing->addWidget(reset);
+    auto *more=button("","Curve and loop options");
+    more->setObjectName("motionMore");
+    iconButton(more,Glyph::More,{},36);
+    auto *menu=new QMenu(more);
+    menu->setStyleSheet("QMenu::item{padding:11px 20px;}");
+    auto *details=menu->addAction("Curve details",this,&MotionPanel::detailedCurve);
+    details->setObjectName("motionCurveDetails");
+    auto *compact=menu->addAction("Hide curve values",this,[this]{
+        curveDetails=false;
+        refreshCurve();
+    });
+    auto *repeat=menu->addAction("Loop settings",this,&MotionPanel::editLoop);
+    repeat->setObjectName("motionLoopSettings");
+    connect(menu,&QMenu::aboutToShow,this,[this,details,compact,repeat]{
+        details->setEnabled(custom->isEnabled());
+        compact->setVisible(curveDetails && inlineCurve->isVisible());
+        repeat->setEnabled(loop->isEnabled());
+        repeat->setText(loopEditor->isVisible()?"Close loop settings":"Loop settings");
+    });
+    more->setMenu(menu);
+    timing->addWidget(more);
     side->addLayout(timing);
     connect(custom,&QPushButton::clicked,this,&MotionPanel::editCurve);
+    custom->setToolTip("Edit inline · More opens numeric controls");
+    custom->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(custom,&QWidget::customContextMenuRequested,this,[this]{detailedCurve();});
     connect(loop,&QPushButton::clicked,this,&MotionPanel::editLoop);
     connect(reset,&QPushButton::clicked,this,[this]{changeValue(current,channelDefault(current));});
+    loopEditor=new LoopEditor;
+    loopEditor->preview=[this](QVector<int> channels,int end,int previous,int frame){
+        auto doc=s.project.doc;
+        if (frame<0 || frame>=doc.extent()) return QImage{};
+        auto &motion=s.propertyMotion(doc);
+        motion.loopTogether(channels,end,previous);
+        return doc.imageAtSize(frame,doc.outputSize().scaled(216,120,Qt::KeepAspectRatio));
+    };
+    loopEditor->commit=[this](QVector<int> channels,int end,int previous){
+        edit([&](Motion &m,int){
+            if (channels.size()==1 && m.tracks[current].keys.contains(end))
+                m.setLoop(current,end,previous);
+            else m.loopTogether(channels,end,previous);
+        });
+    };
+    side->addWidget(loopEditor);
     side->addStretch();
     sync();
 }
@@ -188,18 +369,23 @@ bool MotionPanel::eventFilter(QObject *target,QEvent *event) {
     return QWidget::eventFilter(target,event);
 }
 
-void MotionPanel::edit(const std::function<void(Motion &,int)> &change) {
+void MotionPanel::edit(const std::function<void(Motion &,int)> &change,bool opacity) {
     if (prepare) prepare();
     if (!s.atSource()) {
         if (notice) notice(s.blocked());
         return;
     }
-    if (stackLocked(s.project.doc.layers,s.target.row)) return;
+    if (s.targetLocked()) return;
     auto doc = s.project.doc;
-    auto &motion = doc.layers[s.target.row].motion;
+    if (opacity) {
+        if (s.childTarget()) normalizeOpacity(s.propertyArt(doc));
+        else normalizeOpacity(doc.layers[s.target.row]);
+    }
+    auto &motion = s.propertyMotion(doc);
     change(motion,s.target.frame);
     QString error;
-    if (motion != s.row().motion && fitsStorage(doc,error)) {
+    const bool folded=opacity && (s.childTarget()?s.artwork()->opacity:s.row().opacity)!=1.;
+    if ((folded || motion != s.propertyMotion()) && fitsStorage(doc,error)) {
         if (!s.commit(std::move(doc),s.target)) error = "Value outside the supported motion range.";
     }
     if (changed) changed(); else sync();
@@ -220,95 +406,79 @@ void MotionPanel::editTiming(const std::function<void(Key &)> &change) {
 void MotionPanel::editCurve() {
     if (prepare) prepare();
     if (!s.atSource()) { if (notice) notice(s.blocked()); return; }
-    const auto &track=s.row().motion.tracks[current];
+    const auto &track=s.propertyMotion().tracks[current];
     const int first=segment();
-    if (stackLocked(s.project.doc.layers,s.target.row) || track.keys.size()<2 || first<0) {
+    if (s.targetLocked() || track.keys.size()<2 || first<0) {
         if (notice) notice("Select an unlocked property with two keys to edit its easing.");
         refreshCurve();
         return;
     }
-    const int last=track.keys.upperBound(first).key();
-    const auto value=easingDialog(this,track.keys.value(first),current,first,last,curveClipboard);
-    if (!value) return refreshCurve();
-    editTiming([&](Key &key){ key.ease=Ease::Custom; key.curve=*value; });
+    editTiming([](Key &key){key.ease=Ease::Custom;});
+    inlineCurve->show();
 }
 
+void MotionPanel::detailedCurve() {
+    if (!custom->isEnabled()) return;
+    curveDetails=true;
+    editCurve();
+    refreshCurve();
+    for (auto *p=parentWidget();p;p=p->parentWidget())
+        if (auto *scroll=qobject_cast<QScrollArea *>(p)) {scroll->ensureWidgetVisible(inlineCurve);break;}
+}
 void MotionPanel::editLoop() {
     if (prepare) prepare();
     if (!s.atSource()) { if (notice) notice(s.blocked()); return; }
-    if (stackLocked(s.project.doc.layers,s.target.row) || s.row().motion.tracks[current].keys.size()<2) {
+    if (s.targetLocked() || s.propertyMotion().tracks[current].keys.size()<2) {
         if (notice) notice("Select an unlocked property with two keys to create a loop.");
         refreshCurve();
         return;
     }
-    const auto options=loopDialog(this,s.row().motion,current,s.target.frame,s.project.doc.extent(),
-                                  s.row().camera || s.row().transformOnly);
-    if (!options) return refreshCurve();
-    edit([&](Motion &m,int) {
-        const auto &channels=options->channels;
-        if (channels.size()==1 && m.tracks[current].keys.contains(options->end))
-            m.setLoop(current,options->end,options->previous);
-        else m.loopTogether(channels,options->end,options->previous);
-    });
+    refreshCurve();
+    if (loopEditor->isVisible()) loopEditor->hide();
+    else loopEditor->open(s.propertyMotion(),current,s.sourceFrame(),
+                          s.childTarget()?s.drawing()->end:s.project.doc.extent(),
+                          s.row().camera || s.row().transformOnly);
+}
+
+void MotionPanel::loopSelected(int end,int previous,const QVector<int> &channels) {
+    if (channels.isEmpty() || !s.atSource() || s.targetLocked() || previous<1) return;
+    for (int c:channels) if (c<0 || c>=ChannelCount || !s.propertyMotion().tracks[c].keys.contains(end)) return;
+    focusProperty(channels.first());
+    loopEditor->open(s.propertyMotion(),current,end,s.childTarget()?s.drawing()->end:s.project.doc.extent(),
+                     s.row().camera || s.row().transformOnly,previous,channels);
 }
 
 void MotionPanel::editHandles() {
     if (prepare) prepare();
-    const auto path=s.row().motion.pathAt(s.target.frame);
-    if (!path.curved || stackLocked(s.project.doc.layers,s.target.row)) return;
-    QDialog dialog(this);
-    dialog.setWindowTitle("Bézier path");
-    auto *layout=new QVBoxLayout(&dialog);
-    layout->addWidget(new QLabel("Control offsets from the two position keys"));
-    auto *grid=new QGridLayout;
-    grid->addWidget(heading("KEY"),0,0);
-    grid->addWidget(heading("X"),0,1);
-    grid->addWidget(heading("Y"),0,2);
-    std::array<QDoubleSpinBox *,4> inputs;
-    double values[]={path.outgoing.x(),path.outgoing.y(),path.incoming.x(),path.incoming.y()};
-    for (int i=0;i<4;++i) {
-        const auto name=QString("Frame %1").arg((i<2 ? path.first : path.last)+1);
-        if (!(i%2)) grid->addWidget(new QLabel(name),1+i/2,0);
-        auto *spin=inputs[i]=new QDoubleSpinBox;
-        spin->setAccessibleName(name+(i%2 ? " Y" : " X"));
-        spin->setDecimals(2);
-        spin->setRange(-HandleLimit,HandleLimit);
-        spin->setSuffix(" px");
-        spin->setValue(values[i]);
-        grid->addWidget(spin,1+i/2,1+i%2);
-    }
-    layout->addLayout(grid);
-    auto *buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel);
-    connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
-    connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
-    layout->addWidget(buttons);
-    if (!dialog.exec()) return;
-    edit([&](Motion &m,int frame){
-        // Preserve unedited subpixel precision when typing just one component.
-        for (int i=0;i<4;++i)
-            if (inputs[i]->value()!=std::round(values[i]*100.)/100.) values[i]=inputs[i]->value();
-        m.setPathHandle(frame,false,{values[0],values[1]});
-        m.setPathHandle(frame,true,{values[2],values[3]});
-    });
+    if (controls->isEnabled()) handleBox->setVisible(handleBox->isHidden());
 }
 
 void MotionPanel::changeValue(int index, double v) {
     focusProperty(index);
-    edit([&](Motion &m,int f){m.setValue(index,f,v,autoKey->isChecked(),anchor->isChecked());});
+    edit([&](Motion &m,int f){s.setMotionValue(m,index,f,v,autoKey->isChecked(),anchor->isChecked());},index==Opacity);
 }
 void MotionPanel::setAutoKey(bool enabled) { autoKey->setChecked(enabled); }
+void MotionPanel::setAnchorFirst(bool enabled) { anchor->setChecked(enabled); }
+void MotionPanel::insertKey(Motion &motion,int channel,int frame) const {
+    if (manualFirst && motion.tracks[channel].keys.isEmpty()) {
+        int first=s.childTarget() ? s.drawing()->begin : 0;
+        while (first<frame && layerFrame(s.project.doc,s.target.row,first)<0) ++first;
+        if (first<frame) motion.setKey(channel,first);
+    }
+    motion.setKey(channel,frame);
+}
 void MotionPanel::toggleKey() {
     if ((s.row().camera || s.row().transformOnly) && current==Opacity) return;
-    edit([&](Motion &m,int f){if (!m.deleteKey(current,f)) m.setKey(current,f);});
+    edit([&](Motion &m,int f){if (!m.deleteKey(current,f)) insertKey(m,current,f);},current==Opacity);
 }
 void MotionPanel::keyPose() {
     const int count=(s.row().camera || s.row().transformOnly) ? Opacity : ChannelCount;
-    edit([count](Motion &m,int f){for (int i=0;i<count;++i) m.setKey(i,f);});
+    edit([this,count](Motion &m,int f){for (int i=0;i<count;++i) insertKey(m,i,f);},count>Opacity);
 }
 void MotionPanel::jump(int direction) {
     const int frame = s.target.frame;
     int target = direction>0 ? MaxFrames : -1;
-    for (const auto &track : s.row().motion.tracks) {
+    for (const auto &track : s.propertyMotion().tracks) {
         const auto &keys = track.keys;
         if (direction>0) {
             const auto next = keys.upperBound(frame);
@@ -326,13 +496,14 @@ void MotionPanel::focusProperty(int index) {
 }
 void MotionPanel::setProperty(int index) {
     if (index<0 || index>=ChannelCount) return;
+    if (current!=index) loopEditor->hide();
     current = index==Opacity && (s.row().camera || s.row().transformOnly) ? PositionX : index;
     for (int i=0;i<ChannelCount;++i) labels[i]->setChecked(i==current);
     refreshCurve();
 }
 
 int MotionPanel::segment() const {
-    const auto &track=s.row().motion.tracks[current];
+    const auto &track=s.propertyMotion().tracks[current];
     const auto &keys=track.keys;
     if (keys.isEmpty()) return -1;
     const int sample=track.sampleFrame(std::max(0,s.sourceFrame()));
@@ -344,9 +515,13 @@ int MotionPanel::segment() const {
 }
 void MotionPanel::refreshCurve() {
     const int first = segment();
-    const auto &track = s.row().motion.tracks[current];
+    const auto &track = s.propertyMotion().tracks[current];
+    const QString outcome=!s.atSource()?"Edit original":s.targetLocked()?"Locked":
+        keyIntent(s.propertyMotion(),current,s.target.frame,autoKey->isChecked());
+    intent->setText(channelName(current)+" · "+outcome+(track.keys.isEmpty()?"":"   ▾"));
+    intent->setEnabled(!track.keys.isEmpty());
     const auto right = track.keys.upperBound(first);
-    const bool editable = s.atSource() && !stackLocked(s.project.doc.layers,s.target.row);
+    const bool editable = s.atSource() && !s.targetLocked();
     const bool animated = track.keys.size()>1;
     reset->setEnabled(editable);
     const QSignalBlocker blockStep(step);
@@ -361,7 +536,28 @@ void MotionPanel::refreshCurve() {
                               : "Repeat a range of keys until the next key.");
     custom->setEnabled(editable && animated);
     custom->setChecked(key.ease==Ease::Custom);
+    graph->setVisible(!animated || key.ease!=Ease::Custom);
+    inlineCurve->setEnabled(editable);
+    inlineCurve->showKey(animated?key.ease:Ease::Linear,key.curve,
+        animated ? std::clamp(double(s.sourceFrame()-first)/std::max(1,right.key()-first),0.,1.) : 0.);
+    if (!curveDetails) {
+        for (auto *field:inlineCurve->findChildren<QDoubleSpinBox *>()) field->hide();
+    }
     graph->setCursor(custom->isEnabled() ? Qt::PointingHandCursor : Qt::ArrowCursor);
+    const bool preset=first>=0 && key.ease!=Ease::Custom && key.ease!=Ease::Linear && key.ease!=Ease::Hold;
+    const bool bouncy=key.ease==Ease::Back || key.ease==Ease::Bounce || key.ease==Ease::Elastic;
+    const auto showTuning=[&](QDoubleSpinBox *field,bool visible,double value) {
+        const QSignalBlocker block(field);
+        field->setVisible(visible);
+        field->setEnabled(editable);
+        field->setValue(value);
+    };
+    showTuning(strength,preset,100*key.curve.strength);
+    resetPreset->setVisible(preset);
+    resetPreset->setEnabled(editable && key.curve.tuned());
+    amplitude->setPrefix(key.ease==Ease::Elastic ? "Amp  " : key.ease==Ease::Back ? "Overshoot  " : "Bounce  ");
+    showTuning(amplitude,preset && bouncy,100*key.curve.amplitude);
+    showTuning(period,preset && key.ease==Ease::Elastic,key.curve.period);
     curve->setCurrentIndex(int(key.ease));
     step->setValue(key.step);
     const auto name = channelName(current);
@@ -372,21 +568,30 @@ void MotionPanel::refreshCurve() {
         return;
     }
     const int span = right.key()-first;
-    Track unit;
-    Key startKey{0,key.ease,key.step};
-    startKey.curve=key.curve;
-    unit.keys.insert(0,startKey);
-    unit.keys.insert(span,{1});
-    QPixmap image(448,144);
+    // Sample smooth presets continuously, even when only two frames apart.
+    // Keep stepped timing and the playhead dot on the actual frame clock.
+    const int samples=key.step==1 && preset ? 424 : span;
+    const int stride=std::max(key.step,(samples+423)/424);
+    QPixmap image(448,112);
     image.setDevicePixelRatio(2);
     image.fill(Qt::transparent);
     QPainter p(&image);
     p.setRenderHint(QPainter::Antialiasing);
     p.setPen(QPen(QColor(ui::line),1,Qt::DotLine));
     const bool overshoot=key.ease==Ease::Custom && key.curve.overshoot;
-    const double lo=overshoot ? std::min({0.,key.curve.y1,key.curve.y2}) : -.125;
-    const double hi=overshoot ? std::max({1.,key.curve.y1,key.curve.y2}) : 1.125;
-    auto y=[=](double v){ return 66.-60.*(v-lo)/(hi-lo); };
+    double lo=overshoot ? std::min({0.,key.curve.y1,key.curve.y2}) : -.125;
+    double hi=overshoot ? std::max({1.,key.curve.y1,key.curve.y2}) : 1.125;
+    QVector<QPointF> points;
+    if (key.step!=1 || key.ease!=Ease::Custom) {
+        for (int f=0;f<samples;f+=stride) {
+            const int i=std::min(samples,f+stride);
+            const double progress=keyProgress(key,i,samples);
+            lo=std::min(lo,progress);
+            hi=std::max(hi,progress);
+            points.append(QPointF(6+212.*i/samples,progress));
+        }
+    }
+    auto y=[=](double v){ return 50.-44.*(v-lo)/(hi-lo); };
     for (int i=0;i<5;++i) p.drawLine(QPointF(6,y(i*.25)),QPointF(218,y(i*.25)));
     QPainterPath path;
     path.moveTo(6,y(0));
@@ -397,12 +602,9 @@ void MotionPanel::refreshCurve() {
         path.cubicTo(6+212*c.x1,y(c.y1),6+212*c.x2,y(c.y2),218,y(1.));
     } else {
         // Show frame stepping and hold jumps. Bound work on long intervals.
-        const int stride=std::max(key.step,(span+423)/424);
-        for (int f=0; f<span; f+=stride) {
-            const int i=std::min(span,f+stride);
-            const double x=6+212.*i/span;
-            if (key.step>1 || key.ease==Ease::Hold) path.lineTo(x,path.currentPosition().y());
-            path.lineTo(x,y(unit.value(i)));
+        for (const auto &point:std::as_const(points)) {
+            if (key.step>1 || key.ease==Ease::Hold) path.lineTo(point.x(),path.currentPosition().y());
+            path.lineTo(point.x(),y(point.y()));
         }
     }
     p.setPen(QPen(QColor(ui::accent),2));
@@ -410,12 +612,23 @@ void MotionPanel::refreshCurve() {
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(ui::text));
     const int t=std::clamp(track.sampleFrame(std::max(0,s.sourceFrame()))-first,0,span);
-    p.drawEllipse(QPointF(6+212.*t/span,y(unit.value(t))),3.5,3.5);
+    p.drawEllipse(QPointF(6+212.*t/span,y(keyProgress(key,t,span))),3.5,3.5);
     p.end();
     graph->setPixmap(image);
 }
 
+void MotionPanel::updateImage() {
+    mini->setVisible(s.row().camera && bool(frameImage));
+    framing->setVisible(!mini->isHidden() && mini->isChecked());
+    if (framing->isHidden()) return;
+    const qreal scale=framing->devicePixelRatioF();
+    auto preview=frameImage(QSize(212,110)*scale);
+    preview.setDevicePixelRatio(scale);
+    framing->setPixmap(QPixmap::fromImage(preview));
+}
+
 void MotionPanel::sync() {
+    updateImage();
     const auto &doc = s.project.doc;
     int count = 0;
     for (int i=0; i<doc.layers.size(); ++i) {
@@ -431,11 +644,12 @@ void MotionPanel::sync() {
         ++count;
     }
     while (rows->count()>count) rows->removeItem(count);
-    const auto &motion = s.row().motion;
+    const auto &motion = s.propertyMotion();
     const int frame = std::max(0,s.sourceFrame());
     const bool camera=s.row().camera;
     const bool transform=s.row().transformOnly;
-    kind->setText(camera ? "CAMERA   ·   50% = 2×" : transform ? "TRANSFORM LAYER" : !s.row().instance.source.isEmpty() ?
+    kind->setText(s.artworkScope ? (s.childTarget() ? kind->fontMetrics().elidedText(
+        QString("ARTWORK  ·  ")+s.artwork()->name,Qt::ElideRight,210) : QString("Select an artwork layer")) : camera ? "CAMERA" : transform ? "TRANSFORM LAYER" : !s.row().instance.source.isEmpty() ?
                   "SYMBOL MOTION" : s.row().stack.group ? "GROUP MOTION" : "LAYER MOTION");
     if ((camera || transform) && current==Opacity) focusProperty(PositionX);
     const int parent=transformParent(doc,s.target.row);
@@ -444,9 +658,9 @@ void MotionPanel::sync() {
     const auto label=QString("%1   ·   %2").arg(descriptor,parentName);
     parentLink->setText(parentLink->fontMetrics().elidedText(label,Qt::ElideRight,std::max(156,width()-62))+"   ›");
     parentLink->setToolTip("Transform parent   ·   "+parentName+"\nChange which layer supplies inherited motion.");
-    parentLink->setVisible(!camera);
+    parentLink->setVisible(!camera && !s.childTarget());
     parentLink->setEnabled(!camera && !stackLocked(doc.layers,s.target.row));
-    const bool editable = s.atSource() && !stackLocked(doc.layers,s.target.row);
+    const bool editable = s.atSource() && !s.targetLocked();
     bool before=false,after=false;
     int total=0;
     for (int i=0;i<ChannelCount;++i) {
@@ -464,7 +678,8 @@ void MotionPanel::sync() {
         values[i]->setVisible(available);
         diamonds[i]->setVisible(available);
         if (i==ScaleX || i==ScaleY) values[i]->setMinimum(camera ? 1. : channelMin(i));
-        values[i]->setValue(motion.value(i,frame));
+        const double multiplier=i==Opacity?(s.childTarget()?s.artwork()->opacity:s.row().opacity):1.;
+        values[i]->setValue(multiplier*motion.value(i,frame));
         values[i]->setEnabled(available && editable);
         diamonds[i]->setEnabled(available && editable);
         diamonds[i]->setChecked(keyed);
@@ -472,7 +687,8 @@ void MotionPanel::sync() {
         static const auto between=workspaceIcon(Glyph::KeyBetween,QColor(ui::accent));
         static const auto empty=workspaceIcon(Glyph::Key);
         diamonds[i]->setIcon(keyed ? filled : keys.isEmpty() ? empty : between);
-        diamonds[i]->setToolTip((keyed ? "Remove " : "Add ")+channelName(i)+" key");
+        diamonds[i]->setToolTip((keyed ? "Remove " : "Add ")+channelName(i)+" key\nValue edit · "+
+            keyIntent(motion,i,frame,autoKey->isChecked()));
     }
     const auto path=motion.pathAt(frame);
     const auto range=QString("%1 → %2").arg(path.first+1).arg(path.last+1);
@@ -484,6 +700,14 @@ void MotionPanel::sync() {
     bend->setEnabled(editable && path.valid());
     bend->setChecked(path.curved);
     controls->setEnabled(editable && path.curved);
+    if (!controls->isEnabled()) handleBox->hide();
+    const double offsets[]={path.outgoing.x(),path.outgoing.y(),path.incoming.x(),path.incoming.y()};
+    for (int i=0;i<4;++i) {
+        const QSignalBlocker quiet(handles[i]);
+        handles[i]->setValue(offsets[i]);
+        handles[i]->setAccessibleName(QString("Frame %1 ").arg(1+(i<2?path.first:path.last))+(i%2?"Y":"X"));
+    }
+    loopEditor->hide();
     keyAll->setEnabled(editable);
     previous->setEnabled(before);
     next->setEnabled(after);

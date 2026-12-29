@@ -69,6 +69,7 @@ void portable() {
     auto dual=defaultBrush(9);
     dual.minSize=53;
     dual.wet=defaultBrush(7).wet;
+    dual.smudge={83,24,13,Blend::Overlay};
     dual.dual.secondary.dynamics=defaultBrush(12).dynamics;
     dual.dynamics=defaultBrush(11).dynamics;
     dual.tip=dual.tip.copy(18,32,47,65); // Odd row width with alignment padding.

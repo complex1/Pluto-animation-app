@@ -10,6 +10,7 @@ struct LibraryEntry {
     QString folder;
     bool favorite=false;
     int recent=0; // 1 is the last applied preset. Zero is outside the recent list.
+    QString conversionWarning{}; // Review only. Never part of the saved brush.
     bool operator==(const LibraryEntry &) const =default;
 };
 

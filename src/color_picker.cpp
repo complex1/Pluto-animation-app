@@ -84,9 +84,9 @@ void ColorPicker::cancel() {
     second=false;
 }
 
-void ColorPicker::paint(QPainter &p,QSize widgetSize) const {
+void ColorPicker::paint(QPainter &p,QSize widgetSize,bool allVisible) const {
     if (!active() || widgetSize.isEmpty()) return;
-    constexpr int width=252,height=134,margin=8,gap=24;
+    constexpr int width=252,height=150,margin=8,gap=24;
     const int w=widgetSize.width(),h=widgetSize.height();
     const double roomX=std::max(cursor.x(),w-cursor.x())-gap-margin;
     const double roomY=std::max(cursor.y(),h-cursor.y())-gap-margin;
@@ -153,6 +153,7 @@ void ColorPicker::paint(QPainter &p,QSize widgetSize) const {
         p.drawText(rect,Qt::AlignVCenter|flags,text);
     };
     const QColor muted(ui::muted),bright(ui::text),accent(ui::accent);
+    label({10,124,114,22},allVisible?"All visible":"Active artwork",bright,11,Qt::AlignHCenter,true);
     label({135,10,72,20},second ? "Secondary" : "Primary",accent,12,Qt::AlignLeft,true);
     label({200,10,40,20},QString("%1×%1").arg(radius*2+1),muted,12,Qt::AlignRight);
     chip(p,{135,36,50,38},original);

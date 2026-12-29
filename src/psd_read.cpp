@@ -1,4 +1,5 @@
 #include "psd.h"
+#include "psd_animation.h"
 #include <QColorSpace>
 #include <QtEndian>
 #include <zlib.h>
@@ -23,7 +24,11 @@ struct Reader {
     int byte() { return uchar(take(1).front()); }
     int word() { return number<quint16>(); }
     quint32 length() { return number<quint32>(); }
-    Reader block() { return {take(length())}; }
+    quint32 sizeField(bool large) {
+        if (large && length()!=0) fail("Embedded object is too large.");
+        return length();
+    }
+    Reader block(bool large=false) { return {take(sizeField(large))}; }
     QByteArrayView pascal(int alignment) {
         const int n=byte();
         auto value=take(n);
@@ -56,7 +61,7 @@ void unpackRow(Reader row,char *out,int remaining) {
 
 // Layer channels are compressed individually. The merged image uses one
 // compression code and one row length table or ZIP stream for all planes.
-QByteArray pixels(Reader data,QSize size,int channels=1) {
+QByteArray pixels(Reader data,QSize size,int channels=1,bool large=false) {
     const int width=size.width(),rows=size.height()*channels;
     const qint64 count=qint64(width)*rows;
     if (count<=0 || count>MaxPsdBytes) fail("PSD channel data exceeds the decoding limit.");
@@ -69,9 +74,9 @@ QByteArray pixels(Reader data,QSize size,int channels=1) {
     QByteArray bytes(count,Qt::Uninitialized);
     char *dest=bytes.data();
     if (compression==1) {
-        Reader table{data.take(2*rows)};
+        Reader table{data.take((large?4:2)*rows)};
         for (int row=0;row<rows;++row)
-            unpackRow({data.take(table.word())},dest+row*width,width);
+            unpackRow({data.take(large?table.length():table.word())},dest+row*width,width);
     } else {
         uLongf length=count;
         if (uncompress(reinterpret_cast<Bytef *>(dest),&length,
@@ -103,7 +108,8 @@ struct LayerRecord {
     QByteArrayView blend;
     QRect mask;
     int maskId=-2,maskFlags=0,background=255,density=255;
-    bool adjustment=false;
+    bool adjustment=false,unsupportedGraphic=false,large=false;
+    QByteArrayView textTag,pathTag,fillTag,strokeTag;
 };
 
 void maskInfo(Reader mask,LayerRecord &r,PsdFile &file) {
@@ -131,7 +137,8 @@ void maskInfo(Reader mask,LayerRecord &r,PsdFile &file) {
 
 void layerTag(QByteArrayView key,Reader tag,LayerRecord &r,PsdFile &file) {
     auto &layer=r.layer;
-    if (key=="luni") {
+    if (key=="shmd") readPsdMetadata(tag.left,file,layer);
+    else if (key=="luni") {
         const auto n=tag.length();
         if (n>4096) fail("PSD layer name is too long.");
         QString name(n,Qt::Uninitialized);
@@ -153,14 +160,22 @@ void layerTag(QByteArrayView key,Reader tag,LayerRecord &r,PsdFile &file) {
         layer.opacity*=fill/255.;
         if (fill!=255) warn(file,"Fill opacity is combined with layer opacity.");
     } else if (key=="TySh" || key=="tySh" || key=="Txt2") {
-        warn(file,"Text uses saved pixels. Fonts and editable text are omitted.");
+        if (key=="TySh") r.textTag=tag.left;
+        warn(file,"Text uses saved pixels by default. Unsupported styles stay rasterized.");
     } else if (key=="vmsk" || key=="vsms" || key=="vstk" || key=="vogk" ||
-               key=="SoCo" || key=="PtFl" || key=="GdFl") {
-        warn(file,"Vector shapes, masks and fills use available raster data only.");
+               key=="SoCo" || key=="vscg" || key=="PtFl" || key=="GdFl") {
+        if (key=="vmsk" || key=="vsms") r.pathTag=tag.left;
+        if (key=="SoCo" || key=="GdFl") r.fillTag=tag.left;
+        if (key=="vscg" && (tag.left.startsWith("SoCo") || tag.left.startsWith("GdFl"))) r.fillTag=tag.left.sliced(4);
+        if (key=="vstk") r.strokeTag=tag.left;
+        warn(file,"Vector shapes use saved pixels by default. Dash patterns convert to solid strokes. Gradient interpolation and Boolean paths may differ.");
     } else if (key=="SoLd" || key=="SoLE" || key=="plLd" || key=="PlLd") {
-        warn(file,"Smart objects use saved pixels. Embedded and linked content is omitted.");
+        r.unsupportedGraphic=true;
+        if (key=="SoLd" || !layer.smart) readPsdSmart(layer,tag.left);
+        warn(file,"Smart objects can become symbols. Linked files are never opened.");
     } else if (key=="lrFX" || key=="lfx2" || key=="lmfx" || key=="lfxs" ||
                key=="FXid" || key=="FEid") {
+        r.unsupportedGraphic=true;
         warn(file,"Layer effects and smart filters may be missing from editable layers.");
     } else if (key=="brit" || key=="levl" || key=="curv" || key=="expA" || key=="vibA" ||
                key=="hue " || key=="hue2" || key=="blnc" || key=="blwh" || key=="phfl" ||
@@ -171,8 +186,9 @@ void layerTag(QByteArrayView key,Reader tag,LayerRecord &r,PsdFile &file) {
     }
 }
 
-LayerRecord readRecord(Reader &data,PsdFile &file) {
+LayerRecord readRecord(Reader &data,PsdFile &file,bool large) {
     LayerRecord r;
+    r.large=large;
     auto &layer=r.layer;
     const QRect rect=data.bounds();
     layer.offset=rect.topLeft();
@@ -183,7 +199,7 @@ LayerRecord readRecord(Reader &data,PsdFile &file) {
         const int id=data.number<qint16>();
         for (const auto &channel:r.channels)
             if (channel.id==id) fail("Duplicate PSD layer channel.");
-        r.channels.append({id,data.length(),{}});
+        r.channels.append({id,data.sizeField(large),{}});
     }
     if (data.take(4)!="8BIM") fail("Invalid PSD blend signature.");
     r.blend=data.take(4);
@@ -225,7 +241,7 @@ LayerRecord readRecord(Reader &data,PsdFile &file) {
 
 qint64 area(QSize size) { return qint64(size.width())*size.height(); }
 
-QImage raster(const LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
+QImage raster(LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
     const Channel *mask=nullptr;
     for (const auto &channel:r.channels)
         if (channel.id==r.maskId) mask=&channel;
@@ -251,7 +267,7 @@ QImage raster(const LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
         if (id<-1 || id>2) continue;
         const int shift=16-id*8;
         if (id>=0) ++rgb;
-        auto plane=pixels({channel.data},r.size);
+        auto plane=pixels({channel.data},r.size,1,r.large);
         const auto *src=reinterpret_cast<const uchar *>(plane.constData());
         for (int i=0;i<plane.size();++i)
             dest[i]=(dest[i]&~(0xffu<<shift)) | (quint32(src[i])<<shift);
@@ -259,10 +275,17 @@ QImage raster(const LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
     if (rgb!=3) fail("Missing RGB data in a PSD layer.");
 
     if (mask) {
-        warn(file,"Pixel masks are baked into layer transparency.");
+        warn(file,"Pixel masks use baked transparency by default. Convert to separate the mask and source.");
+        // Cap the extra editable representation independently from the saved image.
+        const bool split=maskBudget>=area(r.mask.size())+area(r.size);
+        if (split) {
+            r.layer.unmasked=image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            r.layer.mask=QImage(r.size,QImage::Format_Alpha8);
+            if (r.layer.unmasked.isNull() || r.layer.mask.isNull()) fail("Could not allocate a PSD mask.");
+        }
         maskBudget-=area(r.mask.size());
         if (maskBudget<0) fail("PSD masks exceed the pixel budget.");
-        const auto plane=r.mask.isEmpty() ? QByteArray{} : pixels({mask->data},r.mask.size());
+        const auto plane=r.mask.isEmpty() ? QByteArray{} : pixels({mask->data},r.mask.size(),1,r.large);
         const auto *src=reinterpret_cast<const uchar *>(plane.constData());
         const auto bounds=r.mask.translated(-r.layer.offset);
         for (int y=0;y<r.size.height();++y)
@@ -272,6 +295,7 @@ QImage raster(const LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
                     value=src[(y-bounds.y())*bounds.width()+x-bounds.x()];
                 if (r.maskFlags&4) value=255-value;
                 value=255-((255-value)*r.density+127)/255;
+                if (split) r.layer.mask.scanLine(y)[x]=uchar(value);
                 auto &pixel=dest[y*r.size.width()+x];
                 const int alpha=(qAlpha(pixel)*value+127)/255;
                 pixel=(pixel&0x00ffffffu) | (quint32(alpha)<<24);
@@ -280,14 +304,14 @@ QImage raster(const LayerRecord &r,PsdFile &file,qint64 &maskBudget) {
     return std::move(image).convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
-void readLayers(Reader info,int count,PsdFile &file) {
+void readLayers(Reader info,int count,PsdFile &file,bool large=false) {
     if (!count) fail("This PSD has no editable layers.");
     if (count>2*MaxPsdLayers) fail("Too many PSD layer records.");
     QVector<LayerRecord> records;
     qint64 budget=MaxPsdPixels,maskBudget=MaxPsdPixels;
     int rows=0;
     for (int i=0;i<count;++i) {
-        auto r=readRecord(info,file);
+        auto r=readRecord(info,file,large);
         if (r.divider!=3 && ++rows>MaxPsdLayers) fail("Too many PSD layers.");
         if (!r.divider) budget-=area(r.size);
         if (budget<0) fail("PSD layers exceed the pixel budget.");
@@ -296,6 +320,7 @@ void readLayers(Reader info,int count,PsdFile &file) {
     for (auto &r:records)
         for (auto &channel:r.channels) channel.data=info.take(channel.length);
 
+    qint64 splitBudget=MaxPsdPixels/2;
     // PSD records are bottom to top. Reversing them puts group headers
     // before children and their hidden type-3 dividers after the children.
     int depth=0;
@@ -308,6 +333,22 @@ void readLayers(Reader info,int count,PsdFile &file) {
         layer.stack.depth=depth;
         if (layer.stack.group) ++depth;
         layer.image=raster(*it,file,maskBudget);
+        if (!layer.mask.isNull()) {
+            if (area(it->size)>splitBudget) {
+                layer.mask={};layer.unmasked={};
+                warn(file,"Some masks exceed the editable mask budget and remain baked.");
+            } else splitBudget-=area(it->size);
+        }
+        if (!it->unsupportedGraphic && !layer.stack.group && !it->adjustment)
+            readPsdGraphics(layer,file.size,it->textTag,it->pathTag,it->fillTag,it->strokeTag);
+        // Bit 3 marks Photoshop's raster cache of a vector mask. Applying
+        // that cache again would clip a moved path to its old silhouette.
+        if (it->maskId==-2 && (it->maskFlags&8) && (layer.vectorArt || layer.vectorMask)) {
+            layer.mask={};
+            if (layer.vectorArt) layer.unmasked={};
+        }
+        if (!layer.spans.isEmpty()) warn(file,"Mixed text converts to separate editable style runs. Check spacing and fonts.");
+        if (!layer.textWarp.isEmpty()) warn(file,"Text warp converts to an approximate editable Warp effect.");
         if (!layer.image.isNull() && !QRect(QPoint(),file.size).contains(QRect(layer.offset,it->size)))
             warn(file,"Layer pixels outside the canvas are cropped on import.");
         file.layers.append(std::move(layer));
@@ -327,6 +368,10 @@ void resources(Reader data,PsdFile &file,Preview &preview) {
         data.pascal(2);
         auto value=data.block();
         if (value.left.size()%2) data.take(1);
+        if (id==PlutoPsdResource && value.left.startsWith(PsdSourceMagic)) {
+            file.source=QByteArray(value.left.data(),value.left.size());
+            warn(file,"A Pluto source project is available. Importing the visible PSD does not restore its hidden data.");
+        } else if (id==1075 || (id>=4000 && id<5000)) readPsdTimeline(value.left,file,id);
         if (id==1039) {
             static const auto srgb=QColorSpace(QColorSpace::SRgb).iccProfile();
             if (value.left!=srgb)
@@ -343,6 +388,7 @@ void resources(Reader data,PsdFile &file,Preview &preview) {
 void layerSection(Reader data,PsdFile &file,Preview &preview) {
     Reader info{};
     if (!data.left.isEmpty()) info=data.block();
+    QMap<QString,QByteArray> images;
     // A few writers store 8-bit layer data in the additional Layr block.
     if (data.left.size()>=4) data.block(); // global layer mask
     for (int i=0;data.left.size()>=12;++i) {
@@ -352,6 +398,7 @@ void layerSection(Reader data,PsdFile &file,Preview &preview) {
         const auto key=data.take(4);
         const auto value=data.block();
         if (key=="Mtrn") preview.transparency=true;
+        if (key=="lnkD" || key=="lnk2" || key=="lnk3") readPsdEmbedded(value.left,images);
         if (key=="Layr" && info.left.isEmpty()) info=value;
         const auto pad=(4-value.left.size()%4)%4;
         if (pad && data.left.startsWith('\0')) data.take(pad);
@@ -359,6 +406,14 @@ void layerSection(Reader data,PsdFile &file,Preview &preview) {
     const int count=info.left.isEmpty() ? 0 : info.number<qint16>();
     if (count<0 || (!count && !preview.spotChannels)) preview.transparency=true;
     readLayers(info,std::abs(count),file);
+    for (auto &layer:file.layers) if (layer.smart) {
+        if (layer.mask.isNull() && !layer.smartId.isEmpty()) layer.embedded=images.value(layer.smartId);
+        if (layer.unsupportedFilters)
+            warn(file,"Some smart filters cannot be converted. Check the preview or use saved pixels.");
+        if (layer.embedded.isEmpty())
+            warn(file,"Some objects use a saved-pixel symbol because placement, source or filter data is unsupported.");
+        else warn(file,"Embedded objects use compatible PSD, PSB, PNG or JPEG sources where available. Filter appearance may vary.");
+    }
 }
 
 QImage merged(Reader data,QSize size,int channels,bool transparency) {
@@ -379,6 +434,28 @@ QImage merged(Reader data,QSize size,int channels,bool transparency) {
     return result;
 }
 } // namespace
+
+// Photoshop commonly stores even small embedded smart objects as PSBs.
+// Only read bounded 8-bit RGB layer data. Do not load a second level of
+// linked objects, application resources, or the padded composite preview.
+std::optional<PsdFile> decodeEmbeddedPsb(const QByteArray &bytes) {
+    try {
+        Reader data{bytes};
+        if (bytes.size()>32*1024*1024 || data.take(4)!="8BPS" || data.word()!=2) return {};
+        data.take(6);
+        const int channels=data.word();
+        const auto height=data.length(),width=data.length();
+        if (!width || !height || width>MaxDimension || height>MaxDimension ||
+            channels<3 || channels>56 || data.word()!=8 || data.word()!=3) return {};
+        data.block();data.block();
+        auto info=data.block(true).block(true);
+        const int count=info.number<qint16>();
+        PsdFile file;
+        file.size=QSize(int(width),int(height));
+        readLayers(info,std::abs(count),file,true);
+        return file;
+    } catch (const Issue &) {return {};}
+}
 
 std::optional<PsdFile> decodePsd(const QByteArray &bytes,QString &error) {
     error.clear();
@@ -415,6 +492,7 @@ std::optional<PsdFile> decodePsd(const QByteArray &bytes,QString &error) {
             if (file.layers.isEmpty()) fail(file.layersError+" "+issue.message);
             warn(file,"Merged PSD preview unavailable. "+issue.message);
         }
+        if (file.duration>0) file.warnings.prepend("Timeline detected. Import layers to keep timing. Merged image uses a single frame.");
         return file;
     } catch (const Issue &issue) {
         error=issue.message;

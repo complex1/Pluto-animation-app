@@ -45,7 +45,7 @@ struct Outline {
     }
 };
 
-Outline shape(const Title &title,int end,QVector<QLineF> *carets=nullptr) {
+Outline shape(const Title &title,int end,QVector<QLineF> *carets=nullptr,int start=0) {
     Outline out;
     out.ink.setFillRule(Qt::WindingFill);
     // Pixel size is integral in QFont. Keep fractional sizes in document
@@ -92,19 +92,20 @@ Outline shape(const Title &title,int end,QVector<QLineF> *carets=nullptr) {
             y+=line.height()*title.lineSpacing;
         }
         layout.endLayout();
-        const int count=std::min(end-offset,int(paragraph.size()));
+        const int begin=std::max(0,start-offset);
+        const int count=std::min(end-offset,int(paragraph.size()))-begin;
         if (!carets && count>0)
-            for (const auto &run : layout.glyphRuns(0,count)) out.add(run);
+            for (const auto &run : layout.glyphRuns(begin,count)) out.add(run);
         offset+=int(paragraph.size())+1;
     }
     return out;
 }
 
 std::atomic<unsigned> fontRevision{0};
-const Outline &cached(const Title &title,double progress) {
+const Outline &cached(const Title &title,double progress,int frame=0) {
     // Each compositing tile can ask for the same title. Native glyph data
     // belongs to its shaping thread, so keep small independent render caches.
-    struct Entry { Title title; int end; Outline outline; };
+    struct Entry { Title title; int start,end; Outline outline; };
     static thread_local std::deque<Entry> entries;
     static thread_local unsigned revision=0;
     const auto current=fontRevision.load();
@@ -112,22 +113,23 @@ const Outline &cached(const Title &title,double progress) {
         entries.clear();
         revision=current;
     }
-    const int end=revealEnd(title.text,progress);
+    const int start=revealEnd(title.text,title.trimStart.value(frame)*.01);
+    const int end=revealEnd(title.text,std::min(progress,title.trimEnd.value(frame)*.01));
     for (const auto &entry : entries)
-        if (entry.end==end && entry.title==title) return entry.outline;
+        if (entry.start==start && entry.end==end && entry.title==title) return entry.outline;
     int elements=0;
     for (const auto &entry : entries) elements+=entry.outline.ink.elementCount();
     while (entries.size()>=12 || elements>200000) {
         elements-=entries.back().outline.ink.elementCount();
         entries.pop_back();
     }
-    entries.push_front({title,end,shape(title,end)});
+    entries.push_front({title,start,end,shape(title,end,nullptr,start)});
     return entries.front().outline;
 }
 }
 
 bool validTitle(const Title &t) {
-    return !t.text.isEmpty() && t.text.size()<=MaxTitleLength && !t.text.trimmed().isEmpty() &&
+    return validStyle(t.trimStart,100) && validStyle(t.trimEnd,100) && !t.text.isEmpty() && t.text.size()<=MaxTitleLength && !t.text.trimmed().isEmpty() &&
         t.text.isValidUtf16() && !t.text.contains(QChar::Null) &&
         t.family.size()<=256 && t.family.isValidUtf16() && !t.family.contains(QChar::Null) &&
         inside(t.size,1,2048) && inside(t.width,0,256) && t.fill.isValid() && t.stroke.isValid() &&
@@ -149,10 +151,10 @@ bool titleClipped(const Title &t) {
     return validTitle(t) && qobject_cast<QGuiApplication *>(QCoreApplication::instance()) && cached(t,1).clipped;
 }
 
-void drawTitle(QPainter &p,const Title &title,double progress) {
+void drawTitle(QPainter &p,const Title &title,double progress,int frame) {
     if (!(progress>0) || !validTitle(title) || !qobject_cast<QGuiApplication *>(QCoreApplication::instance()))
         return;
-    const auto &plan=cached(title,progress);
+    const auto &plan=cached(title,progress,frame);
     p.save();
     p.setRenderHints(QPainter::Antialiasing|QPainter::TextAntialiasing);
     p.setClipRect(title.box,Qt::IntersectClip);
@@ -173,11 +175,14 @@ QJsonObject encodeTitle(const Title &t) {
         const auto c=color.rgba64();
         return QJsonArray{int(c.red()),int(c.green()),int(c.blue()),int(c.alpha())};
     };
-    return {{"text",t.text},{"family",t.family},{"size",t.size},{"width",t.width},
+    QJsonObject result{{"text",t.text},{"family",t.family},{"size",t.size},{"width",t.width},
         {"fill",rgba(t.fill)},{"stroke",rgba(t.stroke)},
         {"box",QJsonArray{t.box.x(),t.box.y(),t.box.width(),t.box.height()}},
         {"alignment",int(t.alignment)},{"letterSpacing",t.letterSpacing},{"lineSpacing",t.lineSpacing},
         {"bold",t.bold},{"italic",t.italic}};
+    if (t.trimStart!=Track{}) result["trimStart"]=encodeStyle(t.trimStart);
+    if (t.trimEnd!=Track{100,{}}) result["trimEnd"]=encodeStyle(t.trimEnd);
+    return result;
 }
 
 std::optional<Title> decodeTitle(const QJsonObject &o) {
@@ -193,6 +198,7 @@ std::optional<Title> decodeTitle(const QJsonObject &o) {
         return QColor::fromRgba64(rgba[0].toInt(),rgba[1].toInt(),rgba[2].toInt(),rgba[3].toInt());
     };
     Title t;
+    if (!readStyle(o["trimStart"],t.trimStart) || !readStyle(o["trimEnd"],t.trimEnd)) return {};
     t.text=o["text"].toString();
     t.family=o["family"].toString();
     t.size=o["size"].toDouble();

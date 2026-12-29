@@ -1,3 +1,4 @@
+#include "pen_text.h"
 #include "brush_picker.h"
 #include "brush_list.h"
 #include "workspace_icons.h"
@@ -40,7 +41,7 @@ BrushPicker::BrushPicker() {
         QLineEdit#brushPickerSearch{background:@well;color:@text;padding:4px;border:1px solid @line;border-radius:4px;}
         QLineEdit#brushPickerSearch:focus{border-color:@accent;}
         QListWidget#brushPickerList{background:@well;color:@text;border:0;outline:none;}
-        QScrollBar:vertical{background:@well;width:8px;margin:0;}
+        QScrollBar:vertical{background:@well;width:12px;margin:0;}
         QScrollBar::handle:vertical{background:#626870;min-height:18px;border-radius:4px;}
         QScrollBar::handle:vertical:hover{background:@dim;}
         QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}
@@ -50,12 +51,33 @@ BrushPicker::BrushPicker() {
     box->setContentsMargins(5,5,5,5);
     box->setSpacing(5);
     search=new QLineEdit;
+    penText(search);
     search->setObjectName("brushPickerSearch");
     search->setPlaceholderText("Search brushes");
     search->setAccessibleName("Search brushes");
     search->setClearButtonEnabled(true);
     search->addAction(workspaceIcon(Glyph::Search),QLineEdit::LeadingPosition);
     box->addWidget(search);
+    collections=new QButtonGroup(this);
+    auto *filters=new QHBoxLayout;
+    filters->setSpacing(3);
+    box->addLayout(filters);
+    for (const auto &name:QStringList{"All","Recent","Favorites"}) {
+        auto *item=new QPushButton(name);
+        item->setObjectName("brushPicker"+name);
+        item->setAccessibleName(name+" brushes");
+        item->setCheckable(true);
+        item->setAutoDefault(false);
+        item->setMinimumHeight(34);
+        item->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        collections->addButton(item,filters->count());
+        filters->addWidget(item,1);
+    }
+    collections->button(0)->setChecked(true);
+    connect(collections,&QButtonGroup::idClicked,this,[this]{
+        filter(search->text());
+        list->setFocus();
+    });
     list=new BrushList;
     list->setObjectName("brushPickerList");
     list->setAccessibleName("Brush presets");
@@ -66,6 +88,25 @@ BrushPicker::BrushPicker() {
     // Render lazily through the same delegate as Brush Studio. Library indices
     // stay stable while filtering, so scrolling back never repaints a stroke.
     list->render=[this](int index){return brushpreview::thumbnail(library.entries.at(index).preset);};
+    list->favorite=[this](int index){
+        if (!writable || index<0 || index>=library.entries.size()) return;
+        auto &entry=library.entries[index];
+        entry.favorite=!entry.favorite;
+        QString error;
+        if (!saveBrushLibrary(library,error)) {
+            entry.favorite=!entry.favorite;
+            QToolTip::showText(list->mapToGlobal(list->rect().center()),error,list);
+            return;
+        }
+        for (int i=0;i<list->count();++i) {
+            auto *item=list->item(i);
+            if (item->data(BrushList::Index).toInt()!=index) continue;
+            if (collections->checkedId()==2 && !entry.favorite) delete list->takeItem(i);
+            else item->setData(BrushList::Star,entry.favorite);
+            break;
+        }
+        list->viewport()->update();
+    };
     box->addWidget(list,1);
     popup->installEventFilter(this);
     search->installEventFilter(this);
@@ -78,7 +119,8 @@ BrushPicker::BrushPicker() {
 
 void BrushPicker::sync(const Brush &brush,double width,double strength) {
     const Preset preset{brush,width,strength};
-    if (!sample.isNull() && current==preset) return;
+    if (!sample.isNull() && current==preset && lightSample==ui::lightMode) return;
+    lightSample=ui::lightMode;
     current=preset;
     sample=brushpreview::thumbnail(current);
     setText(brush.name);
@@ -112,6 +154,7 @@ void BrushPicker::open() {
     const bool isolated=BrushList::isolatedRun();
     auto loaded=isolated ? std::optional(BrushLibrary::defaults()) : loadBrushLibrary();
     writable=loaded.has_value() && !isolated;
+    list->editable=writable;
     library=loaded ? std::move(*loaded) : BrushLibrary::defaults();
     search->setPlaceholderText(loaded ? "Search brushes" : "Library unavailable · built-ins only");
     {
@@ -124,7 +167,8 @@ void BrushPicker::open() {
     const int top=anchor.y()+height()+3;
     const int below=area.bottom()+1-top,above=anchor.y()-3-area.top();
     const int w=std::min(area.width(),std::max(276,width()));
-    const int h=std::min(7*list->sizeHintForRow(0)+search->sizeHint().height()+17,std::max(above,below));
+    const int h=std::min(7*std::max(52,list->sizeHintForRow(0))+search->sizeHint().height()+
+                         collections->button(0)->height()+22,std::max(above,below));
     // Stay anchored to the button even for a left-handed workspace, and
     // align with the outer window edge if the row is narrower than the list.
     const auto visible=window()->geometry().intersected(area);
@@ -141,10 +185,23 @@ void BrushPicker::filter(const QString &text) {
     const auto query=text.trimmed();
     list->clear();
     int active=-1;
+    const int scope=collections->checkedId();
+    list->emptyMessage=!query.isEmpty() ? "No matching brushes" :
+        scope==1 ? "Apply a brush to see it here." : "Tap a star in All to favorite a brush.";
+    QVector<int> matched;
     for (int i=0;i<library.entries.size();++i) {
         const auto &entry=library.entries.at(i);
+        if ((scope==1 && !entry.recent) || (scope==2 && !entry.favorite)) continue;
         const auto &brush=entry.preset.brush;
         if (!brush.name.contains(query,Qt::CaseInsensitive) && !entry.folder.contains(query,Qt::CaseInsensitive)) continue;
+        matched.append(i);
+    }
+    if (scope==1) std::sort(matched.begin(),matched.end(),[this](int a,int b){
+        return library.entries.at(a).recent<library.entries.at(b).recent;
+    });
+    for (int i:std::as_const(matched)) {
+        const auto &entry=library.entries.at(i);
+        const auto &brush=entry.preset.brush;
         auto *item=new QListWidgetItem(brush.name,list);
         item->setData(BrushList::Index,i);
         item->setData(BrushList::Width,entry.preset.width);
@@ -153,7 +210,7 @@ void BrushPicker::filter(const QString &text) {
         item->setToolTip((entry.folder.isEmpty() ? brush.name : entry.folder+" · "+brush.name).toHtmlEscaped());
         if (brush==current.brush) active=list->row(item);
     }
-    list->setCurrentRow(active>=0 || query.isEmpty() ? active : 0);
+    list->setCurrentRow(active>=0 || (!scope && query.isEmpty()) ? active : 0);
     list->viewport()->update();
 }
 

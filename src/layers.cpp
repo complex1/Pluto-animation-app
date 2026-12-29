@@ -1,15 +1,20 @@
+#include "pen_text.h"
 #include "layers.h"
+#include "key_intent.h"
+#include "composite.h"
 #include "layer_move.h"
 #include "layer_bake.h"
 #include "group_transform.h"
 #include "workspace_icons.h"
 #include "direct_slider.h"
+#include "pen_value.h"
 #include <QSpinBox>
 #include <QButtonGroup>
 #include <QCheckBox>
 
 #include <QHeaderView>
 #include <QApplication>
+#include <QTabletEvent>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QScrollBar>
@@ -22,11 +27,25 @@
 #include <QElapsedTimer>
 #include <QSlider>
 #include <QTreeWidget>
+#include <QWidgetAction>
 #include <QVBoxLayout>
 #include <algorithm>
 
 namespace cel {
 namespace {
+template<class Item> bool writeOpacity(Item &item,int frame,int percent) {
+    auto &track=item.motion.tracks[Opacity];
+    if (track.keys.isEmpty()) {
+        if (item.opacity==percent/100. && track.base==100.) return false;
+        track.base=100.;
+        item.opacity=percent/100.;
+        return true;
+    }
+    if (item.opacity*item.motion.value(Opacity,frame)==percent) return false;
+    normalizeOpacity(item);
+    return item.motion.setValue(Opacity,frame,percent,true,false);
+}
+
 QIcon stateIcon(bool lock, bool on) {
     QPixmap icon(44, 44);
     icon.setDevicePixelRatio(2);
@@ -135,7 +154,9 @@ QIcon folderIcon() {
 
 // A held pose and its copy share QImage storage until a tile is painted.
 // Use the image keys so a stroke also invalidates its thumbnail before save.
-void thumbnail(QTreeWidgetItem *item, QSize size, const Drawing *pose, const Artwork *child) {
+void thumbnail(QTreeWidgetItem *item,const Document &doc,const Drawing *pose,const Artwork *child,
+               int frame,quint64 revision) {
+    const auto size=doc.size;
     size_t key = qHash(size);
     auto include = [&](const Artwork &art) {
         key = qHashMulti(key, art.opacity, art.visible, art.stack.depth, art.stack.group,
@@ -143,6 +164,8 @@ void thumbnail(QTreeWidgetItem *item, QSize size, const Drawing *pose, const Art
         for (auto it = art.pixels.tiles.cbegin(); it != art.pixels.tiles.cend(); ++it)
             key = qHashMulti(key, it.key(), it.value().cacheKey());
     };
+    const bool sample=!child && needsArtworkSampling(pose);
+    if (sample) key=qHashMulti(key,revision,pose->id,frame);
     if (child) include(*child);
     else if (pose) for (const auto &art : pose->artwork) include(art);
     if (item->data(0, Qt::UserRole).toULongLong() == key) return;
@@ -157,6 +180,7 @@ void thumbnail(QTreeWidgetItem *item, QSize size, const Drawing *pose, const Art
     p.translate((image.width() - fit.width()) / 2, (image.height() - fit.height()) / 2);
     p.scale(fit.width() / size.width(), fit.height() / size.height());
     if (child) child->pixels.composite(p);
+    else if (sample) sampledDrawing(doc,*pose,frame).composite(p);
     else if (pose) pose->composite(p);
     p.end();
     image.setDevicePixelRatio(2);
@@ -175,6 +199,16 @@ class LayerTree final : public QTreeWidget {
     Drop position=Drop::Before;
     QTimer scroll;
     int step=0;
+    int hoveredChain=0;
+    QPersistentModelIndex pressed;
+    QPoint origin;
+    int scrollStart=0;
+    bool scrolling=false,tablet=false;
+    void hoverChain(int id) {
+        if (hoveredChain==id) return;
+        hoveredChain=id;
+        viewport()->update();
+    }
     void aim(QPoint at) {
         cursor=at;
         target=itemAt(at);
@@ -192,8 +226,44 @@ class LayerTree final : public QTreeWidget {
         viewport()->update();
     }
     bool viewportEvent(QEvent *e) override {
+        if (e->type()==QEvent::Leave || e->type()==QEvent::Hide) hoverChain(0);
         if (e->type()==QEvent::WindowDeactivate || e->type()==QEvent::Hide ||
             e->type()==QEvent::UngrabMouse) cancelMove();
+        if (marking) {
+            const auto type=e->type();
+            const bool pen=type==QEvent::TabletPress || type==QEvent::TabletMove || type==QEvent::TabletRelease;
+            const bool down=type==QEvent::MouseButtonPress || type==QEvent::MouseButtonDblClick || type==QEvent::TabletPress;
+            const bool up=type==QEvent::MouseButtonRelease || type==QEvent::TabletRelease;
+            if (type==QEvent::TouchCancel || type==QEvent::TabletLeaveProximity) cancelMove();
+            if (pen || down || up || type==QEvent::MouseMove) {
+                auto *pointer=static_cast<QSinglePointEvent *>(e);
+                const auto pos=pointer->position().toPoint();
+                if (pressed.isValid() && pen!=tablet) {e->accept();return true;}
+                if (down && pointer->button()==Qt::LeftButton) {
+                    origin=pos;
+                    pressed=indexAt(pos);
+                    tablet=pen;
+                    scrolling=false;
+                    scrollStart=verticalScrollBar()->value();
+                } else if (pressed.isValid() && !down) {
+                    const auto delta=pos-origin;
+                    scrolling|=QPoint::dotProduct(delta,delta)>25;
+                    if (scrolling) verticalScrollBar()->setValue(scrollStart-delta.y());
+                    if (up) {
+                        const auto index=pressed;
+                        pressed=QPersistentModelIndex();
+                        if (!scrolling && indexAt(pos)==index) {
+                            auto *item=itemFromIndex(index);
+                            if (index.column()==0 && pos.x()<visualItemRect(item).left() && item->childCount())
+                                item->setExpanded(!item->isExpanded());
+                            else mark(item,index.column());
+                        }
+                    }
+                } else if (!down && !up && !pointer->buttons()) return QTreeWidget::viewportEvent(e);
+                e->accept();
+                return true;
+            }
+        }
         return QTreeWidget::viewportEvent(e);
     }
     void mousePressEvent(QMouseEvent *e) override {
@@ -204,6 +274,8 @@ class LayerTree final : public QTreeWidget {
             visualItemRect(item).contains(e->pos()) && item->isSelected()) anchor=e->pos();
     }
     void mouseMoveEvent(QMouseEvent *e) override {
+        const auto *under=e->buttons()==Qt::NoButton ? itemAt(e->pos()) : nullptr;
+        hoverChain(under ? std::abs(under->data(0,Qt::UserRole+3).toInt()) : 0);
         if (!anchor || !(e->buttons() & Qt::LeftButton)) return QTreeWidget::mouseMoveEvent(e);
         if (moving || (e->pos()-*anchor).manhattanLength()>=QApplication::startDragDistance()) {
             moving=true;
@@ -228,6 +300,18 @@ class LayerTree final : public QTreeWidget {
     }
     void paintEvent(QPaintEvent *e) override {
         QTreeWidget::paintEvent(e);
+        if (hoveredChain && !moving) {
+            QPainter pen(viewport());
+            const QColor tint(ui::accent);
+            for (QTreeWidgetItemIterator it(this,QTreeWidgetItemIterator::NotHidden);*it;++it) {
+                const int role=(*it)->data(0,Qt::UserRole+3).toInt();
+                if (std::abs(role)!=hoveredChain) continue;
+                const auto rect=visualItemRect(*it);
+                if (!rect.intersects(e->rect())) continue;
+                pen.fillRect(rect,ui::alpha(tint,role>0?56:26));
+                pen.fillRect(QRect(rect.left(),rect.top(),role>0?5:2,rect.height()),tint);
+            }
+        }
         if (!moving || !target || !allowed) return;
         auto rect=visualItemRect(target);
         QPainter p(viewport());
@@ -248,8 +332,11 @@ class LayerTree final : public QTreeWidget {
         }
     }
 public:
+    bool marking=false;
+    std::function<void(QTreeWidgetItem *,int)> mark;
     std::function<bool(QTreeWidgetItem *,Drop,bool)> relocate;
     LayerTree() {
+        setMouseTracking(true);
         scroll.setInterval(65);
         connect(&scroll,&QTimer::timeout,this,[this] {
             auto *bar=verticalScrollBar();
@@ -258,6 +345,7 @@ public:
         });
     }
     bool cancelMove() {
+        pressed=QPersistentModelIndex();
         anchor.reset();
         if (!moving) return false;
         scroll.stop();
@@ -276,9 +364,42 @@ Layers::Layers(Session &session) : s(session) {
     auto *tabs = new QHBoxLayout;
     tabs->setSpacing(2);
     column->addLayout(tabs);
-    auto *heading=new QLabel("Layers");
-    heading->setStyleSheet("font-size:13px;font-weight:600;padding-right:7px;");
-    tabs->addWidget(heading);
+    auto chip=[tabs](QString id,QString caption) {
+        auto *button=new QPushButton(caption);
+        button->setObjectName(id);
+        button->setStyleSheet("QPushButton{padding:0 3px;font-size:12px;}");
+        button->setFixedSize(51,32);
+        tabs->addWidget(button);
+        return button;
+    };
+    selectLayers=chip("layerSelect","Select");
+    selectLayers->setAccessibleName("Select multiple layers");
+    selectionCount=new QLabel;
+    selectionCount->setObjectName("layerSelectionCount");
+    selectionCount->setAlignment(Qt::AlignCenter);
+    selectionCount->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+    tabs->addWidget(selectionCount,1);
+    clearMarks=chip("layerSelectClear","Clear");
+    doneMarks=chip("layerSelectDone","Done");
+    for (auto *b:{clearMarks,doneMarks}) b->hide();
+    selectionCount->hide();
+    connect(selectLayers,&QPushButton::clicked,this,[this]{
+        if (!canChange()) return;
+        cancel();
+        selectMode(true);
+        if (list->selectedItems().size()==1) list->clearSelection();
+        updateActions();
+    });
+    connect(clearMarks,&QPushButton::clicked,this,[this]{
+        cancel();
+        list->clearSelection();
+        updateActions();
+    });
+    connect(doneMarks,&QPushButton::clicked,this,[this]{
+        cancel();
+        selectMode(false);
+        sync();
+    });
     auto *scope=new QButtonGroup(this);
     rowsTab = new QPushButton("Timeline");
     artworkTab = new QPushButton("Artwork");
@@ -303,12 +424,19 @@ Layers::Layers(Session &session) : s(session) {
     }
     rowsTab->setChecked(true);
     connect(artworkTab, &QPushButton::toggled, this, [this](bool checked) {
+        if (!canChange()) {
+            const QSignalBlocker block(artworkTab);
+            (children ? artworkTab : rowsTab)->setChecked(true);
+            return;
+        }
         cancel();
         children = checked;
+        s.artworkScope=children;
         const QSignalBlocker guard(search);
         search->clear();
         list->clearSelection();
         sync();
+        if (scopeChanged) scopeChanged();
     });
 
     searchButton=new QPushButton;
@@ -316,6 +444,30 @@ Layers::Layers(Session &session) : s(session) {
     iconButton(searchButton,Glyph::Search,"Find layers",26);
     searchButton->setCheckable(true);
     tabs->addWidget(searchButton);
+
+    selectionTools=new QWidget;
+    auto *shortcuts=new QHBoxLayout(selectionTools);
+    shortcuts->setContentsMargins(0,0,0,0);
+    shortcuts->setSpacing(3);
+    auto contextButton=[shortcuts](QString name,QString label,QString hint) {
+        auto *b=new QPushButton(label);
+        b->setObjectName(name);
+        b->setToolTip(hint);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFixedHeight(24);
+        b->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+        b->setStyleSheet("QPushButton{font-size:11px;padding:0 2px;}");
+        shortcuts->addWidget(b,1);
+        return b;
+    };
+    trackPreview=contextButton("artworkHold","","Preview separate artwork tracks");
+    groupPreview=contextButton("groupPreview","Group…","Nest siblings together in the layer stack");
+    parentPreview=contextButton("parentPreview","Parent…","Inherit movement without restacking layers");
+    connect(trackPreview,&QPushButton::clicked,this,[this]{showSelectionPlan(true);});
+    connect(groupPreview,&QPushButton::clicked,this,[this]{showSelectionPlan(false);});
+    connect(parentPreview,&QPushButton::clicked,this,[this]{if (hierarchy) hierarchy(false);});
+    column->addWidget(selectionTools);
+    selectionTools->hide();
 
     auto *fields=new QGridLayout;
     fields->setVerticalSpacing(5);
@@ -331,6 +483,7 @@ Layers::Layers(Session &session) : s(session) {
     };
 
     search=new QLineEdit;
+    penText(search);
     search->setObjectName("layerSearch");
     search->setAccessibleName("Find layers");
     search->setToolTip("Filter by layer name. Return selects the first match. Escape clears the filter.");
@@ -355,19 +508,24 @@ Layers::Layers(Session &session) : s(session) {
         for (auto *item:nodes) {
             if (item->isHidden() || !item->data(0,Qt::UserRole+1).toString()
                 .contains(search->text().trimmed(),Qt::CaseInsensitive)) continue;
-            list->setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
-            choose(item,0);
+            if (list->marking) markLayer(item,0);
+            else {
+                list->setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
+                choose(item,0);
+            }
             search->clearFocus();
             return;
         }
     });
 
     list = new LayerTree;
+    list->mark=[this](auto *item,int column){markLayer(item,column);};
     list->setObjectName("layerTree");
     list->relocate=[this](auto *item,auto where,bool apply){return moveLayers(item,where,apply);};
     list->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(list,&QTreeWidget::customContextMenuRequested,this,&Layers::contextMenu);
     rename=new QLineEdit(list->viewport());
+    penText(rename);
     rename->setObjectName("layerRename");
     rename->setAccessibleName("Rename layer");
     rename->hide();
@@ -396,6 +554,8 @@ Layers::Layers(Session &session) : s(session) {
     list->setStyleSheet(ui::style(R"(
         QTreeWidget{background:@well;border:1px solid @line;border-radius:4px;show-decoration-selected:1;}
         QTreeWidget::item{height:32px;padding:0 3px;}
+        QTreeWidget::indicator{width:18px;height:18px;}
+        QTreeWidget::indicator:unchecked{background:@control;border:1px solid @dim;border-radius:4px;}
         QTreeWidget::item:hover:!selected{background:@bar;}
         QTreeWidget::item:selected,QTreeWidget::branch:selected{background:@selected;color:@onSelected;}
         QScrollBar:vertical{background:@well;width:7px;margin:0;}
@@ -467,7 +627,7 @@ Layers::Layers(Session &session) : s(session) {
         addTransform->setEnabled(visible && s.project.doc.layers.size()<MaxLayers);
         setParent->setEnabled(visible);
     });
-    auto *maskTool=tool("layerMask",Glyph::Clip,"Masks · Right-click for mask actions");
+    auto *maskTool=tool("layerMask",Glyph::Clip,"Masks · Preview source and affected layers");
     auto *mask = menu(maskTool,true);
     maskTool->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(maskTool,&QWidget::customContextMenuRequested,this,[maskTool,mask](QPoint pos) {
@@ -507,7 +667,7 @@ Layers::Layers(Session &session) : s(session) {
     inside->setContentsMargins(0,0,6,0);
     inside->addWidget(arrow,0,Qt::AlignRight);
     field(0,"Blend",blend);
-    fields->addWidget(blend,0,1,1,2);
+    fields->addWidget(blend,0,1,1,3);
     auto *modes=menu(blend);
     modes->setObjectName("layerBlendMenu");
     // Preview only after the pointer settles. Even expensive stacks should not
@@ -563,32 +723,41 @@ Layers::Layers(Session &session) : s(session) {
     opacity->setAccessibleName("Layer opacity");
     opacity->setToolTip("Drag to preview opacity. Escape cancels the drag.");
     opacity->setMinimumHeight(24);
-    field(1,"Opacity",opacity);
-    fields->addWidget(opacity,1,1);
     value = new QSpinBox;
     value->setObjectName("layerOpacityValue");
     value->setAccessibleName("Layer opacity percent");
-    value->setToolTip("Enter an opacity from 0 to 100%. A dash means mixed values or no selection.");
+    value->setToolTip("Drag to preview or tap to enter 0–100%. A dash means mixed values or no selection.");
     value->setRange(0,100);
     value->setSuffix("%");
     value->setKeyboardTracking(false);
     value->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    value->setAlignment(Qt::AlignCenter);
-    value->setFixedSize(54,26);
     value->installEventFilter(this);
-    fields->addWidget(value,1,2);
+    fields->addWidget(penRow("Opacity",value,opacity),1,0,1,3);
+    penPreview(value,[this](double level) {
+        if (!value->isEnabled() || level<0) return;
+        if (!gesture) beginOpacity(true);
+        if (gesture && gesture->penOpacity) previewOpacity(qRound(level));
+    },[this] {
+        if (gesture && gesture->penOpacity) cancel();
+    });
+    opacityKey=new QPushButton;
+    opacityKey->setObjectName("layerOpacityKey");
+    iconButton(opacityKey,Glyph::Key,"Add opacity key",26);
+    opacityKey->setCheckable(true);
+    connect(opacityKey,&QPushButton::clicked,this,&Layers::toggleOpacity);
+    fields->addWidget(opacityKey,1,3);
+    opacityIntent=new QLabel;
+    opacityIntent->setObjectName("opacityIntent");
+    opacityIntent->setAlignment(Qt::AlignRight);
+    opacityIntent->setStyleSheet(ui::style("color:@accent;font-size:11px;"));
+    fields->addWidget(opacityIntent,2,0,1,4);
     connect(value,&QSpinBox::valueChanged,this,[this](int percent) {
         if (percent<0) return;
         // An explicit percentage resolves a mixed selection, even at the current thumb position.
         if (percent==opacity->value()) edit(Edit::Opacity);
         else opacity->setValue(percent);
     });
-    connect(opacity,&QSlider::sliderPressed,this,[this]{
-        if (prepare) prepare();
-        const auto selected=batch();
-        if (selected.can(Edit::Opacity))
-            gesture=Gesture{s.version,s.target,selected.roots,children};
-    });
+    connect(opacity,&QSlider::sliderPressed,this,[this]{beginOpacity(false);});
     connect(opacity,&QSlider::valueChanged,this,&Layers::setOpacity);
     connect(opacity,&QSlider::sliderReleased,this,[this]{
         if (!gesture || !rename->isHidden()) return;
@@ -617,7 +786,9 @@ bool Layers::matches() const {
 bool Layers::cancel() {
     const bool moved=list->cancelMove();
     if (!gesture) return moved;
+    const bool pen=gesture->penOpacity;
     gesture.reset();
+    if (pen) cancelPenEdit();
     if (!rename->isHidden()) {
         rename->hide();
     } else {
@@ -667,6 +838,7 @@ bool Layers::eventFilter(QObject *watched,QEvent *event) {
 }
 
 void Layers::renameCurrent() {
+    if (!canChange()) return;
     if (prepare) prepare();
     auto selection=batch();
     if (!selection.can(Edit::Rename) || gesture) return;
@@ -710,20 +882,70 @@ void Layers::finishRename() {
     else sync();
 }
 
+void Layers::toggleOpacity() {
+    if (!canChange()) {sync();return;}
+    if (prepare) prepare();
+    const auto selection=batch();
+    if (!selection.can(Edit::Opacity) || selection.roots.isEmpty() ||
+        (children && (!s.drawing() || s.drawing()->id!=displayedDrawing))) {sync();return;}
+    const int frame=s.target.frame;
+    for (int i:selection.roots) {
+        const auto warning=frameEditWarning(s.project.doc,children?s.target.row:i,frame);
+        if (!warning.isEmpty()) {if (notice) notice(warning);sync();return;}
+    }
+    auto next=s.project.doc;
+    auto toggle=[&](auto &items){
+        const bool remove=std::all_of(selection.roots.cbegin(),selection.roots.cend(),
+            [&](int i){return items.at(i).motion.tracks[Opacity].keys.contains(frame);});
+        for (int i:selection.roots) {
+            auto &item=items[i];
+            if (remove) {
+                item.motion.deleteKey(Opacity,frame);
+                auto &track=item.motion.tracks[Opacity];
+                if (track.keys.isEmpty()) {
+                    item.opacity*=track.base/100.;
+                    track.base=100.;
+                }
+            } else if (!item.motion.tracks[Opacity].keys.contains(frame)) {
+                normalizeOpacity(item);
+                item.motion.setKey(Opacity,frame);
+            }
+        }
+    };
+    if (children) {
+        auto &row=next.layers[s.target.row];
+        toggle(row.drawings[row.indexAt(frame)].artwork);
+    } else toggle(next.layers);
+    if (!s.commit(std::move(next),s.target) && notice) notice("Unable to change opacity key.");
+    if (changed) changed();
+    else sync();
+}
+
+void Layers::beginOpacity(bool fromPen) {
+    if (prepare) prepare();
+    const auto selected=batch();
+    if (selected.can(Edit::Opacity))
+        gesture=Gesture{s.version,s.target,selected.roots,children,fromPen};
+}
+
 void Layers::setOpacity(int level) {
     const QSignalBlocker block(value);
     value->setSpecialValueText({});
     value->setMinimum(0);
     value->setValue(level);
     if (!opacity->isSliderDown()) {edit(Edit::Opacity);return;}
+    previewOpacity(level);
+}
+
+void Layers::previewOpacity(int level) {
     if (!matches()) {cancel();return;}
     if (!preview) return;
     auto next=s.project.doc;
     for (int i:gesture->roots) {
         if (children) {
             auto &row=next.layers[s.target.row];
-            row.drawings[row.indexAt(s.target.frame)].artwork[i].opacity=level/100.;
-        } else next.layers[i].opacity=level/100.;
+            writeOpacity(row.drawings[row.indexAt(s.target.frame)].artwork[i],s.target.frame,level);
+        } else writeOpacity(next.layers[i],s.target.frame,level);
     }
     preview(&next);
 }
@@ -731,10 +953,38 @@ void Layers::setOpacity(int level) {
 void Layers::displayOpacity(const QVector<int> &roots) {
     if (gesture) return;
     const QSignalBlocker guard(opacity), block(value);
-    const auto percent=[this](int index) {
-        return qRound(100*(children ? s.drawing()->artwork.at(index).opacity :
-                                      s.project.doc.layers.at(index).opacity));
+    const auto frame=[this](int i){return children?s.target.frame:layerFrame(s.project.doc,i,s.target.frame);};
+    const auto motion=[this](int i)->const Motion & {
+        return children?s.drawing()->artwork.at(i).motion:s.project.doc.layers.at(i).motion;
     };
+    const auto percent=[&](int i) {
+        const double base=children?s.drawing()->artwork.at(i).opacity:s.project.doc.layers.at(i).opacity;
+        return qRound(base*motion(i).value(Opacity,std::max(0,frame(i))));
+    };
+    bool keyed=!roots.isEmpty(),animated=false,source=true;
+    for (int i:roots) {
+        const auto &keys=motion(i).tracks[Opacity].keys;
+        keyed&=keys.contains(frame(i));
+        animated|=!keys.isEmpty();
+        source&=frame(i)==s.target.frame;
+    }
+    const bool enabled=batch().can(Edit::Opacity);
+    opacityIntent->setVisible(animated);
+    if (animated) {
+        const int i=roots.first();
+        opacityIntent->setText(!enabled?"Locked":!source?"Edit on the original frame":
+            roots.size()!=1 ? QString("Opacity · %1 layers").arg(roots.size()) :
+            keyIntent(motion(i),Opacity,frame(i),false));
+    }
+    opacityKey->setChecked(keyed);
+    opacityKey->setEnabled(enabled && source);
+    opacityKey->setIcon(workspaceIcon(keyed?Glyph::Keyed:animated?Glyph::KeyBetween:Glyph::Key,
+                                       QColor(animated?ui::accent:ui::text)));
+    opacityKey->setToolTip(!source?"Choose a source frame to key opacity":keyed?"Remove opacity key":
+                           "Add opacity key here. Subsequent changes add keys at the playhead.");
+    opacityKey->setAccessibleName(opacityKey->toolTip());
+    opacity->setEnabled(enabled && (!animated || source));
+    value->setEnabled(opacity->isEnabled());
     const int first=roots.isEmpty()?0:percent(roots.first());
     const bool mixed=roots.isEmpty() || std::any_of(roots.cbegin(),roots.cend(),
         [&](int i){return percent(i)!=first;});
@@ -765,8 +1015,8 @@ void Layers::filter() {
         if (node->isHidden() && node->isSelected()) node->setSelected(false);
     }
     const int i=children?s.target.art:s.target.row;
-    if (i<nodes.size() && nodes.at(i)->isHidden()) list->clearSelection();
-    if (i<nodes.size() && !nodes.at(i)->isHidden() && !nodes.at(i)->isSelected()) {
+    if (!list->marking && i<nodes.size() && nodes.at(i)->isHidden()) list->clearSelection();
+    if (!list->marking && i<nodes.size() && !nodes.at(i)->isHidden() && !nodes.at(i)->isSelected()) {
         list->setCurrentItem(nodes.at(i),0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
         list->scrollToItem(nodes.at(i));
     }
@@ -774,16 +1024,83 @@ void Layers::filter() {
     empty->setVisible(!found);
 }
 
-void Layers::choose(QTreeWidgetItem *item,int column) {
-    if (!item || item->isHidden()) return;
+void Layers::selectMode(bool on) {
+    if (list->marking==on) return;
+    list->cancelMove();
+    list->marking=on;
+    list->setVerticalScrollMode(on ? QAbstractItemView::ScrollPerPixel : QAbstractItemView::ScrollPerItem);
+    selectLayers->setVisible(!on);
+    rowsTab->setVisible(!on);
+    artworkTab->setVisible(!on);
+    selectionCount->setVisible(on);
+    clearMarks->setVisible(on);
+    doneMarks->setVisible(on);
+    if (!on) for (auto *node:nodes) node->setData(0,Qt::CheckStateRole,{});
+}
+
+void Layers::markLayer(QTreeWidgetItem *item,int column) {
+    const int index=int(nodes.indexOf(item));
+    const auto revision=s.version;
+    if (index<0 || !canChange()) return;
+    if (prepare) prepare();
+    if (revision!=s.version || !list->marking || nodes.value(index)!=item ||
+        (children && (!s.drawing() || displayedDrawing!=s.drawing()->id))) return sync();
+    if (column==1 || column==2) {
+        // Eye and lock always address just the touched row, even if the
+        // active row or the batch contains other layers.
+        const auto one=children ? artworkBatch({index}) : timelineBatch({index});
+        if (!one.can(column==1 ? Edit::Show : Edit::Lock)) return;
+        auto next=s.project.doc;
+        auto toggle=[column](auto &layer){
+            if (column==1) layer.visible=!layer.visible;
+            else layer.locked=!layer.locked;
+        };
+        if (children) {
+            auto &row=next.layers[s.target.row];
+            toggle(row.drawings[row.indexAt(s.target.frame)].artwork[index]);
+        } else toggle(next.layers[index]);
+        if (s.commit(std::move(next),s.target) && changed) changed();
+        else sync();
+        return;
+    }
+    {
+        const QSignalBlocker guard(list);
+        const bool add=!item->isSelected();
+        if (add) {
+            // Batch operations consume a whole subtree once. Keep the
+            // checkmarks and count consistent with those effective roots.
+            for (auto *p=item->parent();p;p=p->parent()) p->setSelected(false);
+            for (int i=index+1;i<depths.size() && depths.at(i)>depths.at(index);++i)
+                nodes.at(i)->setSelected(false);
+        }
+        item->setSelected(add);
+    }
+    const auto roots=batch().roots;
+    if (!roots.isEmpty() && !roots.contains(children?s.target.art:s.target.row))
+        choose(nodes.at(roots.first()),0);
+    else updateActions();
+}
+
+bool Layers::canChange() {
+    if (!resolveTransform || resolveTransform()) return true;
+    // Qt changes the highlighted row before delivering itemClicked. Stay
+    // must restore that highlight as well as preserving the canvas target.
+    clearSelection();
+    sync();
+    return false;
+}
+
+bool Layers::choose(QTreeWidgetItem *item,int column) {
+    if (!item || item->isHidden()) return false;
     if (children && (!s.drawing() || displayedDrawing!=s.drawing()->id)) {
         sync();
-        return;
+        return false;
     }
     if (!item->isSelected() && list->selectedItems().isEmpty()) item->setSelected(true);
     if (!item->isSelected()) item=list->selectedItems().first();
     const int index=int(nodes.indexOf(item));
-    if (index<0) return;
+    if (index<0) return false;
+    if ((index!=(children?s.target.art:s.target.row) || column!=0) && !canChange()) return false;
     if (prepare) prepare();
     Selection target=s.target;
     if (children) target.art=index;
@@ -802,20 +1119,23 @@ void Layers::choose(QTreeWidgetItem *item,int column) {
             auto &row=next.layers[target.row];
             open(row.drawings[row.indexAt(target.frame)].artwork);
         } else open(next.layers);
-        if (!s.commit(std::move(next),target)) {sync();return;}
+        if (!s.commit(std::move(next),target)) {sync();return false;}
     } else s.select(target);
     if (column==1 || column==2) edit(column==1 ? Edit::Show : Edit::Lock);
     else if (changed) changed();
     else sync();
+    return true;
 }
 
 bool Layers::moveLayers(QTreeWidgetItem *item,layerops::DropPosition where,bool apply) {
-    if (!search->text().trimmed().isEmpty() || gesture) return false;
+    if (list->marking || !search->text().trimmed().isEmpty() || gesture) return false;
     if (children && (!s.drawing() || displayedDrawing!=s.drawing()->id ||
         stackLocked(s.project.doc.layers,s.target.row))) return false;
     const auto roots=batch().roots;
     const int destination=int(nodes.indexOf(item));
     if (roots.isEmpty() || destination<0) return false;
+    // Apply can commit a pixel transform. Copy the document only afterwards.
+    if (apply && !canChange()) return false;
     auto next=s.project.doc;
     auto target=s.target;
     QVector<int> moved;
@@ -849,8 +1169,22 @@ bool Layers::moveLayers(QTreeWidgetItem *item,layerops::DropPosition where,bool 
     return true;
 }
 
+bool Layers::canMaskSelection() const {
+    return s.artwork() && s.blocked().isEmpty() &&
+        artworkBatch({s.target.art}).can(Edit::SelectionMask);
+}
+void Layers::maskSelection() {
+    if (!canMaskSelection() || !canChange()) return;
+    if (!children) artworkTab->click();
+    if (!children || !canMaskSelection()) return;
+    clearSelection();
+    sync();
+    if (batch().roots==QVector<int>{s.target.art}) edit(Edit::SelectionMask);
+}
+
 void Layers::clearSelection() {
     const QSignalBlocker block(list);
+    selectMode(false);
     list->clearSelection();
 }
 
@@ -863,10 +1197,11 @@ void Layers::disclosure(QTreeWidgetItem *item, bool collapsed) {
         filter();
         return;
     }
+    if (!canChange()) return;
     if (prepare) prepare();
     const auto &state = children ? s.drawing()->artwork.at(index).stack : s.project.doc.layers.at(index).stack;
     if (!state.group || state.collapsed == collapsed) return;
-    list->setCurrentItem(item, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    list->setCurrentItem(nodes.at(index), 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     if (children) s.select({s.target.row, s.target.frame, index});
     else s.select({index, s.target.frame, 0});
     edit(Edit::Collapse);
@@ -895,13 +1230,15 @@ void Layers::syncThumbnails() {
         thumbnailLibrary=doc.symbols;
         symbolIcons.clear();
     }
-    if (graphicSources.size()!=doc.layers.size()) {
-        graphicSources.resize(doc.layers.size());
+    const auto *pose=children?s.drawing():nullptr;
+    const int size=pose?pose->artwork.size():doc.layers.size();
+    if (graphicSources.size()!=size || (pose && displayedDrawing!=pose->id)) {
+        graphicSources.resize(size);
         graphicIcons.clear();
     }
-    for (int i=0;i<doc.layers.size();++i) {
-        const auto &row=doc.layers.at(i);
-        GraphicSource source{row.title,row.vectorArt,row.morph};
+    for (int i=0;i<size;++i) {
+        const auto snapshot=[](const auto &row){return GraphicSource{row.title,row.vectorArt,row.morph};};
+        auto source=pose?snapshot(pose->artwork.at(i)):snapshot(doc.layers.at(i));
         if (graphicSources.at(i)==source) continue;
         graphicSources[i]=std::move(source);
         graphicIcons.clear();
@@ -912,16 +1249,29 @@ void Layers::sync() {
     if (gesture && !matches()) cancel();
     const QSignalBlocker blockList(list);
     if (s.project.doc.activeScene!=displayedScene) {
+        clearSelection();
         const QSignalBlocker guard(search);
         search->clear();
         displayedScene=s.project.doc.activeScene;
     }
+    // A nested symbol owns a separate Session. Restore the parent's scope
+    // when it returns, even when the source contained only vector rows.
+    if (children!=s.artworkScope) {
+        selectMode(false);
+        const QSignalBlocker suppress(artworkTab);
+        children=s.artworkScope;
+        (children?artworkTab:rowsTab)->setChecked(true);
+        list->clearSelection();
+    }
     if (children && (!s.atSource() || s.row().stack.group || s.row().special())) {
+        selectMode(false);
         const QSignalBlocker blockTab(artworkTab);
         rowsTab->setChecked(true);
         children = false;
+        s.artworkScope=false;
         list->clearSelection();
     }
+    s.artworkScope=children;
     artworkTab->setEnabled(s.atSource() && !s.row().stack.group && !s.row().special());
     const auto *drawing = s.drawing();
     const auto &doc = s.project.doc;
@@ -930,7 +1280,7 @@ void Layers::sync() {
     const int count = children ? (drawing ? int(drawing->artwork.size()) : 0) : int(doc.layers.size());
     search->setPlaceholderText(children ? "Search artwork" : "Search layers");
     const int drawingId = children && drawing ? drawing->id : 0;
-    if (displayedDrawing != drawingId) list->clearSelection();
+    if (displayedDrawing != drawingId) clearSelection();
     displayedDrawing = drawingId;
     auto stackAt = [&](int i) -> const Stack & {
         return children ? drawing->artwork.at(i).stack : doc.layers.at(i).stack;
@@ -938,6 +1288,7 @@ void Layers::sync() {
     QVector<int> structure;
     for (int i = 0; i < count; ++i) structure.append(stackAt(i).depth);
     if (depths != structure) {
+        selectMode(false);
         list->cancelMove();
         depths = structure;
         list->clear();
@@ -953,9 +1304,15 @@ void Layers::sync() {
         }
         list->setIndentation(std::min(14, 80 / (maxDepth + 1)));
     }
-    static const QIcon eyes[] = {stateIcon(false, false), stateIcon(false, true)};
-    static const QIcon locks[] = {stateIcon(true, false), stateIcon(true, true)};
-    static const QIcon folder = folderIcon(), camera = cameraIcon(), control = transformIcon();
+    struct StateIcons {
+        QIcon eyes[2]={stateIcon(false,false),stateIcon(false,true)};
+        QIcon locks[2]={stateIcon(true,false),stateIcon(true,true)};
+        QIcon folder=folderIcon(),camera=cameraIcon(),control=transformIcon();
+    };
+    static std::optional<StateIcons> icons[2];
+    auto &theme=icons[ui::lightMode];
+    if (!theme) theme.emplace();
+    const auto &[eyes,locks,folder,camera,control]=*theme;
     for (int i = 0; i < count; ++i) {
         auto *item = nodes[i];
         const auto &row = children ? s.row() : doc.layers.at(i);
@@ -971,13 +1328,18 @@ void Layers::sync() {
         if (state.clipped) { prefix = "↳ "; hint = " · Clipped to layer below"; }
         else if (state.mask == Mask::Hide) { prefix = "◐ "; hint = " · Hidden mask artwork"; }
         else if (state.mask == Mask::Invert) { prefix = "◑ "; hint = " · Inverted hidden mask"; }
+        if (art && art->puppet) {
+            prefix+="◇ ";
+            hint+=QString(" · Puppet Warp · %1 pins").arg(art->puppet->pins.size());
+        }
         if (!art && row.camera) { prefix = "▣  "; hint = " · K to animate · J to preview"; }
-        if (!art && row.graphic()) {
-            prefix+=row.title ? "T  " : "⌁  ";
-            hint+=row.title ? " · Editable text" : " · Editable paths";
+        if ((art && art->graphic()) || (!art && row.graphic())) {
+            const bool title=bool(art?art->title:row.title);
+            prefix+=title ? "T  " : "⌁  ";
+            hint+=title ? " · Editable text" : " · Editable paths";
         }
         if (!art && row.video) { prefix += "▸  "; hint += " · Video frames"; }
-        if (!art && !row.instance.source.isEmpty()) {
+        if (!(art?art->instance:row.instance).source.isEmpty()) {
             prefix += row.referenceOnly ? "◌  " : "◇  ";
             hint += row.referenceOnly ? " · Reference only (excluded from export)" : " · Linked symbol";
         }
@@ -992,6 +1354,7 @@ void Layers::sync() {
         }
         item->setData(0,Qt::UserRole+1,name);
         item->setData(0,Qt::UserRole+2,state.group && !state.collapsed);
+        item->setData(0,Qt::UserRole+3,0);
         item->setText(0, prefix + name);
         item->setToolTip(0, name + hint + " · Double-click to rename");
         item->setForeground(0, QBrush(inherited || !visible ? QColor(ui::dim) :
@@ -1009,17 +1372,38 @@ void Layers::sync() {
         } else if (!art && (row.camera || row.transformOnly)) {
             item->setIcon(0,row.camera ? camera : control);
             item->setData(0,Qt::UserRole,QVariant());
+        } else if (art && art->graphic()) {
+            const int frame=art->morph.isEmpty()?0:s.target.frame;
+            cachedThumbnail(item,graphicIcons,qMakePair(-1-i,frame),[&]{return graphicThumbnail(artworkLayer(*art),frame);});
         } else if (!art && row.graphic()) {
             const int frame=row.morph.isEmpty() ? 0 : layerFrame(doc,i,s.target.frame);
             cachedThumbnail(item,graphicIcons,qMakePair(i,frame),[&]{return graphicThumbnail(row,frame);});
-        } else if (!art && !row.instance.source.isEmpty()) {
-            if (const auto *source=doc.symbol(row.instance.source)) {
-                const int frame=symbolFrame(*source,row.instance,layerFrame(doc,i,s.target.frame),doc.fps);
+        } else if (!(art?art->instance:row.instance).source.isEmpty()) {
+            const auto &instance=art?art->instance:row.instance;
+            if (const auto *source=doc.symbol(instance.source)) {
+                const int frame=symbolFrame(*source,instance,art?s.target.frame:layerFrame(doc,i,s.target.frame),doc.fps);
                 cachedThumbnail(item,symbolIcons,qMakePair(source->id,frame),
                                 [&]{return linkedThumbnail(*source,frame,doc.symbols);});
             }
-        } else thumbnail(item, doc.size, row.at(children ? s.target.frame : layerFrame(doc,i,s.target.frame)), art);
+        } else {
+            const int local=children?s.target.frame:layerFrame(doc,i,s.target.frame);
+            thumbnail(item,doc,row.at(local),art,local,s.version);
+        }
     }
+    // Positive IDs mark source rows. Negative IDs point to the same source
+    // from all of its dependents, skipping transform guides and child stacks.
+    auto markChains=[this](const auto &items){
+        for (int i=0;i<items.size();++i) {
+            if (items.at(i).stack.clipped || stackGuide(items.at(i))) continue;
+            int j=previousPaint(items,i);
+            if (j<0 || !items.at(j).stack.clipped) continue;
+            nodes.at(i)->setData(0,Qt::UserRole+3,i+1);
+            for (;j>=0 && items.at(j).stack.clipped;j=previousPaint(items,j))
+                nodes.at(j)->setData(0,Qt::UserRole+3,-(i+1));
+        }
+    };
+    if (!children) markChains(doc.layers);
+    else if (drawing) markChains(drawing->artwork);
     filter();
     updateActions();
 }
@@ -1031,9 +1415,16 @@ layerops::Batch Layers::batch() const {
     return children ? artworkBatch(indices) : timelineBatch(indices);
 }
 
+bool Layers::clipboardFits() const {
+    const auto &doc=s.project.doc;
+    return clipboardSize==doc.size && std::all_of(clipboardSymbols.cbegin(),clipboardSymbols.cend(),[&](const QString &id) {
+        return doc.symbol(id)!=nullptr;
+    });
+}
+
 layerops::Batch Layers::artworkBatch(const QVector<int> &indices) const {
     const auto &doc = s.project.doc;
-    const bool fits = clipboardSize == doc.size;
+    const bool fits = !artClipboard.isEmpty() && clipboardFits();
     const auto *drawing = s.drawing();
     static const QVector<Artwork> none;
     return {drawing ? drawing->artwork : none, indices, fits ? int(artClipboard.size()) : 0,
@@ -1042,10 +1433,8 @@ layerops::Batch Layers::artworkBatch(const QVector<int> &indices) const {
 
 layerops::Batch Layers::timelineBatch(const QVector<int> &indices) const {
     const auto &doc=s.project.doc;
-    const bool linked=std::all_of(rowClipboard.cbegin(),rowClipboard.cend(),[&](const Layer &row){
-        return row.instance.source.isEmpty() || doc.symbol(row.instance.source);
-    });
-    return {doc.layers,indices,clipboardSize==doc.size && linked ? int(rowClipboard.size()):0,false,false};
+    const bool fits=!rowClipboard.isEmpty() && clipboardFits();
+    return {doc.layers,indices,fits ? int(rowClipboard.size()):0,false,false};
 }
 
 // The selected row can be the subject of a clip or its alpha source. Resolve
@@ -1093,7 +1482,7 @@ class Layers::MaskPanel final : public QWidget {
         p.setRenderHint(QPainter::Antialiasing);
         p.scale(double(size.width())/doc.size.width(),double(size.height())/doc.size.height());
         if (selection) p.drawImage(0,0,owner.selectionMask());
-        else if (art && !art->stack.group) art->pixels.composite(p);
+        else if (art && !art->stack.group) artworkPixels(*art,s.target.frame,doc.fps,&doc).composite(p);
         else if (art || row.stack.group || !row.instance.source.isEmpty() || row.video) {
             // Groups and linked sources may require full-resolution compositing.
             // Reuse the layer tree icon instead of rendering another whole scene.
@@ -1102,7 +1491,8 @@ class Layers::MaskPanel final : public QWidget {
             return;
         } else if (row.title) drawTitle(p,*row.title);
         else if (row.vectorArt) drawVector(p,row.vectorAt(layerFrame(doc,index,s.target.frame)));
-        else if (const auto *pose=row.at(layerFrame(doc,index,s.target.frame))) pose->composite(p);
+        else if (const auto *pose=row.at(layerFrame(doc,index,s.target.frame)))
+            sampledDrawing(doc,*pose,layerFrame(doc,index,s.target.frame)).composite(p);
         if (!inverse && std::none_of(alpha.constBits(),alpha.constBits()+alpha.sizeInBytes(),
                                      [](uchar value){return value!=0;})) {
             swatch->setText("No ink at this frame");
@@ -1241,6 +1631,7 @@ public:
         base=-1;
         Mask mode=Mask::Show;
         bool editable=false,canRelease=false;
+        int dependents=0;
         auto inspect=[&](const auto &items) {
             clip->setChecked(!roots.isEmpty() && std::all_of(roots.cbegin(),roots.cend(),
                 [&](int i){return items.at(i).stack.clipped;}));
@@ -1254,8 +1645,10 @@ public:
             mode=items.at(i).stack.mask;
             editable=!stackLocked(items,i) && (!owner.children || !stackLocked(s.project.doc.layers,s.target.row));
             canRelease=editable;
-            for (int j=previous;j>=0 && items.at(j).stack.clipped;j=previousPaint(items,j))
+            for (int j=previous;j>=0 && items.at(j).stack.clipped;j=previousPaint(items,j)) {
+                ++dependents;
                 if (stackLocked(items,j)) canRelease=false;
+            }
         };
         if (!owner.children) inspect(s.project.doc.layers);
         else if (s.drawing()) inspect(s.drawing()->artwork);
@@ -1291,11 +1684,21 @@ public:
         hideMask->setChecked(mode!=Mask::Show);
         invert->setChecked(mode==Mask::Invert);
         clip->setEnabled(selected.can(Edit::Clip));
+        clip->setText(!clip->isChecked() ? "Clip to layer below" :
+                      single ? "Detach this layer" : QString("Detach %1 layers").arg(roots.size()));
+        clip->setToolTip(clip->isChecked() ?
+            "Detach only the selection. Move it above the chain if needed to keep the other layers linked." :
+            "Clip selected layers to the next painted layer below");
+        clip->setAccessibleName(clip->text());
+        release->setText(QString("Release all (%1)").arg(dependents));
+        release->setAccessibleName(release->text());
         fromSelection->setEnabled(canCreate);
         release->setEnabled(canRelease);
         hint->setText(!single ? "Select one layer to edit its mask." :
             guide ? "Select a layer that contains artwork." :
-            base>=0 ? (!editable ? "The mask is locked." : !canRelease ? "A clipped layer is locked." : "") :
+            base>=0 ? (!editable ? "The mask is locked." : !canRelease ? "A clipped layer is locked." :
+                dependents==1 ? "Release detaches one layer and keeps the mask artwork." :
+                QString("Release detaches %1 layers and keeps the mask artwork.").arg(dependents)) :
             canCreate ? "Uses the current artwork layer." :
             selected.can(Edit::Clip) ? "Clip to the layer below or select pixels to create a mask." :
             "Select pixels on an unlocked artwork layer to create a mask.");
@@ -1307,14 +1710,85 @@ QWidget *Layers::maskPanel() {
     return masks;
 }
 
+void Layers::showSelectionPlan(bool separate) {
+    const auto roots=batch().roots;
+    const auto *drawing=s.drawing();
+    if (roots.isEmpty() || (separate && (!children || !drawing || !separateArtwork))) return;
+    auto *button=separate?trackPreview:groupPreview;
+    auto *menu=new QMenu(button);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->setObjectName("layerStackPlan");
+    const auto where=s.target;
+    const auto version=s.version;
+    const bool art=children;
+    const int id=drawing?drawing->id:0;
+    auto line=[menu](const QString &name){
+        auto *item=menu->addAction(name.isEmpty()?QString("Untitled"):QString(name).replace("&","&&"));
+        item->setEnabled(false);
+    };
+    if (separate) {
+        line(QString("%1  ·  F%2–%3").arg(s.row().name).arg(drawing->begin+1).arg(drawing->end));
+        for (const auto &part:drawing->artwork) {
+            const QString type=part.stack.group?"Group":part.title?"Text":part.vectorArt?"Paths":
+                               !part.instance.source.isEmpty()?"Symbol":"Paint";
+            line(QString(part.stack.depth*2,QChar(' '))+type+"   ·   "+part.name);
+        }
+        if (s.row().drawings.size()>1) line(s.row().name+" · Other drawings");
+    } else {
+        line("New group  ·  Keep this stacking order");
+        for (int index:roots)
+            line("    ↳  "+(children?drawing->artwork.at(index).name:s.project.doc.layers.at(index).name));
+    }
+    menu->addSeparator();
+    auto *apply=menu->addAction(separate?"Separate artwork into tracks":"Group selected layers");
+    connect(apply,&QAction::triggered,this,[=,this]{
+        if (version!=s.version || s.target.frame!=where.frame || s.target.row!=where.row ||
+            s.target.art!=where.art || children!=art || batch().roots!=roots) return;
+        if (!separate) edit(Edit::Group);
+        else if (s.drawing() && s.drawing()->id==id && separateArtwork) separateArtwork(id);
+    });
+    menu->addAction("Cancel");
+    menu->popup(button->mapToGlobal(QPoint(0,button->height())));
+}
+
 void Layers::updateActions() {
     const auto selection = batch();
+    if (list->marking) {
+        selectionCount->setText(QString("%1 selected").arg(selection.roots.size()));
+        clearMarks->setEnabled(!selection.roots.isEmpty());
+        const QSignalBlocker block(list);
+        for (int i=0;i<nodes.size();++i)
+            nodes.at(i)->setCheckState(0,selection.roots.contains(i) ? Qt::Checked : Qt::Unchecked);
+    }
+    const auto *pose=children?s.drawing():nullptr;
+    const bool multiple=selection.roots.size()>1;
+    const bool group=multiple && selection.can(Edit::Group);
+    const bool parent=(multiple || (list->marking && !selection.roots.isEmpty())) && !children && bool(hierarchy);
+    const bool hold=pose && !selection.roots.isEmpty();
+    selectionTools->setVisible(hold || group || parent);
+    groupPreview->setVisible(group);
+    parentPreview->setVisible(parent);
+    trackPreview->setVisible(hold);
+    if (hold) {
+        const QString range=QString("F%1–%2").arg(pose->begin+1).arg(pose->end);
+        const QString name=pose->artwork.at(selection.roots.first()).name;
+        const bool canSplit=pose->artwork.size()>1 && separateArtwork && !stackLocked(s.project.doc.layers,s.target.row);
+        trackPreview->setText((multiple?QString{}:trackPreview->fontMetrics().elidedText(name,Qt::ElideRight,75).replace("&","&&")+"  ·  ")+
+                               range+(canSplit?"  ·  Separate…":""));
+        trackPreview->setEnabled(canSplit);
+        trackPreview->setToolTip(s.row().name+"  /  "+name+"  ·  "+range+
+            (canSplit?"\nPreview the tracks that will share this hold.":"\nChoose an unlocked drawing with multiple artwork layers."));
+    }
     if (masks && masks->isVisible()) masks->sync(selection);
     const bool valid = !selection.roots.isEmpty();
     const auto state = !valid ? Stack{} : children ? s.drawing()->artwork.at(selection.roots.first()).stack :
                                                    s.project.doc.layers.at(selection.roots.first()).stack;
     for (auto it = buttons.cbegin(); it != buttons.cend(); ++it) it.value()->setEnabled(selection.can(it.key()));
     for (auto it = actions.cbegin(); it != actions.cend(); ++it) it.value()->setEnabled(selection.can(it.key()));
+    if (list->marking) {
+        for (auto action:{Edit::Up,Edit::Down}) buttons[action]->setEnabled(false);
+        for (auto action:{Edit::IntoAbove,Edit::IntoBelow,Edit::Out}) actions[action]->setEnabled(false);
+    }
     actions[Edit::Clip]->setChecked(state.clipped);
     actions[Edit::Collapse]->setText(state.collapsed ? "Expand group" : "Collapse group");
     actions[Edit::Paste]->setText(state.group && !state.collapsed ? "Paste into group" : "Paste above");
@@ -1331,13 +1805,17 @@ void Layers::updateActions() {
     blend->setEnabled(selection.can(Edit::Normal));
     blend->setToolTip(state.group ? "Normal isolates the group. Pass through lets children blend with layers below."
                                   : "Point to a mode to preview it. Click to apply or press Escape to cancel.");
-    opacity->setEnabled(selection.can(Edit::Opacity));
-    value->setEnabled(selection.can(Edit::Opacity));
     displayOpacity(selection.roots);
 }
 
-void Layers::bake(bool artwork,bool mergeDown) {
-    QProgressDialog progress(mergeDown ? "Merging layers…" : "Rasterizing…","Cancel",0,100,window());
+void Layers::rasterizeEffects() {
+    if (!canChange()) return;
+    if (prepare) prepare();
+    bake(s.artworkScope,Bake::Effects);
+}
+
+void Layers::bake(bool artwork,Bake operation,QVector<int> roots) {
+    QProgressDialog progress(operation==Bake::MergeDown ? "Merging layers…" : "Rasterizing…","Cancel",0,100,window());
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(350);
     progress.setAutoReset(false);
@@ -1346,7 +1824,7 @@ void Layers::bake(bool artwork,bool mergeDown) {
     const auto scene=s.project.doc.activeScene;
     QElapsedTimer updates;
     updates.start();
-    const auto error=layerops::bake(s,artwork,mergeDown,[&](int done,int total) {
+    const auto updateProgress=[&](int done,int total) {
         if (done==0 || updates.elapsed()>=40) {
             progress.setMaximum(total);
             progress.setValue(done);
@@ -1354,7 +1832,16 @@ void Layers::bake(bool artwork,bool mergeDown) {
         }
         return !progress.wasCanceled() && s.version==version && s.target.row==target.row &&
                s.target.art==target.art && s.target.frame==target.frame && s.project.doc.activeScene==scene;
-    });
+    };
+    if (operation==Bake::Visible) {
+        const auto &rows=s.project.doc.layers;
+        for (int i=0;i<rows.size();++i)
+            if (!rows[i].stack.depth && rows[i].visible && !stackGuide(rows[i]) && !rows[i].referenceOnly)
+                roots.append(i);
+    }
+    const auto error=operation==Bake::Copy || operation==Bake::Visible ?
+        layerops::rasterizeCopy(s,roots,updateProgress) : operation==Bake::Effects ? layerops::rasterizeEffects(s,updateProgress,artwork)
+        : layerops::bake(s,artwork,operation==Bake::MergeDown,updateProgress);
     progress.hide();
     if (error.isEmpty()) {
         clearSelection();
@@ -1377,19 +1864,80 @@ void Layers::layerCommands(QMenu *menu,int timelineRow,bool groupsOnly) {
         a->setObjectName(prefix+id);
         return a;
     };
+    auto *draw=make("NewPaths","Add vector paths",Glyph::Path);
+    auto *text=make("NewText","Add text",Glyph::Text);
+    auto *place=menu->addMenu(workspaceIcon(Glyph::Symbols),"Place symbol");
+    place->setObjectName(prefix+"PlaceSymbol");
+    auto *edit=make("EditGraphic","Edit artwork",Glyph::Edit);
+    connect(draw,&QAction::triggered,this,[this]{if (children && newArtworkPaths) newArtworkPaths();});
+    connect(text,&QAction::triggered,this,[this]{if (children && newArtworkText) newArtworkText();});
     auto *symbol=make("EditSymbol","Edit symbol",Glyph::Symbols);
+    auto *puppet=make("AnimateArtwork","Animate with Puppet Warp",Glyph::Pin);
     auto *transform=make("TransformGroup","Transform group",Glyph::Transform);
+    auto *impact=new QWidgetAction(menu);
+    auto *details=new QLabel;
+    details->setObjectName(prefix+"RasterImpact");
+    details->setWordWrap(true);
+    details->setTextFormat(Qt::PlainText);
+    details->setFixedWidth(268);
+    details->setStyleSheet(ui::style("background:@well;color:@muted;padding:6px;font-size:11px;"));
+    impact->setDefaultWidget(details);
+    menu->addAction(impact);
+    auto *copy=make("RasterCopy","Make raster copy",Glyph::Drawing);
     auto *merge=make("MergeDown","Merge down",Glyph::Down);
+    auto *effects=make("RasterizeEffects","Rasterize effects",Glyph::Effects);
     auto *raster=make("Rasterize","Rasterize",Glyph::Drawing);
+    auto *visible=make("MergeVisible","Merge all visible to new layer",Glyph::Down);
+    connect(menu,&QMenu::hovered,this,[=](QAction *action) {
+        if (action==merge || action==effects || action==raster || action==copy || action==visible)
+            details->setText(action->toolTip());
+    });
     menu->setToolTipsVisible(true);
     connect(menu,&QMenu::aboutToShow,this,[=,this] {
         const bool artwork=timelineRow<0 && children;
         const auto selection=timelineRow<0 ? batch() : timelineBatch({timelineRow});
-        for (auto *a:{symbol,transform,merge,raster}) {
+        const bool mixed=artwork && !groupsOnly;
+        draw->setVisible(mixed && bool(newArtworkPaths));
+        text->setVisible(mixed && bool(newArtworkText));
+        place->menuAction()->setVisible(mixed && bool(placeArtworkSymbol));
+        place->clear();
+        if (mixed && placeArtworkSymbol) {
+            for (const auto &clip:s.project.doc.symbols) {
+                if (clip.video) continue;
+                auto *entry=place->addAction(clip.scene.sceneName);
+                entry->setData(clip.id);
+                connect(entry,&QAction::triggered,this,[this,id=clip.id]{if (children) placeArtworkSymbol(id);});
+            }
+            place->setEnabled(!place->isEmpty());
+        }
+        for (auto *a:{edit,symbol,puppet,transform,merge,effects,raster}) {
             a->setVisible(false);
             a->disconnect(this);
         }
-        divider->setVisible(false);
+        const bool canCopy=!artwork && !groupsOnly;
+        impact->setVisible(canCopy);
+        details->setText("Raster copies keep the original layers hidden and editable. Sound stays linked.");
+        QString copyWarning;
+        if (canCopy) for (int i:selection.roots) {
+            const auto &source=s.project.doc.layers.at(i);
+            if (source.stack.depth || stackGuide(source) || source.locked || !source.visible || source.referenceOnly)
+                copyWarning="Select visible, unlocked top-level artwork or groups to make a copy.";
+        }
+        for (auto *action:{copy,visible}) {
+            action->disconnect(this);
+            action->setVisible(canCopy);
+            action->setToolTip(action==visible ? "Render visible layers to pixels and keep the sources hidden. Sound stays linked." :
+                !copyWarning.isEmpty()?copyWarning:QString("Render %1 selected layers to pixels. Originals stay editable and hidden. Sound stays linked.").arg(selection.roots.size()));
+            action->setEnabled(action==visible || (!selection.roots.isEmpty() && copyWarning.isEmpty()));
+            const auto version=s.version;
+            const auto roots=selection.roots;
+            connect(action,&QAction::triggered,this,[=,this]{
+                if (s.version!=version || !canChange()) return;
+                if (prepare) prepare();
+                bake(false,action==visible?Bake::Visible:Bake::Copy,action==visible?QVector<int>{}:roots);
+            });
+        }
+        divider->setVisible(canCopy);
         if (selection.roots.size()!=1) return;
         const int index=selection.roots.first();
         auto at=s.target;
@@ -1407,38 +1955,67 @@ void Layers::layerCommands(QMenu *menu,int timelineRow,bool groupsOnly) {
             a->setEnabled(warning.isEmpty());
             a->setToolTip(warning.isEmpty() ? help : warning);
             connect(a,&QAction::triggered,this,[=,this] {
-                if (prepare) prepare();
                 if (version!=s.version || scene!=s.project.doc.activeScene ||
                     at.row>=s.project.doc.layers.size() || s.project.doc.layers.at(at.row).id!=id ||
-                    s.target.frame!=at.frame) return;
+                    s.target.frame!=at.frame || !canChange()) return;
+                if (prepare) prepare();
                 s.select(at);
-                if (a==symbol) { if (editSymbol) editSymbol(); }
+                if (a==edit) { if (editArtwork) editArtwork(); }
+                else if (a==symbol) { if (editSymbol) editSymbol(); }
+                else if (a==puppet) { if (animateArtwork) animateArtwork(); }
                 else if (a==transform) { if (transformGroup) transformGroup(); }
-                else bake(artwork,a==merge);
+                else bake(artwork,a==merge ? Bake::MergeDown : a==effects ? Bake::Effects : Bake::Rasterize);
             });
         };
-        if (!artwork && !row.instance.source.isEmpty() && editSymbol)
+        if (artwork && s.drawing()->artwork.at(index).graphic() && editArtwork)
+            enable(edit,{},"Edit text or paths directly on the canvas.");
+        if (!(artwork?s.drawing()->artwork.at(index).instance:row.instance).source.isEmpty() && editSymbol)
             enable(symbol,{},"Edit the shared source on the canvas. Changes affect all its instances.");
         if (folder && transformGroup)
             enable(transform,canTransformGroup(s,artwork,index) ? "" : "Choose a visible, unlocked group with artwork on an original frame.",
                    artwork ? "Transform every layer in this artwork group." : "Transform the group across all frames and keep its layers.");
         const Session probe{s.project,at,{},{},{},{}};
-        if (!groupsOnly)
-            enable(merge,layerops::bakeWarning(probe,artwork,true),artwork ?
-                "Combine with the artwork layer below in this drawing." : "Combine both layers as raster drawings across the timeline.");
+        if (artwork && !folder && animateArtwork && probe.artwork()) {
+            const auto &art=*probe.artwork();
+            puppet->setText(art.puppet ? "Edit Puppet Warp pins" : "Animate with Puppet Warp");
+            enable(puppet,art.pixels.tiles.isEmpty() ? "Paint this artwork layer first." : probe.blocked(),
+                   "Animate this artwork independently on the current drawing.");
+        }
+        const auto source=artwork?probe.artwork()->name:row.name;
+        if (!groupsOnly) {
+            const auto warning=layerops::bakeWarning(probe,artwork,true);
+            const auto dest=warning.isEmpty() ? (artwork ?
+                probe.drawing()->artwork.at(stackEnd(probe.drawing()->artwork,index)).name :
+                probe.project.doc.layers.at(stackEnd(probe.project.doc.layers,index)).name) : QString{};
+            enable(merge,warning,QString("%1 + %2 → %2. Combine both stacks into pixels %3.")
+                .arg(source,dest,artwork?"in this drawing":"across the timeline. Sound stays linked"));
+        }
+        if (artwork && !folder && probe.artwork() && !probe.artwork()->effects.isEmpty())
+            enable(effects,layerops::rasterizeEffectsWarning(probe,true),
+                "Render this artwork’s pixel effects only. Animated effects split its hold. Other artwork stays editable.");
+        if (!artwork && !folder && (!row.special() || row.graphic()) && !row.effects.isEmpty())
+            enable(effects,layerops::rasterizeEffectsWarning(probe),
+                "Flatten artwork and static effects on each drawing. Keep layer motion, opacity and timing.");
         raster->setText(folder ? "Rasterize group" : "Rasterize");
+        if (artwork && !folder && probe.artwork() && probe.artwork()->special())
+            enable(raster,layerops::bakeWarning(probe,true,false),
+                "Convert this artwork to pixels. Animated content splits its hold. Other artwork stays editable.");
         if (folder || !artwork)
             enable(raster,layerops::bakeWarning(probe,artwork,false),artwork ?
                 "Replace this group with one pixel layer in the current drawing." :
                 "Replace with editable pixel drawings across the timeline.");
+        impact->setVisible(canCopy || merge->isVisible() || raster->isVisible() || effects->isVisible());
+        const auto *focus=effects->isVisible()?effects:merge->isEnabled() && merge->isVisible()?merge:raster;
+        details->setText(source+"  ·  "+focus->text()+"\n"+focus->toolTip());
     });
 }
 
 void Layers::contextMenu(QPoint pos) {
+    if (list->marking) return;
     auto *item=list->itemAt(pos);
     if (!item) return;
     if (!item->isSelected()) list->setCurrentItem(item,0,QItemSelectionModel::ClearAndSelect|QItemSelectionModel::Rows);
-    choose(item,0);
+    if (!choose(item,0)) return;
     updateActions();
     auto *menu=new QMenu(this);
     menu->setObjectName("layerContextMenu");
@@ -1473,7 +2050,7 @@ void Layers::showTimelineMenu(int row,QPoint globalPosition) {
     auto add=[&](QString id,QString text,Glyph glyph,Edit action) {
         auto *a=menu->addAction(workspaceIcon(glyph),text,this,[this,row,action,version=s.version,id=layer.id]{
             const auto &rows=s.project.doc.layers;
-            if (version!=s.version || row>=rows.size() || rows.at(row).id!=id) return;
+            if (version!=s.version || row>=rows.size() || rows.at(row).id!=id || !canChange()) return;
             if (row!=s.target.row) s.select({row,s.target.frame,0});
             if (action==Edit::Rename && renameTimeline) renameTimeline(row);
             else edit(action,row);
@@ -1506,6 +2083,7 @@ void Layers::showTimelineMenu(int row,QPoint globalPosition) {
 void Layers::edit(Edit action,int timelineRow) {
     if (action==Edit::Rename) {renameCurrent();return;}
     const int level = opacity->value();
+    if (action!=Edit::Copy && !canChange()) return;
     if ((timelineRow>=0 || (action != Edit::Show && action != Edit::Lock)) && prepare) prepare();
     applyEdit(action,timelineRow,level);
 }
@@ -1525,6 +2103,7 @@ void Layers::applyEdit(Edit action,int timelineRow,int level) {
     if (action == Edit::Copy) {
         rowClipboard.clear();
         artClipboard.clear();
+        clipboardSymbols.clear();
         clipboardSize = s.project.doc.size;
         if (artwork) artClipboard = selection.collect(s.drawing()->artwork);
         else {
@@ -1544,6 +2123,17 @@ void Layers::applyEdit(Edit action,int timelineRow,int level) {
                 }
             }
         }
+        // The clipboard can cross projects. Collect nested links once so
+        // refreshing action state never scans thousands of copied drawings.
+        const auto remember=[this](const Instance &instance) {
+            if (!instance.source.isEmpty()) clipboardSymbols.insert(instance.source);
+        };
+        for (const auto &art:std::as_const(artClipboard)) remember(art.instance);
+        for (const auto &row:std::as_const(rowClipboard)) {
+            remember(row.instance);
+            for (const auto &drawing:row.drawings)
+                for (const auto &art:drawing.artwork) remember(art.instance);
+        }
         if (timelineRow<0) updateActions();
         return;
     }
@@ -1556,8 +2146,9 @@ void Layers::applyEdit(Edit action,int timelineRow,int level) {
         else sync();
         return;
     }
-    if (!artwork && action == Edit::Ungroup &&
-        !s.project.doc.layers.at(selection.roots.first()).motion.empty() &&
+    if (action == Edit::Ungroup &&
+        !(artwork ? s.drawing()->artwork.at(selection.roots.first()).motion :
+                    s.project.doc.layers.at(selection.roots.first()).motion).empty() &&
         QMessageBox::question(this,"Ungroup animated layers",
             "Ungrouping removes this group’s transform and keyframes. Each child keeps its own motion. Continue?",
             QMessageBox::Yes | QMessageBox::Cancel,QMessageBox::Cancel) != QMessageBox::Yes) return;
@@ -1571,6 +2162,21 @@ void Layers::applyEdit(Edit action,int timelineRow,int level) {
         const bool locked = !items.at(index).locked;
         const bool clip = !std::all_of(roots.cbegin(), roots.cend(),
                                       [&](int i){ return items.at(i).stack.clipped; });
+        if (action==Edit::Clip && !clip) {
+            // A clipping chain is contiguous. Leaving a detached layer
+            // midway through it would make it the new base for every layer
+            // above. Lift the complete selected subtrees above the chain.
+            const int first=roots.first();
+            int top=first;
+            for (int i=previousPaint(items,first);i>=0 && items.at(i).stack.clipped;i=previousPaint(items,i)) top=i;
+            if (top!=first) {
+                const int end=stackEnd(items,roots.last());
+                for (int i:roots) {items[i].stack.clipped=false;moved.append(top+i-first);}
+                std::rotate(items.begin()+top,items.begin()+first,items.begin()+end);
+                index+=top-first;
+                return true;
+            }
+        }
         switch (action) {
         case Edit::Duplicate: case Edit::Paste: case Edit::Remove: case Edit::Up: case Edit::Down:
         case Edit::Group: case Edit::Ungroup: case Edit::IntoAbove: case Edit::IntoBelow: case Edit::Out:
@@ -1589,8 +2195,7 @@ void Layers::applyEdit(Edit action,int timelineRow,int level) {
             case Edit::Lock: item.locked = locked; modified = true; break;
             case Edit::Show: item.visible = visible; modified = true; break;
             case Edit::Opacity:
-                modified |= item.opacity!=level/100.;
-                item.opacity=level/100.;
+                modified |= writeOpacity(item,target.frame,level);
                 break;
             case Edit::Collapse: item.stack.collapsed = !before.collapsed; break;
             case Edit::Clip: item.stack.clipped = clip; break;

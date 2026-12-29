@@ -1,3 +1,4 @@
+#include "pen_text.h"
 #include "brush_exchange.h"
 #include "abr.h"
 #include "ui_theme.h"
@@ -5,8 +6,9 @@
 
 namespace cel {
 std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int room,
-    const std::function<QPixmap(const Preset &)> &preview,QString &error,bool review) {
+    const std::function<QPixmap(const Preset &)> &preview,QString &error,bool review,QStringList *conversionNotes) {
     error.clear();
+    if (conversionNotes) conversionNotes->clear();
     if (room<1) {error="Remove a custom brush to make room for this pack.";return {};}
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size()>MaxPackBytes) {
@@ -18,13 +20,16 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
     }
     const bool abr=QFileInfo(path).suffix().compare("abr",Qt::CaseInsensitive)==0;
     BrushPack pack;
-    QStringList warnings;
+    QStringList warnings,losses;
     if (abr) {
         const auto result=readAbr(bytes,error);
         if (!result) return {};
         pack.name=QFileInfo(path).completeBaseName().trimmed().left(80);
         warnings=result->warnings;
-        for (const auto &b:result->presets) pack.presets.append({b.brush,b.width,100});
+        for (const auto &b:result->presets) {
+            pack.presets.append({b.brush,b.width,b.strength});
+            losses.append(b.warnings.join(" · "));
+        }
     } else {
         auto result=decodePack(bytes,error);
         if (!result) return {};
@@ -51,6 +56,7 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
     auto *top=new QHBoxLayout;
     top->addWidget(new QLabel("New folder"));
     auto *folder=new QLineEdit;
+    penText(folder);
     folder->setObjectName("brushImportFolder");
     folder->setAccessibleName("New folder");
     folder->setMaxLength(80);
@@ -64,9 +70,26 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
         note->setWordWrap(true);
         note->setStyleSheet(ui::style("color:@playhead;background:@bg;padding:10px;border-radius:6px;"));
         note->setText(warnings.join("\n"));
-        layout->addWidget(note);
+        if (warnings.size()>4) {
+            auto *scroll=new QScrollArea;
+            scroll->setFrameShape(QFrame::NoFrame);
+            scroll->setWidgetResizable(true);
+            scroll->setWidget(note);
+            scroll->setMinimumHeight(94);
+            scroll->setMaximumHeight(154);
+            note->setMinimumWidth(240);
+            layout->addWidget(scroll);
+        } else layout->addWidget(note);
     }
     auto *choices=new QListWidget;
+    if (std::any_of(losses.cbegin(),losses.cend(),[](const QString &s){return !s.isEmpty();})) {
+        auto *only=new QCheckBox("Show conversion warnings only");
+        only->setObjectName("brushPackWarnings");
+        layout->addWidget(only);
+        QObject::connect(only,&QCheckBox::toggled,&dialog,[&](bool on){
+            for (int i=0;i<choices->count();++i) choices->item(i)->setHidden(on && losses.at(i).isEmpty());
+        });
+    }
     choices->setObjectName("brushChoices");
     choices->setAccessibleName("Brush tips to import");
     choices->setIconSize({150,30});
@@ -77,7 +100,15 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
         const auto &p=pack.presets.at(i);
         auto *item=new QListWidgetItem(QIcon(preview(p)),p.brush.name,choices);
         item->setCheckState(i<room ? Qt::Checked : Qt::Unchecked);
-        item->setToolTip(p.brush.name+"   ·   "+QString::number(qRound(p.width))+" px");
+        QStringList details{p.brush.name,QString::number(qRound(p.width))+" px"};
+        if (p.brush.dual.enabled) details<<"Dual Brush";
+        if (!p.brush.grain.isNull()) details<<"Texture";
+        if (p.brush.dynamics!=StampDynamics{}) details<<"Dynamics";
+        if (!losses.value(i).isEmpty()) {
+            item->setText("⚠  "+p.brush.name);
+            details<<losses.at(i);
+        }
+        item->setToolTip(details.join("   ·   "));
     }
     auto *bar=new QHBoxLayout;
     layout->addLayout(bar);
@@ -101,7 +132,7 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
     };
     auto select=[&](Qt::CheckState state){
         QSignalBlocker block(choices);
-        for (int i=0;i<choices->count();++i) choices->item(i)->setCheckState(state);
+        for (int i=0;i<choices->count();++i) if (!choices->item(i)->isHidden()) choices->item(i)->setCheckState(state);
         update();
     };
     QObject::connect(choices,&QListWidget::itemChanged,&dialog,update);
@@ -114,8 +145,11 @@ std::optional<BrushPack> importBrushPack(QWidget *parent,const QString &path,int
     dialog.resize(QSize(620,550).boundedTo(dialog.screen()->availableGeometry().size()-QSize(48,72)));
     if (dialog.exec()!=QDialog::Accepted) return {};
     BrushPack selected{folder->text().trimmed(),{}};
-    for (int i=0;i<choices->count();++i)
-        if (choices->item(i)->checkState()==Qt::Checked) selected.presets.append(pack.presets.at(i));
+    for (int i=0;i<choices->count();++i) {
+        if (choices->item(i)->checkState()!=Qt::Checked) continue;
+        selected.presets.append(pack.presets.at(i));
+        if (conversionNotes) conversionNotes->append(losses.value(i));
+    }
     return selected;
 }
 

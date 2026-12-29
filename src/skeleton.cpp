@@ -17,7 +17,7 @@ bool validPoints(const PointTrack &track) {
     if (track.isEmpty()) return true;
     if (track.firstKey()<0 || track.lastKey()>=MaxFrames) return false;
     for (const auto &key : track)
-        if (!validPoint(key.value) || key.ease<Ease::Linear || key.ease>=Ease::Custom) return false;
+        if (!validPoint(key.value) || key.ease<Ease::Linear || key.ease>=Ease::Count || !key.curve.valid()) return false;
     return true;
 }
 
@@ -168,12 +168,60 @@ Solution longChain(const QVector<Link> &links,QPointF goal,double parent,bool fl
     return best;
 }
 
+// Collapse each set of coupled IK joints into one node. An explicit pin
+// always owns its tip. Branches then claim the remaining shared joints in
+// priority order. Later branches solve from the resulting moving pivot.
+struct IKPlan {
+    QVector<int> counts;
+    QHash<int,int> owner;
+    QHash<int,QVector<int>> dependencies;
+    bool valid=true;
+    explicit IKPlan(const Skeleton &s) {
+        QSet<int> tips;
+        for (const auto &ik:s.chains) {
+            if (tips.contains(ik.tip)) {valid=false;return;}
+            tips.insert(ik.tip);
+        }
+        for (const auto &ik:s.chains) {
+            const auto path=chainIds(s,ik);
+            if (path.isEmpty()) {valid=false;return;}
+            int n=0;
+            for (auto i=path.crbegin();i!=path.crend();++i) {
+                if ((*i!=ik.tip && tips.contains(*i)) || owner.contains(*i)) break;
+                owner.insert(*i,ik.tip);
+                ++n;
+            }
+            counts.append(n);
+        }
+        for (const auto &bone:s.bones) {
+            const int node=joint(bone.id),parent=joint(bone.parent);
+            if (parent && parent!=node) dependencies[node].append(parent);
+        }
+        for (const auto &ik:s.chains) if (ik.targetBone) {
+            if (boneIndex(s,ik.targetBone)<0) {valid=false;return;}
+            dependencies[ik.tip].append(joint(ik.targetBone));
+        }
+        QSet<int> pending,done;
+        auto visit=[&](const auto &self,int node)->bool {
+            if (done.contains(node)) return true;
+            if (pending.contains(node)) return false;
+            pending.insert(node);
+            for (int d:dependencies.value(node)) if (!self(self,d)) return false;
+            pending.remove(node);
+            done.insert(node);
+            return true;
+        };
+        for (const auto &ik:s.chains) if (!visit(visit,ik.tip)) {valid=false;return;}
+    }
+    int joint(int id) const {return owner.value(id,id);}
+};
+
 class Solver {
     const Skeleton &s;
     const int frame;
     Pose pose;
     QHash<int,int> indices;
-    QVector<int> owner;
+    QVector<int> owner,counts;
     QVector<double> rotation;
     QVector<QPointF> offset;
     int parent(int i) const {return indices.value(s.bones[i].parent,-1);}
@@ -196,14 +244,21 @@ class Solver {
         matrix.translate(-bone.head.x(),-bone.head.y());
         pose[i]={bone.id,head,matrix.map(bone.tail),matrix};
     }
-    void inverse(const IK &ik) {
-        auto group=chainIds(s,ik);
+    void inverse(int chain) {
+        const auto &ik=s.chains[chain];
+        auto group=chainIds(s,ik).last(counts[chain]);
         for (int &index : group) index=indices.value(index);
         const int root=group.first(), up=parent(root);
         if (up>=0) evaluate(up);
         const double inherited=up<0 ? 0 : rotation[up];
         const auto origin=pivot(root);
-        const auto goal=(ik.keys.isEmpty() ? ik.target : pointAt(ik.keys,frame))-origin;
+        auto target=ik.keys.isEmpty()?ik.target:pointAt(ik.keys,frame);
+        if (ik.targetBone) {
+            const int driver=indices.value(ik.targetBone);
+            evaluate(driver);
+            target=pose[driver].tail;
+        }
+        const auto goal=target-origin;
         const double distance=length(goal);
         QVector<Link> links;
         double total=0,side=0;
@@ -222,7 +277,7 @@ class Solver {
             links.append({&bone,rest,span});
         }
         const double stretch=std::clamp(distance/total,1.,ik.stretch);
-        for (auto &link : links) link.span*=stretch;
+        for (auto &link : links) link.span*=std::min(stretch,link.bone->maxStretch);
         if (!side) side=1.;
         if (ik.flip) side=-side;
         QVector<double> directions;
@@ -236,12 +291,12 @@ class Solver {
         }
         for (int j=0;j<group.size();++j) {
             const double turn=angleDiff(directions[j],links[j].rest);
-            place(group[j],pivot(group[j]),std::abs(turn)<eps ? 0 : turn,stretch,links[j].rest);
+            place(group[j],pivot(group[j]),std::abs(turn)<eps ? 0 : turn,std::min(stretch,links[j].bone->maxStretch),links[j].rest);
         }
     }
     void evaluate(int i) {
         if (pose[i].id) return;
-        if (owner[i]>=0) return inverse(s.chains[owner[i]]);
+        if (owner[i]>=0) return inverse(owner[i]);
         const auto &b=s.bones[i];
         const int up=parent(i);
         if (up>=0) evaluate(up);
@@ -256,8 +311,12 @@ public:
             indices.insert(s.bones[i].id,i);
             offset.append(pointAt(s.bones[i].translation,frame));
         }
-        for (int i=0;i<s.chains.size();++i)
-            for (int id : chainIds(s,s.chains[i])) owner[indices.value(id)]=i;
+        if (!s.chains.isEmpty()) {
+            const IKPlan plan(s);
+            counts=plan.counts;
+            for (int i=0;i<s.chains.size();++i)
+                for (int id:chainIds(s,s.chains[i]).last(counts[i])) owner[indices.value(id)]=i;
+        }
     }
     Pose run() {
         for (int i=0;i<pose.size();++i) evaluate(i);
@@ -277,6 +336,9 @@ QVector<int> chainIds(const Skeleton &s,const IK &ik) {
     for (int i=ik.count-1;i>=0;--i) {
         const int index=boneIndex(s,current);
         if (index<0 || current<=0 || ids.contains(current)) return {};
+        // Excluding a joint ends the chain. Its own FK pose is evaluated
+        // normally and provides the parent frame for the rest of the limb.
+        if (s.bones[index].ignoreIK) return ids.mid(i+1);
         ids[i]=current;
         current=s.bones[index].parent;
     }
@@ -348,7 +410,7 @@ bool validSkeleton(const Skeleton &s) {
     qsizetype count=0;
     QHash<int,int> parents;
     for (const auto &b : s.bones) {
-        if (b.id<=0 || parents.contains(b.id) || b.parent<0 || b.name.trimmed().isEmpty() ||
+        if (!(b.maxStretch>=1 && b.maxStretch<=MaxIKStretch) || b.id<=0 || parents.contains(b.id) || b.parent<0 || b.name.trimmed().isEmpty() ||
             b.name.size()>256 || !validPoint(b.head) || !validPoint(b.tail) || length(b.tail-b.head)<.001 ||
             !(b.radius>=.001 && b.radius<=HandleLimit && b.strength>=0 && b.strength<=1 &&
               b.minAngle>=-36000 && b.maxAngle<=36000 && b.minAngle<=b.maxAngle)) return false;
@@ -366,19 +428,53 @@ bool validSkeleton(const Skeleton &s) {
         for (int id=b.parent;id;id=parents.value(id,-1))
             if (id<0 || ++depth>=s.bones.size()) return false;
     }
-    QSet<int> driven;
     for (const auto &ik : s.chains) {
         count+=ik.keys.size();
         if (count>MaxPointKeys || !validPoint(ik.target) || !validPoints(ik.keys) ||
             !(ik.stretch>=1 && ik.stretch<=MaxIKStretch)) return false;
-        const auto ids=chainIds(s,ik);
-        if (ids.isEmpty()) return false;
-        for (int id : ids) {
-            if (driven.contains(id)) return false;
-            driven.insert(id);
+    }
+    return s.chains.isEmpty() || IKPlan(s).valid;
+}
+
+bool usesSharedIK(const Skeleton &s) {
+    QSet<int> joints;
+    for (const auto &ik:s.chains) for (int id:chainIds(s,ik)) {
+        if (joints.contains(id)) return true;
+        joints.insert(id);
+    }
+    for (const auto &ik:s.chains) {
+        int id=ik.targetBone;
+        for (int n=0;id && n<s.bones.size();++n) {
+            if (joints.contains(id)) return true;
+            const int index=boneIndex(s,id);
+            if (index<0) break;
+            id=s.bones[index].parent;
         }
     }
-    return true;
+    return false;
+}
+
+QSet<int> availableIKDrivers(const Skeleton &s,int chain) {
+    QSet<int> result;
+    if (chain<0 || chain>=s.chains.size()) return result;
+    const IKPlan plan(s);
+    if (!plan.valid) return result;
+    QSet<int> blocked{s.chains[chain].tip};
+    // A goal driven by this chain, even via other goals, would feed back.
+    bool changed;
+    do {
+        changed=false;
+        for (auto it=plan.dependencies.cbegin();it!=plan.dependencies.cend();++it) {
+            if (blocked.contains(it.key())) continue;
+            for (int dependency:*it) if (blocked.contains(dependency)) {
+                blocked.insert(it.key());
+                changed=true;
+                break;
+            }
+        }
+    } while (changed);
+    for (const auto &bone:s.bones) if (!blocked.contains(plan.joint(bone.id))) result.insert(bone.id);
+    return result;
 }
 QVector<int> skeletonFrames(const Skeleton &s) {
     QSet<int> frames;
@@ -403,17 +499,18 @@ bool readPoint(const QJsonValue &value,QPointF &p) {
 QJsonArray positions(const PointTrack &track) {
     QJsonArray keys;
     for (auto it=track.cbegin();it!=track.cend();++it)
-        keys.append(QJsonArray{it.key(),it->value.x(),it->value.y(),int(it->ease)});
+        keys.append(pointTuple(it.key(),*it));
     return keys;
 }
 bool readPositions(const QJsonValue &value,PointTrack &track) {
     if (!value.isArray() || value.toArray().size()>MaxPointKeys) return false;
     for (const auto entry : value.toArray()) {
         const auto key=entry.toArray();
-        if (key.size()!=4 || !key[1].isDouble() || !key[2].isDouble()) return false;
+        const auto sample=readPointTuple(key);
+        if (!sample) return false;
         const int frame=key[0].toInt(-1);
         if (!track.isEmpty() && track.lastKey()>=frame) return false;
-        track.insert(frame,{{key[1].toDouble(),key[2].toDouble()},Ease(key[3].toInt(-1))});
+        track.insert(frame,*sample);
     }
     return true;
 }
@@ -423,7 +520,7 @@ QJsonArray angles(const Track &track) {
         QJsonArray key{it.key(),it->value,int(it->ease),it->step};
         if (it->ease==Ease::Custom || it->loop || it->curve!=EaseCurve{}) {
             const auto &c=it->curve;
-            key.append(QJsonArray{c.x1,c.y1,c.x2,c.y2,c.overshoot});
+            key.append(c.encode());
             key.append(it->loop);
         }
         keys.append(key);
@@ -439,10 +536,9 @@ bool readAngles(const QJsonValue &value,Track &track) {
         if (!track.keys.isEmpty() && track.keys.lastKey()>=frame) return false;
         Key key{tuple[1].toDouble(),Ease(tuple[2].toInt(-1)),tuple[3].toInt(-1)};
         if (tuple.size()==6) {
-            const auto c=tuple[4].toArray();
-            if (c.size()!=5 || !c[4].isBool()) return false;
-            for (int i=0;i<4;++i) if (!c[i].isDouble()) return false;
-            key.curve={c[0].toDouble(),c[1].toDouble(),c[2].toDouble(),c[3].toDouble(),c[4].toBool()};
+            const auto c=EaseCurve::decode(tuple[4].toArray());
+            if (!c) return false;
+            key.curve=*c;
             key.loop=tuple[5].toInt(-1);
         } else if (key.ease==Ease::Custom) return false;
         track.keys.insert(frame,key);
@@ -455,11 +551,11 @@ QJsonObject encodeSkeleton(const Skeleton &s) {
     for (const auto &b : s.bones) bones.append(QJsonObject{
         {"id",b.id},{"parent",b.parent},{"name",b.name},{"head",point(b.head)},{"tail",point(b.tail)},
         {"strength",b.strength},{"radius",b.radius},{"minAngle",b.minAngle},{"maxAngle",b.maxAngle},
-        {"independent",b.independent},{"base",b.rotation.base},{"rotation",angles(b.rotation)},
+        {"independent",b.independent},{"ignoreIK",b.ignoreIK},{"maxStretch",b.maxStretch},{"base",b.rotation.base},{"rotation",angles(b.rotation)},
         {"translation",positions(b.translation)}});
     for (const auto &ik : s.chains) chains.append(QJsonObject{
         {"tip",ik.tip},{"count",ik.count},{"target",point(ik.target)},{"flip",ik.flip},
-        {"stretch",ik.stretch},{"keys",positions(ik.keys)}});
+        {"stretch",ik.stretch},{"targetBone",ik.targetBone},{"keys",positions(ik.keys)}});
     return {{"bones",bones},{"chains",chains}};
 }
 std::optional<Skeleton> decodeSkeleton(const QJsonObject &data) {
@@ -481,6 +577,9 @@ std::optional<Skeleton> decodeSkeleton(const QJsonObject &data) {
         b.minAngle=obj["minAngle"].toDouble();
         b.maxAngle=obj["maxAngle"].toDouble();
         b.independent=obj["independent"].toBool();
+        if (obj.contains("ignoreIK") && !obj["ignoreIK"].isBool()) return {};
+        b.ignoreIK=obj["ignoreIK"].toBool();
+        if (obj.contains("maxStretch")) b.maxStretch=obj["maxStretch"].toDouble(-1);
         b.rotation.base=obj["base"].toDouble();
         result.bones.append(std::move(b));
     }
@@ -492,6 +591,7 @@ std::optional<Skeleton> decodeSkeleton(const QJsonObject &data) {
         ik.tip=obj["tip"].toInt(-1);
         ik.count=obj["count"].toInt(-1);
         ik.flip=obj["flip"].toBool();
+        if (obj.contains("targetBone")) ik.targetBone=obj["targetBone"].toInt(-1);
         ik.stretch=obj["stretch"].toDouble(-1);
         result.chains.append(std::move(ik));
     }

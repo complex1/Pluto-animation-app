@@ -110,6 +110,62 @@ void audioOnly(const QString &path) {
     CHECK(doc.audio.isEmpty() && doc.audioAssets.size()==1 && doc.length==8 && !doc.audioAssets.first().pcm.isEmpty());
 }
 
+void stereoMovie(const QTemporaryDir &dir) {
+    const auto path=dir.filePath("Pair.mov");
+    encode({"-f","lavfi","-i","color=blue:size=64x48:rate=12:d=1",
+            "-f","lavfi","-i","aevalsrc=0.5*sin(2*PI*440*t)|0.15*sin(2*PI*880*t):s=44100:d=1",
+            "-c:v","libx264","-c:a","pcm_s16le",path});
+    const auto pcm=encode({"-i",path,"-vn","-f","s16le","-"});
+    CHECK(pcm.size()==SampleRate*4);
+    auto s=scene();
+    QString error;
+    auto info=probeVideo(path,error);
+    CHECK(info && info->hasAudio && info->audioChannels==2);
+    VideoOptions o;
+    o.referenceOnly=false;
+    CHECK(importVideo(s,path,o,error));
+    auto &doc=s.project.doc;
+    const auto &clip=doc.symbols.first().scene.audio.first();
+    CHECK(clip.channels==2 && clip.count==SampleRate && clip.pcm==pcm);
+    CHECK(mixSceneRange(doc,doc.symbols,doc.fps,frameSample(4,doc.fps),SampleRate,false,2)==pcm);
+    CHECK(s.history(true));
+    o.audioOnly=true;
+    o.startMs=250;
+    o.durationMs=500;
+    CHECK(importVideo(s,path,o,error));
+    CHECK(doc.audioAssets.first().channels==2 && doc.audio.first().channels==2);
+    CHECK(doc.audio.first().pcm==pcm.mid(SampleRate,2*SampleRate) && doc.audio.first().count==SampleRate/2);
+    const auto project=dir.filePath("Pair.celproj");
+    CHECK(save(project,s.project,error));
+    const auto copy=load(project,error);
+    CHECK(copy && copy->doc.audio==doc.audio && copy->doc.audioAssets==doc.audioAssets);
+    doc.audio[0].channels=3;
+    CHECK(!doc.valid());
+    doc.audio[0].channels=2;
+    doc.audio[0].count+=1;
+    CHECK(!doc.valid());
+}
+
+void longMovie(const QTemporaryDir &dir) {
+    const auto path=dir.filePath("Long.mp4");
+    encode({"-f","lavfi","-i","color=yellow:size=16x16:rate=1:d=121",
+            "-f","lavfi","-i","sine=duration=121","-c:v","libx264","-c:a","aac",path});
+    auto s=scene();
+    QString error;
+    VideoOptions o;
+    o.fps=36;
+    if (!importVideo(s,path,o,error)) throw std::runtime_error(error.toStdString());
+    const auto &source=s.project.doc.symbols.first();
+    CHECK(source.scene.length==4356 && source.scene.audio.first().count==121*SampleRate);
+    CHECK(s.project.doc.length==4+121*20);
+    const auto project=dir.filePath("Long.celproj");
+    CHECK(save(project,s.project,error));
+    const auto copy=load(project,error);
+    CHECK(copy && copy->doc.valid() && copy->doc.symbols.first().scene.audio==source.scene.audio);
+    const auto &track=copy->doc.symbols.first().scene.layers.first().video;
+    CHECK(track && track->frames.size()==4356 && track->image(4355).pixelColor(8,8).green()>230);
+}
+
 void silentMovie(const QString &path) {
     auto s=scene();
     VideoOptions o;
@@ -170,14 +226,17 @@ void dialog(const QString &path) {
         auto *alpha=box->findChild<QSpinBox *>("videoOpacity");
         auto *fps=box->findChild<QSpinBox *>("videoFps");
         auto *mode=box->findChild<QComboBox *>("videoMode");
+        auto *summary=box->findChild<QLabel *>("videoSummary");
         if (!ref || !alpha || !fps || !mode || !ref->isChecked() || alpha->value()!=45 ||
+            !summary || !summary->text().contains("Linked") || !summary->text().contains("excluded from exports") ||
             fps->maximum()!=36 || fps->value()!=20 || mode->count()!=3) {
             box->reject();
             return;
         }
         mode->setCurrentIndex(1);
         ref->setChecked(false);
-        checked=alpha->value()==100;
+        checked=alpha->value()==100 && summary->text().contains("No sound") &&
+            summary->text().contains("96 × 64") && summary->text().contains("Picture included in exports");
         box->accept();
     });
     poll.start();
@@ -204,6 +263,22 @@ int main(int argc,char **argv) {
         const auto encoders=encode({"-encoders"});
         if (!encoders.contains(" libx264 ") || !encoders.contains(" aac ")) return 77;
         const auto flags=encode({"-h","full"});
+        if (encoders.contains(" libvpx-vp9 ") && encode({"-decoders"}).contains(" libvpx-vp9 ") &&
+            encode({"-h","encoder=libvpx-vp9"}).contains("yuva420p")) {
+            const auto webm=dir.filePath("Alpha.webm");
+            encode({"-f","lavfi","-i","color=blue@0.5:size=64x48:rate=10:d=0.3,format=yuva420p",
+                    "-c:v","libvpx-vp9","-auto-alt-ref","0","-pix_fmt","+yuva420p",webm});
+            auto s=scene();
+            QString error;
+            const auto info=probeVideo(webm,error);
+            CHECK(info && info->hasAlpha && info->codec=="VP9");
+            VideoOptions o;
+            o.preserveAlpha=true;
+            o.referenceOnly=false;
+            o.opacity=1;
+            if (!importVideo(s,webm,o,error)) throw std::runtime_error(error.toStdString());
+            CHECK(qAbs(s.project.doc.image(4).pixelColor(48,32).alpha()-128)<=4);
+        }
         const auto path=dir.filePath("VFR study (1).MP4");
         const auto silent=dir.filePath("Portrait.m4v");
         const auto movie=dir.filePath("Study.mov");
@@ -218,9 +293,27 @@ int main(int argc,char **argv) {
         encode({"-i",path,"-itsoffset","0.25","-i",path,"-map","0:v","-map","1:a","-c","copy",movie});
         invalidInputs(path,dir.filePath("Broken.mov"));
         silentMovie(silent);
+        stereoMovie(dir);
+        longMovie(dir);
         audioOnly(movie);
         dialog(movie);
         placeReference(path);
+        if (encoders.contains(" png ")) {
+            const auto alpha=dir.filePath("alpha.mov");
+            encode({"-f","lavfi","-i","color=red@0.5:size=96x64:rate=10:d=0.3,format=rgba","-c:v","png",alpha});
+            auto s=scene();
+            VideoOptions o;
+            o.fps=10;o.includeAudio=false;o.preserveAlpha=true;
+            o.opacity=1.;o.referenceOnly=false;
+            QString error;
+            CHECK(importVideo(s,alpha,o,error));
+            const auto actual=s.project.doc.image(4);
+            CHECK(qAbs(actual.pixelColor(48,32).alpha()-128)<=1);
+            const auto project=dir.filePath("Alpha.celproj");
+            CHECK(save(project,s.project,error));
+            const auto restored=load(project,error);
+            CHECK(restored && restored->doc.image(4)==actual);
+        }
         std::cout<<"Video import, VFR seeking, audio extraction, reference placement and round-trip passed\n";
         return 0;
     } catch (const std::exception &e) {

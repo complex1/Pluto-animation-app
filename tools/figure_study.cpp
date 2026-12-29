@@ -79,6 +79,9 @@ bool figureStudy(QWidget &window,Canvas &canvas,Session &s,const QString &screen
     if (s.project.doc.image(0)!=before || !window.grab().save(screenshot)) return false;
     send(QEvent::MouseButtonPress,bend);
     send(QEvent::MouseButtonRelease,bend);
+    auto *apply=canvas.findChild<QPushButton *>("arcApply");
+    if (!apply || !apply->isVisible() || !apply->isEnabled() || s.project.doc.image(0)!=before) return false;
+    apply->click();
     const auto image=s.project.doc.image(0);
     if (canvas.figureActive() || image==before || s.row().vectorArt->shapes.size()!=count+1 ||
         !canvas.history(true) || s.project.doc.image(0)!=before ||

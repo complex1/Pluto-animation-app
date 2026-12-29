@@ -9,7 +9,7 @@ QPointF pointAt(const PointTrack &track,int frame) {
     if (right==track.cend()) return track.last().value;
     if (right==track.cbegin() || right.key()==frame) return right->value;
     const auto left=std::prev(right);
-    const double amount=keyProgress(Key{0,left->ease},frame-left.key(),right.key()-left.key());
+    const double amount=keyProgress(Key{0,left->ease,1,{},{},left->curve},frame-left.key(),right.key()-left.key());
     return left->value+(right->value-left->value)*amount;
 }
 
@@ -41,7 +41,7 @@ bool validMorph(const VectorArt &art,const Morph &morph) {
         if (count>MaxPointKeys) return false;
         for (const auto &key : *it)
             if (!(std::abs(key.value.x())<=HandleLimit && std::abs(key.value.y())<=HandleLimit)
-                || key.ease<Ease::Linear || key.ease>=Ease::Custom) return false;
+                || key.ease<Ease::Linear || key.ease>=Ease::Count || !key.curve.valid()) return false;
     }
     return true;
 }
@@ -50,7 +50,7 @@ QJsonArray encodeMorph(const Morph &morph) {
     for (auto it=morph.cbegin();it!=morph.cend();++it) {
         QJsonArray keys;
         for (auto k=it->cbegin();k!=it->cend();++k)
-            keys.append(QJsonArray{k.key(),k->value.x(),k->value.y(),int(k->ease)});
+            keys.append(pointTuple(k.key(),*k));
         tracks.append(QJsonArray{it.key().first,it.key().second,keys});
     }
     return tracks;
@@ -70,10 +70,11 @@ std::optional<Morph> decodeMorph(const VectorArt &art,const QJsonArray &tracks) 
         auto &track=morph[id];
         for (const auto pair : keys) {
             const auto key=pair.toArray();
-            if (key.size()!=4 || !key[1].isDouble() || !key[2].isDouble()) return {};
+            const auto sample=readPointTuple(key);
+            if (!sample) return {};
             const int frame=key[0].toInt(-1);
             if (!track.isEmpty() && track.lastKey()>=frame) return {};
-            track.insert(frame,{{key[1].toDouble(),key[2].toDouble()},Ease(key[3].toInt(-1))});
+            track.insert(frame,*sample);
         }
     }
     if (!validMorph(art,morph)) return {};

@@ -1,8 +1,11 @@
+#include "instance_visit.h"
+#include "media_image.h"
 #include "assets.h"
 #include "ui_theme.h"
 #include "sound.h"
 #include "symbols.h"
 #include "video.h"
+#include "pen_text.h"
 #include <QtWidgets>
 #include <algorithm>
 #include <utility>
@@ -44,19 +47,38 @@ bool isAudio(const QString &extension) {
 // A still is an editable one-frame symbol. Each placement shares its pixels,
 // and a later source edit updates all instances, including nested instances.
 Result readImage(Document &doc,const QFileInfo &file,const QString &name,const QString &folder) {
-    QImageReader reader(file.absoluteFilePath());
-    reader.setAutoTransform(true);
-    const auto format=reader.format().toLower();
-    if (format!="png" && format!="jpg" && format!="jpeg")
-        return fail("Choose PNG, JPEG, MP4, M4V, MOV or a supported audio file.");
-    if (!Document::supports(reader.size(),doc.fps))
+    QString error;
+    const auto frames=mediaImage(file.absoluteFilePath(),error,true);
+    if (frames.isEmpty()) return fail(error);
+    const auto image=frames.first().image;
+    if (!Document::supports(image.size(),doc.fps))
         return fail(QString("Choose an image up to %1 px per side.").arg(MaxDimension));
-    const auto image=reader.read();
-    if (image.isNull()) return fail(reader.errorString());
     const auto id=newId();
     Symbol source{id,Document::create(false,image.size(),doc.fps,name,1),image.size(),doc.fps};
     source.scene.sceneName=name;
     source.folder=folder;
+    if (frames.size()>1) {
+        auto timeline=Document::create(false,image.size(),doc.fps,name,1);
+        auto &drawings=timeline.layers.first().drawings;
+        drawings.clear();
+        qint64 millis=0;
+        int begin=0;
+        for (const auto &item:frames) {
+            millis+=item.delayMs>0?item.delayMs:100;
+            const qint64 end=qMax(qint64(begin)+1,(millis*doc.fps+500)/1000);
+            if (end>MaxFrames) return fail("Animation exceeds the frame limit.");
+            auto drawing=timeline.blankDrawing(begin,int(end));
+            drawing.artwork.first().pixels.importImage(item.image);
+            drawings.append(std::move(drawing));
+            begin=int(end);
+        }
+        timeline.length=begin;
+        timeline.sceneName=name;
+        source.scene=std::move(timeline);
+        if (doc.symbols.size()>=MaxSymbols) return fail("The visual asset library is full.");
+        doc.symbols.append(std::move(source));
+        return {id,{}};
+    }
     source.image=true;
     auto &pixels=source.scene.layers.first().drawings.first().artwork.first().pixels;
     pixels.importImage(image);
@@ -85,7 +107,7 @@ bool mayRemove(const Document &doc,const Entry &item) {
     if (!item.uses) return true;
     if (item.kind==Sound)
         for (const auto &other : doc.audioAssets)
-            if (other.id!=item.id && other.pcm==item.pcm) return true;
+            if (other.id!=item.id && other.channels==item.channels && other.pcm==item.pcm) return true;
     return false;
 }
 } // namespace
@@ -97,7 +119,7 @@ QVector<Entry> catalog(const Document &doc) {
                        source.video ? Video : source.image && source.scene.length==1 ? Image : Animation,
                        {},symbolops::uses(doc,source.id)});
     for (const auto &asset : doc.audioAssets)
-        result.append({asset.id,asset.name,asset.folder,Sound,asset.pcm});
+        result.append({asset.id,asset.name,asset.folder,Sound,asset.pcm,0,false,asset.channels});
 
     // Existing projects may contain timeline audio without library metadata.
     // Expose the full recording once, regardless of splits, trims and mutes.
@@ -110,7 +132,7 @@ QVector<Entry> catalog(const Document &doc) {
             const auto &clip=clips[i];
             bool found=false;
             for (auto &item : result) {
-                if (item.kind==Sound && item.pcm==clip.pcm) {
+                if (item.kind==Sound && item.channels==clip.channels && item.pcm==clip.pcm) {
                     ++item.uses;
                     found=true;
                 }
@@ -118,11 +140,74 @@ QVector<Entry> catalog(const Document &doc) {
             if (!found) {
                 auto id=QString("timeline-%1-%2").arg(scene).arg(i);
                 while (findEntry(result,id)) id.prepend('_');
-                result.append({id,clip.name,{},Sound,clip.pcm,1,true});
+                result.append({id,clip.name,{},Sound,clip.pcm,1,true,clip.channels});
             }
         }
     }
     return result;
+}
+
+Result saveAssets(const Document &doc,const QStringList &ids,const QString &path) {
+    if (ids.isEmpty()) return missing();
+    if (QFileInfo::exists(path)) return fail("Choose a new asset library folder.");
+    Project bundle{Document::create(false,doc.outputSize(),doc.fps,"Shared assets",1),{},0};
+    const auto entries=catalog(doc);
+    QSet<QString> included;
+    std::function<void(const QString &)> include=[&](const QString &id){
+        if (included.contains(id)) return;
+        included.insert(id);
+        if (auto *source=doc.symbol(id))
+            for (const auto &layer:source->scene.layers)
+                visitInstances(layer,[&](const Instance &ref){include(ref.source);});
+    };
+    for (const auto &id:ids) {
+        const auto *item=findEntry(entries,id);
+        if (!item) return missing();
+        if (item->kind==Sound) bundle.doc.audioAssets.append({newId(),item->name,{},item->pcm,item->channels});
+        else include(id);
+    }
+    for (auto source:doc.symbols) if (included.contains(source.id)) {
+        source.folder.clear();
+        bundle.doc.symbols.append(std::move(source));
+    }
+    QString error;
+    if (!save(path,bundle,error)) return fail(error);
+    return {ids.first(),{}};
+}
+
+Result mergeAssets(Session &s,const QString &path,const QString &folder) {
+    QString error;
+    auto library=load(path,error);
+    if (!library) return fail(error);
+    auto doc=s.project.doc;
+    if (!knownFolder(doc,folder)) return fail("Choose an existing folder.");
+    QStringList names;
+    for (const auto &item:catalog(doc)) names.append(item.name);
+    QMap<QString,QString> mapping;
+    for (const auto &source:std::as_const(library->doc.symbols)) mapping.insert(source.id,newId());
+    QString last;
+    for (auto source:library->doc.symbols) {
+        source.id=mapping.value(source.id);
+        source.folder=folder;
+        source.scene.sceneName=available(source.scene.sceneName,names);
+        names.append(source.scene.sceneName);
+        for (auto &layer:source.scene.layers)
+            visitInstances(layer,[&](Instance &ref){ref.source=mapping.value(ref.source);});
+        last=source.id;
+        doc.symbols.append(std::move(source));
+    }
+    for (auto sound:library->doc.audioAssets) {
+        sound.id=newId();
+        sound.folder=folder;
+        sound.name=available(sound.name,names);
+        names.append(sound.name);
+        last=sound.id;
+        doc.audioAssets.append(std::move(sound));
+    }
+    if (last.isEmpty()) return fail("This project has no saved assets.");
+    if (doc.symbols.size()>MaxSymbols || doc.audioAssets.size()>MaxAudioAssets)
+        return fail("Not enough room in the library. Export a smaller selection.");
+    return commit(s,std::move(doc),last);
 }
 
 Result importFiles(Session &s,const QStringList &paths,const QString &folder,QWidget *parent) {
@@ -167,13 +252,13 @@ Result importFiles(Session &s,const QStringList &paths,const QString &folder,QWi
             if (!clip) return error(reason.isEmpty() ? QString("Import cancelled.") : reason);
             selected.clear();
             for (const auto &other : std::as_const(doc.audioAssets))
-                if (other.pcm==clip->pcm) { selected=other.id; break; }
+                if (other.channels==clip->channels && other.pcm==clip->pcm) { selected=other.id; break; }
             if (!selected.isEmpty()) continue;
             if (doc.audioAssets.size()>=MaxAudioAssets) return error(audioLimit());
             for (const auto &old : existing)
-                if (old.kind==Sound && old.pcm==clip->pcm) { clip->pcm=old.pcm; break; }
+                if (old.kind==Sound && old.channels==clip->channels && old.pcm==clip->pcm) { clip->pcm=old.pcm; break; }
             selected=newId();
-            doc.audioAssets.append({selected,name,folder,std::move(clip->pcm)});
+            doc.audioAssets.append({selected,name,folder,std::move(clip->pcm),clip->channels});
         } else {
             const auto previous=doc.symbols.size();
             auto result=readImage(doc,file,name,folder);
@@ -199,17 +284,35 @@ Result changeFolder(Session &s,QString oldName,QString newName) {
     if ((!dissolve && newName.isEmpty()) || (newName.isEmpty() && oldName.isEmpty()) || newName.size()>96)
         return fail("Use a folder name between 1 and 96 characters.");
     if (oldName==newName) return {newName,{}};
+    if (!dissolve) {
+        const int split=newName.lastIndexOf('/');
+        if (newName.startsWith('/') || newName.endsWith('/') || newName.contains("//") ||
+            (split>=0 && !knownFolder(doc,newName.left(split))) ||
+            (!oldName.isEmpty() && newName.startsWith(oldName+"/")))
+            return fail("Choose a valid parent folder outside this branch.");
+    }
     for (const auto &folder : std::as_const(doc.assetFolders))
         if (folder!=oldName && folder.compare(newName,Qt::CaseInsensitive)==0)
             return fail("That folder already exists.");
     if (oldName.isEmpty()) {
         if (doc.assetFolders.size()>=MaxAssetFolders) return fail("The project folder limit has been reached.");
-        doc.assetFolders.append(newName);
+        int at=doc.assetFolders.size();
+        if (newName.contains('/')) {
+            const auto parent=newName.left(newName.lastIndexOf('/'));
+            at=doc.assetFolders.indexOf(parent)+1;
+            while (at<doc.assetFolders.size() && doc.assetFolders.at(at).startsWith(parent+"/")) ++at;
+        }
+        doc.assetFolders.insert(at,newName);
     } else {
-        if (dissolve) doc.assetFolders.removeAll(oldName);
-        else doc.assetFolders[doc.assetFolders.indexOf(oldName)]=newName;
-        for (auto &source : doc.symbols) if (source.folder==oldName) source.folder=newName;
-        for (auto &asset : doc.audioAssets) if (asset.folder==oldName) asset.folder=newName;
+        const auto update=[&](QString &folder) {
+            if (folder==oldName) folder=newName;
+            else if (folder.startsWith(oldName+"/"))
+                folder=dissolve?QString{}:newName+folder.mid(oldName.size());
+        };
+        for (auto &folder:doc.assetFolders) update(folder);
+        doc.assetFolders.removeAll(QString{});
+        for (auto &source : doc.symbols) update(source.folder);
+        for (auto &asset : doc.audioAssets) update(asset.folder);
     }
     return commit(s,std::move(doc),newName);
 }
@@ -230,7 +333,7 @@ Result move(Session &s,const QStringList &ids,const QString &folder) {
         if (item->fromTimeline) {
             if (doc.audioAssets.size()>=MaxAudioAssets) return fail(audioLimit());
             selected=newId();
-            doc.audioAssets.append({selected,item->name,folder,item->pcm});
+            doc.audioAssets.append({selected,item->name,folder,item->pcm,item->channels});
         } else if (item->kind==Sound) {
             for (auto &asset : doc.audioAssets) if (asset.id==id) asset.folder=folder;
         } else {
@@ -255,7 +358,7 @@ Result rename(Session &s,const QString &id,QString name) {
     if (item->fromTimeline) {
         if (doc.audioAssets.size()>=MaxAudioAssets) return fail(audioLimit());
         const auto key=newId();
-        doc.audioAssets.append({key,name,item->folder,item->pcm});
+        doc.audioAssets.append({key,name,item->folder,item->pcm,item->channels});
         return commit(s,std::move(doc),key);
     }
     for (auto &asset : doc.audioAssets) if (asset.id==id) asset.name=name;
@@ -272,8 +375,8 @@ Result duplicate(Session &s,const QString &id) {
     const auto name=available(item->name+" copy",names), key=newId();
     if (item->kind==Sound) {
         if (doc.audioAssets.size()+int(item->fromTimeline)>=MaxAudioAssets) return fail(audioLimit());
-        if (item->fromTimeline) doc.audioAssets.append({newId(),item->name,item->folder,item->pcm});
-        doc.audioAssets.append({key,name,item->folder,item->pcm});
+        if (item->fromTimeline) doc.audioAssets.append({newId(),item->name,item->folder,item->pcm,item->channels});
+        doc.audioAssets.append({key,name,item->folder,item->pcm,item->channels});
     } else {
         if (doc.symbols.size()>=MaxSymbols) return fail("Remove an unused clip or image first.");
         auto copy=*doc.symbol(id);
@@ -308,7 +411,7 @@ Result place(Session &s,const QString &id) {
         return {result.id,result.error};
     }
     if (doc.audio.size()>=32) return fail("The scene already has 32 sound clips.");
-    doc.audio.append({item->name,item->pcm,frameSample(s.target.frame,doc.fps),0,int(item->pcm.size()/2)});
+    doc.audio.append({item->name,item->pcm,frameSample(s.target.frame,doc.fps),0,int(item->pcm.size()/(2*item->channels)),0,false,{},item->channels});
     return commit(s,std::move(doc),id);
 }
 } // namespace assetops
@@ -369,6 +472,7 @@ class Preview final : public QWidget {
     static constexpr int Width=272, Height=168;
     std::optional<Document> source;
     QByteArray audio;
+    int channels=1;
     QPixmap wave;
     SoundPlayer player;
     QTimer timer;
@@ -392,7 +496,7 @@ class Preview final : public QWidget {
             p.drawLine(x,0,x,Height);
             p.end();
             picture->setPixmap(pix);
-            cursor->setText(duration(t,SampleRate)+"  /  "+duration(audio.size()/2,SampleRate));
+            cursor->setText(duration(t,SampleRate)+"  /  "+duration(audio.size()/(2*channels),SampleRate));
         }
     }
     void toggle() {
@@ -403,7 +507,7 @@ class Preview final : public QWidget {
             const auto begin=frameSample(first,source->fps);
             player.playRange(*source,source->fps,begin,frameSample(source->length,source->fps)-begin,source->symbols);
         }
-        if (!audio.isEmpty()) player.play(audio.mid(first*2));
+        if (!audio.isEmpty()) player.play(audio.mid(first*2*channels),channels);
         play->setText("Pause");
         clock.start();
         timer.start(20);
@@ -467,7 +571,7 @@ public:
         if (!item) {
             picture->setText(count ? QString("%1 assets selected").arg(count) : "Drop images, movies and audio here");
             title->setText(count ? "Move to a folder" : "Project library");
-            details=count ? "Drag the selection onto a folder, or use Move." :
+            details=count ? "Use Move to pick a folder, or Exchange to export this selection." :
                             "Animations, images, movies and sound are shared between scenes.";
         } else {
             title->setText(title->fontMetrics().elidedText(item->name,Qt::ElideRight,Width-2));
@@ -481,11 +585,11 @@ public:
                 if (linkedSound) details+="   ·   Audio";
             } else {
                 audio=item->pcm;
-                length=int(audio.size()/2);
+                channels=item->channels;
+                length=int(audio.size()/(2*channels));
                 wave=waveform(audio,{Width,Height});
-                details="Audio   ·   44.1 kHz mono   ·   "+duration(length,SampleRate);
+                details=QString("Audio   ·   44.1 kHz %1   ·   ").arg(channels==2?"stereo":"mono")+duration(length,SampleRate);
             }
-            details+="\n"+(item->uses==1 ? QString("1 placement") : QString("%1 placements").arg(item->uses));
             if (item->fromTimeline) details+="   ·   From timeline";
         }
         title->setToolTip(item ? item->name : QString{});
@@ -527,10 +631,91 @@ class AssetBrowser final : public QDialog {
     QVector<Entry> entries;
     QListWidget *folders=list("Asset folders"), *assets=list("Project assets");
     QLineEdit *search=new QLineEdit;
-    QComboBox *type=new QComboBox;
+    QComboBox *type=new QComboBox,*sort=new QComboBox;
     QLabel *total=caption({}), *notice=new QLabel;
     Preview *preview=new Preview;
     QPushButton *rename, *remove, *duplicate, *move, *edit, *insert;
+    QPushButton *placeMore,*instances;
+    QPushButton *batch,*clear;
+    QPersistentModelIndex pressed;
+    QPoint origin;
+    int scrollStart=0;
+    bool scrolling=false,tablet=false;
+    bool eventFilter(QObject *watched,QEvent *event) override {
+        if (watched!=assets->viewport() || !batch->isChecked()) return QDialog::eventFilter(watched,event);
+        const auto type=event->type();
+        if (type==QEvent::WindowDeactivate || type==QEvent::Hide || type==QEvent::UngrabMouse ||
+            type==QEvent::TabletLeaveProximity || type==QEvent::TouchCancel) pressed=QPersistentModelIndex();
+        const bool pen=type==QEvent::TabletPress || type==QEvent::TabletMove || type==QEvent::TabletRelease;
+        const bool down=type==QEvent::MouseButtonPress || type==QEvent::MouseButtonDblClick || type==QEvent::TabletPress;
+        const bool up=type==QEvent::MouseButtonRelease || type==QEvent::TabletRelease;
+        if (down || up || pen || type==QEvent::MouseMove) {
+            auto *pointer=static_cast<QSinglePointEvent *>(event);
+            const auto pos=pointer->position().toPoint();
+            if (pressed.isValid() && pen!=tablet) {event->accept();return true;}
+            if (down && pointer->button()==Qt::LeftButton) {
+                tablet=pen;
+                origin=pos;
+                pressed=assets->indexAt(pos);
+                scrollStart=assets->verticalScrollBar()->value();
+                scrolling=false;
+            } else if (!down && pressed.isValid()) {
+                const auto delta=pos-origin;
+                scrolling|=QPoint::dotProduct(delta,delta)>25;
+                if (scrolling) assets->verticalScrollBar()->setValue(scrollStart-delta.y());
+                if (up) {
+                    const auto index=pressed;
+                    pressed=QPersistentModelIndex();
+                    if (!scrolling && assets->indexAt(pos)==index) {
+                        auto *entry=assets->item(index.row());
+                        entry->setSelected(!entry->isSelected());
+                    }
+                }
+            } else if (!down && !up && !pointer->buttons()) return QDialog::eventFilter(watched,event);
+            event->accept();
+            return true;
+        }
+        return QDialog::eventFilter(watched,event);
+    }
+    QListWidget *locations=list("Asset placements");
+    QVector<AssetLocation> targets;
+    void showLocations() {
+        locations->clear();
+        targets.clear();
+        const auto *entry=item();
+        if (!entry || !instances->isChecked()) return;
+        const auto &doc=s.project.doc;
+        auto scan=[&](const Scene &scene,int index,QString source,int fps){
+            auto add=[&](QString name,Selection target,int sound=-1){
+                const auto path=QString("%1 %2 · %3 · F%4")
+                    .arg(source.isEmpty()?QString("Scene %1").arg(index+1):"Symbol",scene.sceneName,name)
+                    .arg(target.frame+1);
+                auto *row=new QListWidgetItem(path,locations);
+                row->setToolTip(path+"\nOpen this placement");
+                targets.append({index,source,target,sound});
+            };
+            if (entry->kind==assetops::Sound) {
+                for (int i=0;i<scene.audio.size();++i) {
+                    const auto &clip=scene.audio.at(i);
+                    if (clip.channels==entry->channels && clip.pcm==entry->pcm)
+                        add(QString("Audio %1 · %2").arg(i+1).arg(clip.name),{0,int(((clip.start+1)*fps-1)/SampleRate),0},i);
+                }
+                return;
+            }
+            for (int i=0;i<scene.layers.size();++i) {
+                const auto &layer=scene.layers.at(i);
+                const auto name=QString("%1. %2").arg(i+1).arg(layer.name);
+                if (layer.instance.source==entry->id) add(name,{i,layer.instance.first(),0});
+                for (const auto &d:layer.drawings) for (int j=0;j<d.artwork.size();++j) {
+                    const auto &art=d.artwork.at(j);
+                    if (art.instance.source==entry->id)
+                        add(name+" / "+art.name,{i,std::clamp(art.instance.first(),d.begin,d.end-1),j});
+                }
+            }
+        };
+        for (int i=0;i<doc.sceneCount();++i) scan(doc.sceneAt(i),i,{},doc.fps);
+        for (const auto &symbol:doc.symbols) scan(symbol.scene,-1,symbol.id,symbol.fps);
+    }
     QAction *renameFolder, *removeFolder;
     QMenu *destinations=new QMenu(this);
     QHash<QString,QIcon> icons;
@@ -555,6 +740,17 @@ class AssetBrowser final : public QDialog {
     void selectionChanged() {
         const auto *entry=item();
         const int n=int(assets->selectedItems().size());
+        const bool marking=batch->isChecked();
+        clear->setEnabled(n>0);
+        total->setText(marking?QString("%1 selected").arg(n):
+            QString("ASSETS    %1 / %2").arg(assets->count()).arg(entries.size()));
+        if (marking) {
+            const QSignalBlocker guard(assets);
+            for (int i=0;i<assets->count();++i) {
+                auto *row=assets->item(i);
+                row->setCheckState(row->isSelected()?Qt::Checked:Qt::Unchecked);
+            }
+        }
         rename->setEnabled(entry);
         duplicate->setEnabled(entry);
         move->setEnabled(n>0);
@@ -562,8 +758,14 @@ class AssetBrowser final : public QDialog {
         remove->setToolTip(entry && !remove->isEnabled() ? "Remove all placements first." : QString{});
         edit->setEnabled(entry && entry->kind!=assetops::Sound);
         insert->setEnabled(entry);
+        placeMore->setEnabled(entry);
+        instances->setVisible(entry);
+        instances->setEnabled(entry && entry->uses);
+        if (entry) instances->setText(entry->uses==1?"1 placement":QString("%1 placements").arg(entry->uses));
+        if (!entry || !entry->uses) instances->setChecked(false);
+        showLocations();
         preview->showAsset(s.project.doc,entry,n);
-        status(n>1 ? "Drag the selection to a folder." :
+        status(n>1 ? "Choose Move or Exchange." :
                entry && entry->kind==assetops::Video ? "Placed videos start as references and stay out of exports."
                                                     : "Drop images, movies or audio files here.");
     }
@@ -580,6 +782,7 @@ class AssetBrowser final : public QDialog {
     }
     void filter(const QString &preferred={}) {
         const QSignalBlocker block(assets);
+        const auto marked=selected();
         const auto current=preferred.isEmpty() ? selected().value(0) : preferred;
         const auto query=search->text().trimmed();
         const auto path=folder();
@@ -588,8 +791,14 @@ class AssetBrowser final : public QDialog {
         removeFolder->setEnabled(!path.isEmpty());
         assets->clear();
         int row=0;
-        for (const auto &entry : entries) {
-            if ((!all && entry.folder!=path) || !entry.name.contains(query,Qt::CaseInsensitive) ||
+        auto listing=entries;
+        if (sort->currentIndex()) std::stable_sort(listing.begin(),listing.end(),[&](const Entry &a,const Entry &b){
+            if (sort->currentIndex()==2 && a.kind!=b.kind) return a.kind<b.kind;
+            if (sort->currentIndex()==3 && a.uses!=b.uses) return a.uses>b.uses;
+            return a.name.localeAwareCompare(b.name)<0;
+        });
+        for (const auto &entry : listing) {
+            if ((!all && entry.folder!=path && (path.isEmpty() || !entry.folder.startsWith(path+"/"))) || !entry.name.contains(query,Qt::CaseInsensitive) ||
                 (type->currentIndex() && type->currentIndex()!=entry.kind+1)) continue;
             if (entry.id==current) row=assets->count();
             auto label=typeName(entry.kind);
@@ -597,13 +806,15 @@ class AssetBrowser final : public QDialog {
             auto *item=new QListWidgetItem(thumbnail(entry),entry.name+"\n"+label,assets);
             item->setToolTip(entry.name);
             item->setData(Qt::UserRole,entry.id);
+            if (batch->isChecked()) item->setSelected(marked.contains(entry.id));
         }
-        if (assets->count()) assets->setCurrentRow(row);
-        total->setText(QString("ASSETS    %1 / %2").arg(assets->count()).arg(entries.size()));
+        if (assets->count()) assets->setCurrentRow(row,batch->isChecked()?QItemSelectionModel::NoUpdate:
+            QItemSelectionModel::ClearAndSelect);
         selectionChanged();
         if (!assets->count() && !entries.isEmpty()) status("No matches in this folder.");
     }
     void refresh(const QString &id={},int preferredFolder=-1) {
+        if (batch->isChecked()) batch->setChecked(false);
         const auto &doc=s.project.doc;
         entries=assetops::catalog(doc);
         const QSignalBlocker block(folders);
@@ -611,7 +822,8 @@ class AssetBrowser final : public QDialog {
         folders->clear();
         folders->addItems({"All assets","Unfiled"});
         for (const auto &name : doc.assetFolders) {
-            auto *entry=new QListWidgetItem(name,folders);
+            const auto label=name.contains('/') ? QString(name.count('/')*2,' ')+QStringLiteral("↳ ")+name.section('/',-1):name;
+            auto *entry=new QListWidgetItem(label,folders);
             entry->setData(Qt::UserRole,name);
             entry->setToolTip(name);
         }
@@ -640,19 +852,25 @@ class AssetBrowser final : public QDialog {
         status(s.version==version ? "Already in this project. Selected the existing asset." :
                                     "Import complete.");
     }
-    void changeFolder(bool create,bool dissolve=false) {
+    void changeFolder(bool create,bool dissolve=false,bool nested=false) {
         preview->stop();
         const auto oldName=create ? QString{} : folder();
         QString name;
         if (dissolve) {
-            if (QMessageBox::question(this,"Remove folder","Move the contents to Unfiled and remove this folder?",
+            if (QMessageBox::question(this,"Remove folder","Move all contents to Unfiled and remove this folder and its subfolders?",
                 QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
         } else {
             bool ok=false;
-            name=QInputDialog::getText(this,create ? "New folder" : "Rename folder","Folder name",
-                                       QLineEdit::Normal,oldName,&ok).trimmed();
+            QString suggested=create ? QString("New Folder") : oldName.section('/',-1);
+            const auto prefix=nested ? folder()+"/" : QString{};
+            for (int i=2;create && s.project.doc.assetFolders.contains(prefix+suggested,Qt::CaseInsensitive);++i)
+                suggested=QString("New Folder %1").arg(i);
+            name=penPrompt(this,create ? "New folder" : "Rename folder","Folder name",
+                           QLineEdit::Normal,suggested,&ok).trimmed();
             if (!ok) return;
-            if (name.isEmpty()) return status("Choose a folder name.",true);
+            if (name.isEmpty() || name.contains('/')) return status("Choose a folder name without a slash.",true);
+            if (nested) name=folder()+"/"+name;
+            else if (oldName.contains('/')) name=oldName.left(oldName.lastIndexOf('/')+1)+name;
         }
         if (!report(assetops::changeFolder(s,oldName,name))) return;
         refresh({},dissolve ? 1 : int(s.project.doc.assetFolders.indexOf(name))+2);
@@ -705,6 +923,7 @@ class AssetBrowser final : public QDialog {
     }
 public:
     QString toEdit;
+    AssetLocation location;
     AssetBrowser(QWidget *parent,Session &session) : QDialog(parent),s(session) {
         setWindowTitle("Project assets");
         setAcceptDrops(true);
@@ -716,6 +935,7 @@ public:
         body->addLayout(head);
         search->setPlaceholderText("Search assets");
         search->setAccessibleName("Search assets");
+        penText(search);
         search->setClearButtonEnabled(true);
         search->setAcceptDrops(false);
         type->addItems({"All types","Animation","Images","Audio","Video"});
@@ -723,6 +943,20 @@ public:
         type->setMinimumWidth(120);
         head->addWidget(search,1);
         head->addWidget(type);
+        sort->setAccessibleName("Asset order");
+        sort->addItems({"Original order","Name","Type","Most used"});
+        head->addWidget(sort);
+        auto *view=button(head,"Grid");
+        view->setCheckable(true);
+        connect(view,&QPushButton::toggled,this,[this,view](bool grid) {
+            view->setText(grid?"List":"Grid");
+            assets->setViewMode(grid?QListView::IconMode:QListView::ListMode);
+            assets->setMovement(QListView::Static);
+            assets->setResizeMode(QListView::Adjust);
+            assets->setGridSize(grid?QSize(140,106):QSize());
+            assets->setDragDropMode(batch->isChecked()?QAbstractItemView::NoDragDrop:QAbstractItemView::DragOnly);
+        });
+        connect(sort,&QComboBox::currentIndexChanged,this,[this]{filter();});
         auto *add=button(head,"Import files…");
         auto *content=new QHBoxLayout;
         content->setSpacing(14);
@@ -740,12 +974,37 @@ public:
         options->setAccessibleName("Folder options");
         auto *menu=new QMenu(options);
         options->setMenu(menu);
+        auto *nested=menu->addAction("New subfolder…",this,[this]{changeFolder(true,false,true);});
+        connect(menu,&QMenu::aboutToShow,this,[this,nested]{nested->setEnabled(!folder().isEmpty());});
         renameFolder=menu->addAction("Rename folder…");
         removeFolder=menu->addAction("Remove folder…");
 
         auto *middle=new QVBoxLayout;
         content->addLayout(middle,1);
-        middle->addWidget(total);
+        auto *selection=new QHBoxLayout;
+        middle->addLayout(selection);
+        selection->addWidget(total,1);
+        clear=button(selection,"Clear");
+        clear->setObjectName("assetClear");
+        clear->hide();
+        batch=button(selection,"Select");
+        batch->setObjectName("assetSelect");
+        batch->setCheckable(true);
+        connect(clear,&QPushButton::clicked,assets,&QListWidget::clearSelection);
+        connect(batch,&QPushButton::toggled,this,[this](bool on){
+            pressed=QPersistentModelIndex();
+            batch->setText(on?"Done":"Select");
+            clear->setVisible(on);
+            assets->setDragDropMode(on?QAbstractItemView::NoDragDrop:QAbstractItemView::DragOnly);
+            if (on && assets->selectedItems().size()==1) assets->clearSelection();
+            if (!on) {
+                const QSignalBlocker block(assets);
+                for (int i=0;i<assets->count();++i) assets->item(i)->setData(Qt::CheckStateRole,{});
+            }
+            selectionChanged();
+        });
+        assets->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        assets->viewport()->installEventFilter(this);
         assets->setIconSize({64,42});
         assets->setMinimumWidth(316);
         assets->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -762,22 +1021,69 @@ public:
         auto *right=new QVBoxLayout;
         right->addWidget(caption("PREVIEW"));
         right->addWidget(preview,1);
+        instances=button(right,"Placements");
+        instances->setCheckable(true);
+        instances->setObjectName("assetInstances");
+        instances->setToolTip("Show all placements. Click one to open its scene or symbol.");
+        locations->setObjectName("assetLocations");
+        locations->setFixedHeight(108);
+        locations->setFixedWidth(preview->width());
+        locations->hide();
+        right->addWidget(locations);
+        connect(instances,&QPushButton::toggled,this,[this](bool visible){
+            locations->setVisible(visible);
+            showLocations();
+        });
+        auto locate=[this](QListWidgetItem *row){
+            const int i=locations->row(row);
+            if (i<0 || i>=targets.size()) return;
+            location=targets.at(i);
+            accept();
+        };
+        connect(locations,&QListWidget::itemClicked,this,locate);
+        connect(locations,&QListWidget::itemActivated,this,locate);
         content->addLayout(right);
         auto *bottom=new QHBoxLayout;
         body->addLayout(bottom);
         auto *close=button(bottom,"Close");
+        auto *share=button(bottom,"Exchange");
+        auto *exchangeMenu=new QMenu(share);
+        share->setMenu(exchangeMenu);
+        exchangeMenu->addAction("Export selection…",this,[this]{
+            const auto ids=selected();
+            if (ids.isEmpty()) return status("Select assets to share.",true);
+            auto path=QFileDialog::getSaveFileName(this,"New asset library","Assets.celproj","Pluto project (*.celproj)");
+            if (path.isEmpty()) return;
+            if (!path.endsWith(".celproj",Qt::CaseInsensitive)) path+=".celproj";
+            const auto result=assetops::saveAssets(s.project.doc,ids,path);
+            status(result?"Library saved.":result.error,!result);
+        });
+        exchangeMenu->addAction("Import library from project…",this,[this]{
+            auto path=QFileDialog::getExistingDirectory(this,"Choose a .celproj folder");
+            if (path.isEmpty()) return;
+            auto result=assetops::mergeAssets(s,path,folder());
+            if (report(result)) refresh(result.id);
+        });
         notice->setTextFormat(Qt::PlainText);
         notice->setAccessibleName("Asset status");
         notice->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         bottom->addWidget(notice,1);
         edit=button(bottom,"Edit source");
+        placeMore=button(bottom,"Place and continue");
+        placeMore->setObjectName("assetPlaceMore");
+        connect(placeMore,&QPushButton::clicked,this,[this]{
+            const auto result=assetops::place(s,selected().value(0));
+            if (!report(result)) return;
+            refresh(result.id);
+            status(QString("Placed at frame %1. Each placement has its own Undo.").arg(s.target.frame+1));
+        });
         insert=button(bottom,QString("Place at frame %1").arg(s.target.frame+1));
         insert->setObjectName("accent");
         connect(close,&QPushButton::clicked,this,&QDialog::reject);
         connect(add,&QPushButton::clicked,this,[this] {
             preview->stop();
             const auto paths=QFileDialog::getOpenFileNames(this,"Import project assets",{},
-                "Project media (*.png *.jpg *.jpeg *.mp4 *.m4v *.mov *.wav *.mp3 *.aif *.aiff *.m4a *.aac *.flac *.ogg *.opus)");
+                "Project media (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.gif *.webp *.heif *.heic *.mp4 *.m4v *.mov *.webm *.wav *.mp3 *.aif *.aiff *.m4a *.aac *.flac *.ogg *.opus)");
             importSelection(paths,folder());
         });
         connect(create,&QPushButton::clicked,this,[this]{ changeFolder(true); });
@@ -785,7 +1091,10 @@ public:
         connect(removeFolder,&QAction::triggered,this,[this]{ changeFolder(false,true); });
         connect(folders,&QListWidget::currentRowChanged,this,[this]{ filter(); });
         connect(assets,&QListWidget::itemSelectionChanged,this,&AssetBrowser::selectionChanged);
-        connect(assets,&QListWidget::itemActivated,this,[this]{ insert->click(); });
+        connect(assets,&QListWidget::itemChanged,this,[this](QListWidgetItem *row){
+            if (batch->isChecked()) row->setSelected(row->checkState()==Qt::Checked);
+        });
+        connect(assets,&QListWidget::itemActivated,this,[this]{ if (!batch->isChecked()) insert->click(); });
         connect(search,&QLineEdit::textChanged,this,[this]{ filter(); });
         connect(type,&QComboBox::currentIndexChanged,this,[this]{ filter(); });
         connect(destinations,&QMenu::aboutToShow,this,&AssetBrowser::moveMenu);
@@ -794,7 +1103,7 @@ public:
             if (!entry) return;
             preview->stop();
             bool ok=false;
-            const auto name=QInputDialog::getText(this,"Rename asset","Name",QLineEdit::Normal,entry->name,&ok);
+            const auto name=penPrompt(this,"Rename asset","Name",QLineEdit::Normal,entry->name,&ok);
             if (!ok) return;
             const auto result=assetops::rename(s,entry->id,name);
             if (report(result)) reveal(result.id);
@@ -824,9 +1133,10 @@ public:
     }
 };
 } // namespace
-QString assetDialog(QWidget *parent,Session &s) {
+QString assetDialog(QWidget *parent,Session &s,AssetLocation *locate) {
     AssetBrowser browser(parent,s);
     browser.exec();
+    if (locate) *locate=browser.location;
     return browser.toEdit;
 }
 } // namespace cel

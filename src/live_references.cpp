@@ -1,3 +1,5 @@
+#include "pen_text.h"
+#include "pen_value.h"
 #include "live_references.h"
 #include "ui_theme.h"
 #include "canvas.h"
@@ -88,6 +90,7 @@ LiveReferences::LiveReferences(Session &session,Canvas &stage)
     boards->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     boards->setFocusPolicy(Qt::NoFocus);
     boardName=new QLineEdit;
+    penText(boardName);
     boardName->setMaxLength(80);
     boardName->setAccessibleName("Board name");
     boardName->setObjectName("refBoardName");
@@ -260,8 +263,12 @@ LiveReferences::LiveReferences(Session &session,Canvas &stage)
         sampling=!sampling;sync(replay);canvas.setFocus();
     },true);
 
+    panImage=button(modes,"Pan",Glyph::Hand,"Pan inside the zoomed reference",[this]{
+        editing=true;sampling=false;sync(replay);
+    },true);
     auto *names=row(tools);
     imageName=new QLineEdit;
+    penText(imageName);
     imageName->setMaxLength(80);
     imageName->setObjectName("refImageName");
     imageName->setAccessibleName("Image name");
@@ -297,11 +304,6 @@ LiveReferences::LiveReferences(Session &session,Canvas &stage)
         modify([this](auto &r){r={r.name,r.pixels,defaultPosition(selected)};});
     });
     auto field=[this,tools](Property id,QString name,int low,int high,QString suffix){
-        auto *line=row(tools);
-        auto *text=new QLabel(name);
-        text->setFixedWidth(52);
-        text->setStyleSheet(ui::style("color:@muted;font-size:11px;"));
-        line->addWidget(text);
         auto *slider=new QSlider(Qt::Horizontal);
         auto *spin=new QSpinBox;
         fields[id]={slider,spin};
@@ -317,7 +319,11 @@ LiveReferences::LiveReferences(Session &session,Canvas &stage)
         spin->setKeyboardTracking(false);
         spin->setAccessibleName(name);
         spin->setStyleSheet("padding:3px;font-size:11px;");
-        line->addWidget(slider,1);line->addWidget(spin);
+        spin->setObjectName("ref"+name+"Value");
+        tools->addWidget(penRow(name,spin,slider));
+        penPreview(spin,[this,id](double n){adjust(id,qRound(n),false);},[this]{
+            if (preview) {preview.reset();sync(replay);}
+        });
         connect(spin,&QSpinBox::valueChanged,this,[this,id](int v){adjust(id,v,true);});
         connect(slider,&QSlider::valueChanged,this,[this,id,slider](int v){
             adjust(id,v,!slider->isSliderDown());
@@ -353,6 +359,10 @@ LiveReferences::LiveReferences(Session &session,Canvas &stage)
 }
 
 const ReferenceBoards &LiveReferences::data() const {return s.project.doc.references;}
+
+void LiveReferences::setActionViewport(std::function<QRect()> area) {
+    overlay->actionViewport=std::move(area);
+}
 
 void LiveReferences::open() {
     editing=true;
@@ -394,6 +404,15 @@ void LiveReferences::updateView() {
     const bool hidden=canvas.playing || canvas.cameraPreview || replay || canvas.onions.flipFrame>=0;
     const bool active=isVisible() && !hidden;
     if (!active || !data().visible) sampling=false;
+    if (panImage) {
+        const auto &state=data();
+        const bool enabled=active && editing && !sampling && !state.boards.isEmpty() && selected>=0 &&
+            selected<state.boards[state.active].images.size() && !state.boards[state.active].images[selected].locked &&
+            state.boards[state.active].images[selected].zoom>1;
+        panImage->setEnabled(enabled);
+        if (!enabled) panImage->setChecked(false);
+        overlay->panInside=enabled && panImage->isChecked();
+    }
     overlay->sync(preview ? *preview : data(),selected,active && editing,sampling,hidden);
 }
 
@@ -482,7 +501,7 @@ void LiveReferences::sync(bool playingTrace) {
                   sampling ? "Click a reference to sample  ·  Esc to cancel" :
                   !r.visible ? "Hidden on canvas  ·  Click the eye to show" :
                   r.locked ? "Placement locked  ·  Draw through the image" :
-                  editing ? "Drag to move  ·  Scroll to zoom inside\nOption-drag to pan inside" :
+                  editing ? "Drag to move  ·  Scroll to zoom inside\nUse Hand to pan inside" :
                   "Draw through images  ·  Drag a top grip to move");
 }
 

@@ -13,7 +13,9 @@ public:
     void sync(int row,int frame,int anchor,int path,bool follow);
     void setOnions(int before,int after,QColor earlier,QColor later);
     void setResizeValid(bool valid);
+    void showShift(int frames) {shift=frames;viewport()->update();}
     void reveal();
+    bool selectingRange=false, pickingPin=false;
     bool cancel();
     QRect cellRect(int row,int frame) const;
     std::function<void(int row,int frame,bool extend)> choose;
@@ -64,6 +66,7 @@ private:
     void paintHeader(QPainter &) const;
     void paintGutter(QPainter &,int frame,int y) const;
     void paintCell(QPainter &,int row,int frame,int x,int y) const;
+    int shift=0;
     void paintDrag(QPainter &) const;
     QString help(QPoint) const;
 };

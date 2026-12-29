@@ -1,3 +1,4 @@
+#include "pen_value.h"
 #include "ruler_bar.h"
 #include "ui_theme.h"
 #include "workspace_icons.h"
@@ -12,6 +13,7 @@ QString RulerBar::name(RulerKind kind) {
     case RulerKind::Curve:return "Curve";
     case RulerKind::Ellipse:return "Ellipse";
     case RulerKind::Parallel:return "Parallel";
+    case RulerKind::Rectangle:return "Rectangle";
     case RulerKind::Measure:return "Measure";
     }
     return {};
@@ -40,6 +42,10 @@ QIcon RulerBar::icon(RulerKind kind) {
         point(3,19);point(21,5);
         break;
     }
+    case RulerKind::Rectangle:
+        p.drawRect(QRectF(3,6,18,12));
+        point(21,12);point(12,6);
+        break;
     case RulerKind::Ellipse:
         p.translate(12,12);p.rotate(-30);
         p.drawEllipse(QRectF(-10,-6,20,12));
@@ -95,7 +101,7 @@ RulerBar::RulerBar(Session &session,Canvas &surface) : s(session),canvas(surface
     label->setAccessibleName("Add ruler");
     label->setToolTip("Choose an icon to add a ruler");
     row->addWidget(label);
-    const QStringList hints{"Straight ruler","Curved ruler","Elliptical ruler","Parallel ruler","Measure distance and angle"};
+    const QStringList hints{"Straight ruler","Curved ruler","Elliptical ruler","Parallel ruler","Measure distance and angle","Rectangular ruler"};
     for (int i=0;i<hints.size();++i) {
         const auto kind=RulerKind(i);
         auto *b=button("add"+name(kind),"",hints[i]);
@@ -118,6 +124,8 @@ RulerBar::RulerBar(Session &session,Canvas &surface) : s(session),canvas(surface
     erase=button("removeRuler","","Remove the selected ruler");
     iconButton(show,Glyph::Eye);
     iconButton(snap,Glyph::Magnet);
+    auto *angleSnap=button("rulerAngleSnap","15°","Snap ruler rotation to 15 degree steps",true);
+    connect(angleSnap,&QPushButton::toggled,this,[this](bool on){canvas.angleSnapRuler=on;});
     iconButton(dimensions,Glyph::Sliders);
     iconButton(erase,Glyph::Trash);
     rule();
@@ -133,12 +141,16 @@ RulerBar::RulerBar(Session &session,Canvas &surface) : s(session),canvas(surface
     auto *close=button("closeRulers","","Close the ruler toolbar and return to drawing");
     iconButton(close,Glyph::Close);
     connect(list,&QComboBox::activated,this,[this](int i){
+        if (resolveTransform && !resolveTransform()) return;
         canvas.selectRuler(i);
         editing(true);
     });
     connect(show,&QPushButton::clicked,this,[this](bool on){change([on](Ruler &r){r.visible=on;});});
     connect(snap,&QPushButton::clicked,this,[this](bool on){change([on](Ruler &r){r.assist=on;});});
-    connect(erase,&QPushButton::clicked,this,[this]{canvas.removeRuler();sync();canvas.setFocus();});
+    connect(erase,&QPushButton::clicked,this,[this]{
+        if (resolveTransform && !resolveTransform()) return;
+        canvas.removeRuler();sync();canvas.setFocus();
+    });
     connect(edit,&QPushButton::clicked,this,[this]{editing(true);});
     connect(draw,&QPushButton::clicked,this,[this]{editing(false);});
     connect(dimensions,&QPushButton::clicked,this,[this]{properties();});
@@ -156,6 +168,7 @@ void RulerBar::resizeEvent(QResizeEvent *event) {
     for (auto *b:add) b->setFixedWidth(small?29:34);
 }
 void RulerBar::editing(bool enabled) {
+    if (resolveTransform && !resolveTransform()) return;
     if (prepare) prepare();
     canvas.setRulerMode(enabled && canvas.activeRuler()>=0);
     canvas.setFocus();
@@ -163,6 +176,7 @@ void RulerBar::editing(bool enabled) {
     sync();
 }
 void RulerBar::create(RulerKind kind) {
+    if (resolveTransform && !resolveTransform()) return;
     if (prepare) prepare();
     canvas.addRuler(kind);
     canvas.setFocus();
@@ -170,6 +184,7 @@ void RulerBar::create(RulerKind kind) {
 }
 void RulerBar::change(std::function<void(Ruler &)> fn) {
     if (canvas.activeRuler()<0) return;
+    if (resolveTransform && !resolveTransform()) return;
     canvas.finish();
     DrawingTools tools=s.project.doc;
     fn(tools.rulers[canvas.activeRuler()]);
@@ -182,6 +197,7 @@ void RulerBar::sync() {
     const auto &doc=s.project.doc;
     const int i=canvas.activeRuler();
     const bool adjustable=i>=0 && !canvas.cameraPreview && !canvas.playing;
+    if (formPanel && (i!=formIndex || !adjustable || formVersion!=s.version)) dismiss();
     const bool shown=i>=0 && doc.rulers[i].visible;
     const bool snapping=i>=0 && doc.rulers[i].kind!=RulerKind::Measure;
     for (auto *b:add) b->setEnabled(doc.rulers.size()<MaxRulers && !canvas.playing);
@@ -212,17 +228,31 @@ void RulerBar::sync() {
     symmetry->setIcon(workspaceIcon(Glyph::Symmetry,QColor(doc.symmetry.enabled?ui::accent:ui::text)));
 }
 
+void RulerBar::dismiss() {
+    if (!formPanel) return;
+    formPanel->hide();
+    formPanel->deleteLater();
+    formPanel=nullptr;
+    canvas.rulerPreview.reset();
+    canvas.update();
+}
+
 void RulerBar::properties() {
+    if (formPanel) {dismiss();return;}
     if (canvas.activeRuler()<0) return;
+    if (resolveTransform && !resolveTransform()) return;
     canvas.finish();
     const Ruler original=s.project.doc.rulers[canvas.activeRuler()];
-    const bool ellipse=original.kind==RulerKind::Ellipse,curve=original.kind==RulerKind::Curve;
-    QDialog panel(this);
-    panel.setObjectName("rulerSettings");
-    panel.setWindowTitle(name(original.kind)+" ruler");
-    panel.setMinimumWidth(355);
-    auto *form=new QFormLayout(&panel);
-    form->setContentsMargins(20,18,20,18);form->setVerticalSpacing(10);
+    const bool ellipse=original.kind==RulerKind::Ellipse || original.kind==RulerKind::Rectangle,curve=original.kind==RulerKind::Curve;
+    formVersion=s.version;
+    formIndex=canvas.activeRuler();
+    auto *panel=new QFrame(&canvas);
+    formPanel=panel;
+    panel->setObjectName("rulerSettings");
+    panel->setAccessibleName(name(original.kind)+" ruler");
+    panel->setStyleSheet(ui::style("#rulerSettings{background:@panel;border:1px solid @edge;border-radius:7px;}"));
+    auto *form=new QFormLayout(panel);
+    form->setContentsMargins(10,8,10,8);form->setVerticalSpacing(4);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     auto *title=new QLabel(name(original.kind)+"  ·  "+(ellipse?"Center and radii":"Position and angle"));
     title->setStyleSheet(ui::style("font-size:16px;color:@text;font-weight:600;"));
@@ -230,7 +260,8 @@ void RulerBar::properties() {
     auto field=[&](QString id,QString caption,double value,double lo=-1000000.,double hi=1000000.,QString suffix=" px"){
         auto *box=new QDoubleSpinBox;
         box->setObjectName(id);box->setDecimals(3);box->setRange(lo,hi);
-        box->setSuffix(suffix);box->setValue(value);box->setKeyboardTracking(false);
+        box->setSuffix(suffix);box->setValue(value);box->setKeyboardTracking(true);
+        box->setAccessibleName(caption);penValue(box);
         form->addRow(caption,box);
         return box;
     };
@@ -253,12 +284,13 @@ void RulerBar::properties() {
     auto *apply=buttons->button(QDialogButtonBox::Apply);
     apply->setObjectName("accent");apply->setDefault(true);
     form->addRow(buttons);
-    Ruler result=original;
     // Avoid rounding untouched coordinates or dirtying a project on Apply.
-    const auto fields=panel.findChildren<QDoubleSpinBox *>();
+    const auto fields=panel->findChildren<QDoubleSpinBox *>();
     QList<double> previous;
     for (auto *box:fields) previous<<box->value();
-    auto refresh=[&]{
+    auto refresh=[=,this]{
+        if (formPanel!=panel) return;
+        auto result=original;
         const auto radians=angle->value()*std::numbers::pi/180;
         const QPointF axis(std::cos(radians),std::sin(radians)),perp(-axis.y(),axis.x());
         result.a={x->value(),y->value()};
@@ -268,16 +300,32 @@ void RulerBar::properties() {
         else result.c=(result.a+result.b)*.5;
         const bool valid=validRuler(result);
         apply->setEnabled(valid);
+        if (valid) {canvas.rulerPreview=result;canvas.update();}
         note->setText(valid?QString("End     %1, %2 px").arg(result.b.x(),0,'f',2).arg(result.b.y(),0,'f',2):
                       "Choose coordinates within the ruler limits.");
     };
     for (auto *box:fields)
-        connect(box,&QDoubleSpinBox::valueChanged,&panel,refresh);
-    connect(apply,&QPushButton::clicked,&panel,&QDialog::accept);
-    connect(buttons,&QDialogButtonBox::rejected,&panel,&QDialog::reject);
+        connect(box,&QDoubleSpinBox::valueChanged,panel,refresh);
+    connect(apply,&QPushButton::clicked,panel,[=,this]{
+        if (formPanel!=panel) return;
+        const auto draft=canvas.rulerPreview;
+        const bool current=formVersion==s.version && formIndex==canvas.activeRuler();
+        bool modified=false;
+        for (int i=0;i<fields.size();++i) modified|=fields[i]->value()!=previous[i];
+        dismiss();
+        if (current && draft && modified) change([&](Ruler &r){r=*draft;});
+    });
+    auto *cancel=buttons->button(QDialogButtonBox::Cancel);
+    cancel->setObjectName("rulerCancel");
+    connect(cancel,&QPushButton::clicked,this,&RulerBar::dismiss);
+    (new QShortcut(QKeySequence(Qt::Key_Escape),panel,cancel,&QPushButton::click))->setContext(Qt::WidgetWithChildrenShortcut);
+    (new QShortcut(QKeySequence(Qt::Key_Return),panel,apply,&QPushButton::click))->setContext(Qt::WidgetWithChildrenShortcut);
     refresh();
-    if (panel.exec()!=QDialog::Accepted || !apply->isEnabled()) return;
-    for (int i=0;i<fields.size();++i)
-        if (fields[i]->value()!=previous[i]) {change([&](Ruler &r){r=result;});break;}
+    panel->adjustSize();
+    const auto anchor=canvas.sceneTransform().map((original.a+original.b)/2);
+    const int left=qRound(anchor.x())+(anchor.x()>canvas.width()/2?-panel->width()-28:28);
+    panel->move(std::clamp(left,4,std::max(4,canvas.width()-panel->width()-4)),
+                std::clamp(qRound(anchor.y())-panel->height()/2,4,std::max(4,canvas.height()-panel->height()-4)));
+    panel->show();panel->raise();x->setFocus();
 }
 } // namespace cel

@@ -1,4 +1,7 @@
+#include "artwork_space.h"
 #include "motion_handles.h"
+#include "key_intent.h"
+#include "composite.h"
 #include <QPainterPath>
 #include <algorithm>
 #include <cmath>
@@ -25,6 +28,48 @@ QTransform parentSpace(const Document &doc, int row, int frame) {
         return QTransform::fromTranslate(origin.x(),origin.y());
     }
     return cel::parentSpace(doc,doc.size,row,frame);
+}
+
+// Reuse the layer handle geometry, with the containing row as the parent.
+// This projected document is display-only. Commits edit the source child.
+Document handleView(const Session &s,const Document &doc) {
+    if (!s.childTarget()) {
+        if (!s.artworkScope) return doc;
+        auto blocked=doc;
+        blocked.layers[s.target.row].locked=true;
+        return blocked;
+    }
+    auto projected=doc;
+    const auto &d=*doc.layers.at(s.target.row).at(s.target.frame);
+    const auto &a=d.artwork.at(s.target.art);
+    auto &row=projected.layers[s.target.row];
+    const int depth=row.stack.depth;
+    row=artworkLayer(a,row.id);
+    row.stack={};
+    row.stack.depth=depth;
+    row.parentId=-1;
+    row.parentOffset=artworkSpace(doc,s.target.row,d,s.target.art,s.target.frame,s.target.frame,false)*
+                     worldTransform(doc,doc.size,s.target.row,s.target.frame);
+    row.locked=s.targetLocked();
+    if (!a.special()) {
+        Drawing content{d.id,d.begin,d.end,{}};
+        if (a.stack.group) {
+            const int end=stackEnd(d.artwork,s.target.art);
+            for (int i=s.target.art+1;i<end;++i) {
+                auto child=d.artwork.at(i);
+                child.stack.depth-=a.stack.depth+1;
+                content.artwork.append(std::move(child));
+            }
+        } else {
+            auto child=a;
+            child.motion={};
+            child.effects.clear();
+            child.stack={};
+            content.artwork.append(std::move(child));
+        }
+        row.drawings={std::move(content)};
+    }
+    return projected;
 }
 
 QPointF pivotAt(const Document &doc, int row, int frame) {
@@ -115,7 +160,9 @@ QRectF MotionHandles::bounds(const Document &doc, int row, int frame) const {
     for (int i=0; i<rows.size(); ++i) {
         if (rows[i].camera || rows[i].transformOnly || rows[i].stack.group || !stackVisible(rows,i)) continue;
         const int source=layerFrame(doc,i,frame);
-        if (source<0) continue;
+        if (source<0 || (rows[i].clip && !rows[i].clip->contains(source))) continue;
+        if (const auto *clip=doc.symbol(rows[i].instance.source);
+            clip && clip->video && symbolFrame(*clip,rows[i].instance,source,doc.fps)<0) continue;
         int child=i;
         QTransform local;
         while (child>=0 && child!=row) {
@@ -128,6 +175,8 @@ QRectF MotionHandles::bounds(const Document &doc, int row, int frame) const {
         if (rows[i].graphic()) pixels=rows[i].graphicBounds(source);
         else if (!rows[i].instance.source.isEmpty()) pixels=symbolBounds(doc,i,frame);
         else if (const auto *pose=rows[i].at(source)) {
+            const auto sample=sampledDrawing(doc,*pose,source,i,frame);
+            pose=&sample;
             for (int a=0; a<pose->artwork.size(); ++a)
                 if (stackVisible(pose->artwork,a)) pixels |= QRectF(ink(pose->artwork[a].pixels));
         }
@@ -191,7 +240,7 @@ MotionHandles::Part MotionHandles::Geometry::hit(QPointF point) const {
 }
 
 Qt::CursorShape MotionHandles::cursor(const Session &s, const QTransform &view, QPointF point) const {
-    const auto &doc = s.project.doc;
+    const auto doc = handleView(s,s.project.doc);
     if (!editable(doc,s.target.row,s.target.frame)) return Qt::ForbiddenCursor;
     const auto part = drag ? drag->part : geometry(doc,s.target.row,s.target.frame,view).hit(point);
     switch (part) {
@@ -209,7 +258,7 @@ Qt::CursorShape MotionHandles::cursor(const Session &s, const QTransform &view, 
 void MotionHandles::paint(QPainter &p, const Session &s, const QTransform &view) const {
     const int row = s.target.row, frame = s.target.frame;
     const auto *next = preview(s);
-    const auto &doc = next ? *next : s.project.doc;
+    const auto doc = handleView(s,next ? *next : s.project.doc);
     if (!editable(doc,row,frame)) return;
     const auto &motion = doc.layers[row].motion;
     const auto shape = geometry(doc,row,frame,view);
@@ -230,6 +279,19 @@ void MotionHandles::paint(QPainter &p, const Session &s, const QTransform &view)
             p.drawLine(QLineF(box[0],box[1]).pointAt(t),QLineF(box[3],box[2]).pointAt(t));
             p.drawLine(QLineF(box[0],box[3]).pointAt(t),QLineF(box[1],box[2]).pointAt(t));
         }
+    }
+
+    if (doc.layers[row].camera) {
+        const auto map=doc.cameraFrame(frame);
+        const auto x=std::hypot(map.m11(),map.m12()),y=std::hypot(map.m21(),map.m22());
+        auto zoom=[](double n){return QString::number(1./std::max(.0001,n),'g',3)+"×";};
+        const auto label=qFuzzyCompare(x,y)?zoom(x):zoom(x)+" / "+zoom(y);
+        QRectF badge(0,0,p.fontMetrics().horizontalAdvance(label)+16,24);
+        const auto at=(box[0]+box[1])/2;
+        badge.moveCenter({std::clamp(at.x(),badge.width()/2+3,std::max(badge.width()/2+3,p.viewport().width()-badge.width()/2-3)),
+                          std::clamp(at.y()+24,15.,std::max(15.,p.viewport().height()-15.))});
+        p.setPen(Qt::NoPen); p.setBrush(QColor(25,28,33,230));p.drawRoundedRect(badge,5,5);
+        p.setPen(Qt::white);p.drawText(badge,Qt::AlignCenter,label);
     }
 
     // Show the direct parent and children as editor-only guide lines.
@@ -324,6 +386,18 @@ void MotionHandles::paint(QPainter &p, const Session &s, const QTransform &view)
             text=QString("%1 handle   %2, %3 px").arg(outgoing ? "Start" : "End")
                  .arg(offset.x(),0,'f',1).arg(offset.y(),0,'f',1);
         }
+        const QString target=s.childTarget()?s.artwork()->name:s.row().name;
+        QStringList outcomes;
+        for(int c=0;c<ChannelCount;++c) {
+            const auto &before=s.propertyMotion().tracks[c];
+            const auto &after=motion.tracks[c];
+            if (before==after) continue;
+            const QString how=keyIntent(s.propertyMotion(),c,frame,after.keys.contains(frame));
+            if (!outcomes.contains(how)) outcomes.append(how);
+        }
+        if (drag->part==Part::Outgoing || drag->part==Part::Incoming) outcomes={"Bézier path"};
+        text=p.fontMetrics().elidedText(target,Qt::ElideRight,110)+" · "+outcomes.join(" / ")+" · "+text;
+        text=p.fontMetrics().elidedText(text,Qt::ElideRight,std::max(30,p.viewport().width()-48));
         QRect badge(12,12,p.fontMetrics().horizontalAdvance(text)+22,p.fontMetrics().height()+12);
         p.setPen(Qt::NoPen);
         p.setBrush(QColor(34,29,51,238));
@@ -340,19 +414,19 @@ void MotionHandles::cancel() {
 }
 
 bool MotionHandles::current(const Session &s) const {
-    return drag && drag->row == s.target.row && drag->frame == s.target.frame &&
+    return drag && drag->art==(s.childTarget()?s.target.art:-1) && drag->row == s.target.row && drag->frame == s.target.frame &&
            drag->version == s.version && drag->layerId == s.row().id;
 }
 
 bool MotionHandles::begin(const Session &s, const QTransform &view, QPointF point) {
     cancel();
-    const auto &doc = s.project.doc;
+    const auto doc = handleView(s,s.project.doc);
     const int row = s.target.row, frame = s.target.frame;
     if (!editable(doc,row,frame)) return false;
     const auto part = geometry(doc,row,frame,view).hit(point);
     int knot=frame;
     if (part==Part::Outgoing || part==Part::Incoming) {
-        const auto path=s.row().motion.pathAt(frame);
+        const auto path=s.propertyMotion().pathAt(frame);
         knot=part==Part::Outgoing ? path.first : path.last;
     }
     bool ok=false;
@@ -360,15 +434,16 @@ bool MotionHandles::begin(const Session &s, const QTransform &view, QPointF poin
     if (!ok) return false;
     const auto anchor = inverse.map(point);
     drag = Drag{part,row,s.row().id,frame,s.version,inverse,anchor,anchor};
+    drag->art=s.childTarget()?s.target.art:-1;
     return true;
 }
 
-void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKey, bool anchorFirst) {
+void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKey, bool anchorFirst,int axis) {
     if (!current(s)) { cancel(); return; }
     const int frame = drag->frame;
     const auto &doc = s.project.doc;
     const auto size = s.row().camera ? doc.outputSize() : doc.size;
-    const auto &initial = s.row().motion;
+    const auto &initial = s.propertyMotion();
     auto updated = initial;
     const auto anchor = drag->anchor;
     const auto position = drag->screenToParent.map(point);
@@ -383,7 +458,7 @@ void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKe
         if (!std::isfinite(number)) return;
         number = std::clamp(number,channelMin(ch),channelMax(ch));
         if (std::abs(number-value(ch)) > 1.e-7)
-            updated.setValue(ch,frame,number,autoKey,anchorFirst);
+            s.setMotionValue(updated,ch,frame,number,autoKey,anchorFirst);
     };
     if (drag->part==Part::Outgoing || drag->part==Part::Incoming) {
         const bool incoming=drag->part==Part::Incoming;
@@ -398,7 +473,9 @@ void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKe
         property=PositionX;
     } else if (drag->part == Part::Move) {
         auto delta = position - anchor;
-        if (snap) {
+        if (axis==1) delta.setY(0);
+        else if (axis==2) delta.setX(0);
+        else if (snap) {
             if (std::abs(delta.x()) > std::abs(delta.y())) delta.setY(0);
             else delta.setX(0);
         }
@@ -408,6 +485,8 @@ void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKe
     } else if (drag->part == Part::Pivot) {
         if (!local.isInvertible()) return;
         auto delta = position - anchor;
+        if (axis==1) delta.setY(0);
+        else if (axis==2) delta.setX(0);
         if (snap) delta = QPointF(delta.toPoint());
         const auto moved = local.inverted().map(pivot+delta) - rawPivot;
         // Counter-translate as the local pivot changes so that the displayed
@@ -441,7 +520,7 @@ void MotionHandles::move(const Session &s, QPointF point, bool snap, bool autoKe
     }
     if (updated == initial) { staged.reset(); return; }
     staged = s.project.doc;
-    staged->layers[drag->row].motion = std::move(updated);
+    s.propertyMotion(*staged) = std::move(updated);
 }
 
 bool MotionHandles::commit(Session &s, QString &error) {

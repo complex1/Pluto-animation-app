@@ -1,4 +1,5 @@
 #include "brush_editor.h"
+#include "editor_palette.h"
 #include "brush_library.h"
 #include "model.h"
 #include <QtWidgets>
@@ -90,7 +91,7 @@ struct Controls {
 struct Trial {
     Brush brush;
     double size=16,strength=100;
-    bool visit(std::function<void(Controls)> steps,bool accept=true,int tab=0) {
+    bool visit(std::function<void(Controls)> steps,bool accept=true,int tab=0,bool smudging=false) {
         QString error;
         std::exception_ptr failure;
         bool called=false;
@@ -107,12 +108,57 @@ struct Trial {
                 if (dlg) dlg->reject();
             }
         });
-        const bool result=editBrush(nullptr,brush,size,strength,QColor("#314589"),QColor("#f25741"),error,false,1,tab);
+        const bool result=editBrush(nullptr,brush,size,strength,QColor("#314589"),QColor("#f25741"),error,false,1,tab,false,{},smudging);
         if (failure) std::rethrow_exception(failure);
         CHECK(called && error.isEmpty());
         return result;
     }
 };
+
+void pressureGraph() {
+    Trial trial{defaultBrush(0),64,100};
+    CHECK(trial.visit([](Controls ui){
+        ui.tab(2);
+        ui.click("pressureEdit");
+        auto *graph=ui.get<QWidget>("pressureGraph");
+        QApplication::processEvents();
+        CHECK(graph->isVisible() && ui.get<QTabWidget>("brushTabs")->currentIndex()==5);
+        auto *compare=ui.get<QCheckBox>("pressureCompare");
+        const auto single=graph->grab().toImage();
+        compare->click();
+        CHECK(compare->isChecked() && graph->grab().toImage()!=single);
+        compare->click();
+        CHECK(graph->grab().toImage()==single);
+        const auto r=QRectF(graph->rect()).adjusted(12,12,-12,-12);
+        auto pointer=[&](QEvent::Type type,double x,double y){
+            const QPointF p{r.left()+x*r.width(),r.bottom()-y*r.height()};
+            QMouseEvent event(type,p,p,p,type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,
+                              type==QEvent::MouseButtonRelease?Qt::NoButton:Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(graph,&event);
+        };
+        auto *in=ui.get<QDoubleSpinBox>("pressureInput");
+        auto *out=ui.get<QDoubleSpinBox>("pressureOutput");
+        pointer(QEvent::MouseButtonPress,.25,.25);
+        pointer(QEvent::MouseMove,.19,.51);
+        pointer(QEvent::MouseButtonRelease,.19,.51);
+        CHECK(in->value()==19 && out->value()==51);
+        pointer(QEvent::MouseButtonPress,.68,.8);
+        pointer(QEvent::MouseButtonRelease,.68,.8);
+        CHECK(in->value()==68 && out->value()==80);
+        in->setValue(65);
+        out->setValue(85);
+        ui.capture("pressure-curve");
+    }));
+    CHECK(trial.brush.pressureCurve.size()==6 && std::abs(trial.brush.pressureAt(.65)-.85)<.0001);
+    CHECK(decodeBrush(encodeBrush(trial.brush))==trial.brush);
+    CHECK(trial.visit([](Controls ui){
+        ui.tab(5);
+        ui.get<QComboBox>("dynamicsSection")->setCurrentIndex(5);
+        ui.click("pressureDelete");
+        ui.click("dynamicsReset");
+    }));
+    CHECK(trial.brush.pressureCurve.isEmpty() && trial.brush.pressureAt(.65)==.65);
+}
 
 void newBrush() {
     const int first=brushNames().size();
@@ -216,6 +262,33 @@ void sizeLimits(const QDir &dir) {
         ui.get<QLineEdit>("brushName")->setText("Marker");
         CHECK(low->value()==1 && high->value()==128);
         CHECK(low->maximum()==MaxBrushSize && high->maximum()==MaxBrushSize);
+        CHECK(!slider->isVisible() && !high->isVisible());
+        ui.click("brushSizeLimits");
+        CHECK(high->isVisible() && low->isVisible() && ui.get<QWidget>("brushSketch")->isVisible());
+        auto enter=[&](QAbstractSpinBox *spin,QString value,bool commit) {
+            auto *row=spin->parentWidget();
+            CHECK(row->height()==26);
+            const auto point=spin->geometry().center();
+            for (auto type:{QEvent::MouseButtonPress,QEvent::MouseButtonRelease}) {
+                QMouseEvent event(type,point,row->mapToGlobal(point),Qt::LeftButton,
+                    type==QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,Qt::NoModifier);
+                QApplication::sendEvent(row,&event);
+            }
+            auto *pad=QApplication::activePopupWidget();
+            CHECK(pad && pad->objectName()=="penPad");
+            auto tap=[pad](QString id) {
+                auto *key=pad->findChild<QPushButton *>("pen"+id);
+                CHECK(key && key->isEnabled());
+                key->click();
+            };
+            for (QChar digit:value) tap(QString(digit));
+            tap(commit ? "Apply" : "Cancel");
+        };
+        enter(high,"4096",true);
+        enter(width,"13",true);
+        CHECK(width->value()==13 && slider->maximum()==4096);
+        enter(low,"5000",false);
+        CHECK(width->value()==13 && high->value()==4096 && low->value()==1);
         high->setValue(MaxBrushSize);
         low->setValue(512);
         CHECK(width->value()==512 && slider->minimum()==512 && slider->maximum()==MaxBrushSize);
@@ -431,8 +504,10 @@ void library() {
         library->setCurrentRow(1);
         ui.click("brushDuplicate");
         CHECK(library->count()==defaults+1);
+        CHECK(ui.get<QLabel>("brushSaveScope")->text().contains("Library staged"));
         ui.draw();
         ui.get<QDoubleSpinBox>("brushWidth")->setValue(99);
+        CHECK(ui.get<QLabel>("brushSaveScope")->text().contains("Preset edited"));
     },false));
     CHECK(trial.brush==defaultBrush(0) && trial.size==16);
     CHECK(trial.visit([&](Controls ui) {
@@ -464,7 +539,7 @@ void library() {
         ui.get<QSpinBox>("brushSeed")->setValue(281);
         ui.capture("color");
         ui.get<QLineEdit>("brushName")->setText("Coastal pastel");
-        ui.click("brushSave");
+        ui.click("brushDuplicate");
         CHECK(library->count()==defaults+1 && library->currentItem()->text()=="Coastal pastel");
     }));
     const auto custom=trial.brush;
@@ -539,15 +614,55 @@ void wetAndDual(const QDir &dir) {
         ui.get<QDoubleSpinBox>("attackJitter")->setValue(23);
         ui.tab(4);
         ui.get<QCheckBox>("dualEnabled")->click();
-        CHECK(add->isHidden());
+        CHECK(add->isVisible());
+        auto *linked=ui.get<QCheckBox>("wetWithDual");
+        auto *wetness=ui.get<QSpinBox>("linkedWetness");
+        CHECK(linked->isVisible() && linked->isEnabled() && wetness->value()==67);
+        wetness->setValue(0);
+        CHECK(!linked->isEnabled() && linked->isChecked());
+        wetness->setValue(67);
+        CHECK(linked->isEnabled());
         ui.tab(3);
-        CHECK(!ui.get<QDoubleSpinBox>("wetness")->isEnabled());
-        ui.click("wetResume");
-        CHECK(ui.get<QDoubleSpinBox>("wetness")->isEnabled());
+        auto *combined=ui.get<QCheckBox>("wetWithDual");
+        CHECK(combined->isVisible() && combined->isChecked() && ui.get<QDoubleSpinBox>("wetness")->isEnabled());
+        const auto wetPair=board->grab().toImage();
+        combined->click();
+        CHECK(board->grab().toImage()!=wetPair);
+        CHECK(!linked->isChecked() && wetness->value()==67);
+        combined->click();
+        CHECK(board->grab().toImage()==wetPair);
+        auto *tool=ui.get<QComboBox>("mixingTool");
+        tool->setCurrentIndex(1);
+        auto *blend=ui.get<QComboBox>("smudgeBlend");
+        CHECK(blend->isVisible() && board->grab().toImage()!=wetPair);
+        blend->setCurrentIndex(blend->findData(int(Blend::Overlay)));
+        ui.get<QDoubleSpinBox>("smudgeWetness")->setValue(79);
+        ui.get<QDoubleSpinBox>("smudgePressure")->setValue(14);
+        ui.get<QDoubleSpinBox>("smudgeJitter")->setValue(9);
+        QApplication::processEvents();
+        ui.click("brushAddPaint");
+        const auto paint=sheet->grab().toImage();
+        ui.stroke();
+        CHECK(sheet->grab().toImage()!=paint);
+        ui.capture("smudge-dual");
+        ui.click("brushUndo");
+        CHECK(sheet->grab().toImage()==paint);
+        ui.click("brushUndo");
+        tool->setCurrentIndex(0);
+        ui.tab(4);
+        ui.get<QCheckBox>("dualEnabled")->click();
         ui.draw();
     },true,3));
     auto wash=defaultBrush(7);
     wash.wet=WetMix{67,86,53,-45,27,44,21,65,23};
+    wash.smudge={79,14,9,Blend::Overlay};
+    CHECK(trial.brush==wash);
+    CHECK(!trial.visit([](Controls ui){
+        CHECK(ui.get<QComboBox>("mixingTool")->currentIndex()==1);
+        CHECK(ui.get<QComboBox>("smudgeBlend")->currentData().toInt()==int(Blend::Overlay));
+        CHECK(ui.get<QDoubleSpinBox>("smudgeWetness")->value()==79);
+        ui.get<QDoubleSpinBox>("smudgeWetness")->setValue(25);
+    },false,3,true));
     CHECK(trial.brush==wash);
     const auto file=dir.filePath("dual.celbrush");
     const auto texture=dir.filePath("dual-tip.png");
@@ -585,7 +700,7 @@ void wetAndDual(const QDir &dir) {
         ui.draw();
         ui.choose("brushExport",file);
         ui.get<QLineEdit>("brushName")->setText("Wet and dual");
-        ui.click("brushSave");
+        ui.click("brushDuplicate");
     },true,4));
     auto layered=defaultBrush(9);
     layered.name="Wet and dual";
@@ -839,10 +954,14 @@ void collections(const QDir &root) {
     CHECK(trial.visit([&](Controls ui){
         ui.choose("brushImport",abr.fileName(),[](Controls review){
             CHECK(review.get<QLabel>("brushCompatibility")->text().contains("Photoshop"));
-            CHECK(review.get<QListWidget>("brushChoices")->count()==1);
+            review.get<QCheckBox>("brushPackWarnings")->click();
+            auto *choices=review.get<QListWidget>("brushChoices");
+            CHECK(choices->count()==1 && !choices->item(0)->isHidden() && choices->item(0)->text().contains("⚠"));
             review.click("brushPackAdd");
         });
         CHECK(ui.get<QComboBox>("brushCategory")->currentData()=="Ink");
+        ui.get<QComboBox>("brushCategory")->setCurrentText("Conversion warnings");
+        CHECK(ui.get<QListWidget>("brushPresets")->count()==1 && ui.get<QLabel>("brushConversion")->isVisible());
     }));
     CHECK(!trial.brush.tip.isNull() && trial.size==40);
     prefs.clear();
@@ -910,6 +1029,7 @@ int main(int argc,char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc,argv);
     app.setStyle("Fusion");
+    setEditorPalette(app);
     QStandardPaths::setTestModeEnabled(true);
     QTemporaryDir local;
     if (!local.isValid()) return 1;
@@ -917,6 +1037,7 @@ int main(int argc,char **argv) {
     QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,local.path());
     QSettings::setPath(QSettings::IniFormat,QSettings::SystemScope,local.path());
     try {
+        pressureGraph();
         newBrush();
         sizeLimits(QDir(local.path()));
         rectangularTips(QDir(local.path()));

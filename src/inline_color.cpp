@@ -1,3 +1,5 @@
+#include "pen_value.h"
+#include "pen_text.h"
 #include "inline_color.h"
 #include "color_controls.h"
 #include "workspace_icons.h"
@@ -65,6 +67,7 @@ struct InlineColor::Panel {
         auto *top=new QHBoxLayout;
         box->addLayout(top);
         code=new QLineEdit;
+        penText(code);
         code->setObjectName("inlineHex");
         code->setAccessibleName("Hex color");
         code->setToolTip("#RRGGBB or #RRGGBBAA");
@@ -116,6 +119,7 @@ struct InlineColor::Panel {
             number->setKeyboardTracking(false);
             number->setAlignment(Qt::AlignRight);
             number->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            penValue(number);
             row->addWidget(number);
             connect(bar,&QSlider::sliderPressed,&editor,[this]{begin();});
             connect(bar,&QSlider::valueChanged,&editor,[this,i,bar](int v){adjust(i,v,!bar->isSliderDown());});

@@ -18,6 +18,7 @@ public:
     void refresh();
     bool cancel();
     void focusSearch();
+    bool focusCommand(const QString &id);
 
 protected:
     bool eventFilter(QObject *,QEvent *) override;

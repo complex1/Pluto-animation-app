@@ -25,12 +25,50 @@ void clickRow(QListWidget *list,int row) {
     QApplication::processEvents();
 }
 
+void pen(QListWidget *list,QEvent::Type type,QPoint pos) {
+    using Caps=QInputDevice::Capability;
+    static QPointingDevice stylus("Brush pen",865,QInputDevice::DeviceType::Stylus,
+        QPointingDevice::PointerType::Pen,Caps::Position|Caps::Pressure,1,1);
+    const bool lift=type==QEvent::TabletRelease;
+    QTabletEvent e(type,&stylus,pos,list->viewport()->mapToGlobal(pos),lift ? 0. : .6,0,0,0,0,0,Qt::NoModifier,
+        type==QEvent::TabletMove ? Qt::NoButton : Qt::LeftButton,lift ? Qt::NoButton : Qt::LeftButton);
+    QApplication::sendEvent(list->viewport(),&e);
+    CHECK(e.isAccepted());
+}
+
+void testGrip() {
+    BrushList list;
+    list.render=[](int){return QPixmap();};
+    int moved=-1,before=-1;
+    list.reorder=[&](int a,int b){moved=a;before=b;};
+    for (int i=0;i<10;++i) {
+        auto *item=new QListWidgetItem(QString::number(i),&list);
+        item->setData(BrushList::Index,i*3);
+    }
+    list.resize(270,250);
+    list.setCurrentRow(0);
+    list.show();
+    QApplication::processEvents();
+    const auto origin=list.visualItemRect(list.item(1)).center();
+    const auto end=list.visualItemRect(list.item(2)).center()+QPoint(0,9);
+    pen(&list,QEvent::TabletPress,origin);
+    pen(&list,QEvent::TabletMove,end);
+    pen(&list,QEvent::TabletRelease,end);
+    CHECK(list.currentRow()==0 && moved==-1);
+    pen(&list,QEvent::TabletPress,{15,origin.y()});
+    pen(&list,QEvent::TabletMove,{15,end.y()});
+    CHECK(list.currentRow()==0 && moved==-1);
+    pen(&list,QEvent::TabletRelease,{15,end.y()});
+    CHECK(moved==3 && before==9 && list.currentRow()==0);
+}
+
 void testPicker(QSettings &prefs) {
     auto saved=BrushLibrary::defaults();
     auto custom=Preset{defaultBrush(9),43,74};
     custom.brush.name="Dappled branches";
     QString error;
     CHECK(saved.appendPack({"Woodland",{custom}},error)>0);
+    saved.entries.first().favorite=true;
     CHECK(saveBrushLibrary(saved,error));
 
     QWidget host;
@@ -60,6 +98,24 @@ void testPicker(QSettings &prefs) {
     auto *rows=static_cast<BrushList *>(list);
     CHECK(rows->previews.contains(0) && !rows->previews.value(0).isNull());
     CHECK(rows->previews.value(0).toImage()!=rows->previews.value(1).toImage());
+    for (const bool star:{false,true}) {
+        const auto rect=list->visualItemRect(list->item(2));
+        const QPoint pos(star ? rect.right()-20 : rect.center().x(),rect.center().y());
+        pen(list,QEvent::TabletPress,pos);
+        CHECK(list->currentRow()==0 && selected.isEmpty());
+        const auto next=pos-QPoint(0,120);
+        pen(list,QEvent::TabletMove,next);
+        pen(list,QEvent::TabletRelease,next);
+        CHECK(list->verticalScrollBar()->value()>0 && popup->isVisible());
+        CHECK(list->currentRow()==0 && selected.isEmpty() && loadBrushLibrary()==saved);
+        list->verticalScrollBar()->setValue(0);
+        if (star) for (int i=0;i<2;++i) {
+            pen(list,QEvent::TabletPress,pos);
+            pen(list,QEvent::TabletRelease,pos+QPoint(2,1));
+            saved.entries[2].favorite=!saved.entries[2].favorite;
+            CHECK(loadBrushLibrary()==saved && list->currentRow()==0 && selected.isEmpty());
+        }
+    }
     key(list,Qt::Key_Down);
     CHECK(list->currentRow()==1 && selected.isEmpty());
     key(list,Qt::Key_Escape);
@@ -87,6 +143,21 @@ void testPicker(QSettings &prefs) {
     CHECK(!popup->isVisible() && selected.size()==2 && selected.last()==saved.entries.at(4).preset);
     saved.used(4);
     CHECK(loadBrushLibrary()==saved);
+    open();
+    picker.findChild<QPushButton *>("brushPickerRecent")->click();
+    CHECK(list->count()==2 && list->item(1)->text()==custom.brush.name);
+    clickRow(list,1);
+    saved.used(saved.entries.size()-1);
+    CHECK(selected.last()==custom && loadBrushLibrary()==saved);
+    open();
+    CHECK(list->count()==2 && list->item(0)->text()==custom.brush.name);
+    picker.findChild<QPushButton *>("brushPickerFavorites")->click();
+    CHECK(list->count()==1 && list->item(0)->text()=="Solid");
+    key(list,Qt::Key_Escape);
+    CHECK(picker.text()==custom.brush.name && loadBrushLibrary()==saved);
+    open();
+    picker.findChild<QPushButton *>("brushPickerAll")->click();
+    key(list,Qt::Key_Escape);
 
     // The library might be replaced by Studio while the dropdown is closed.
     auto changed=saved.entries.takeLast();
@@ -117,6 +188,7 @@ int main(int argc,char **argv) {
     try {
         QSettings prefs(QSettings::IniFormat,QSettings::UserScope,"Cel Studio","brushes");
         CHECK(prefs.fileName().startsWith(local.path()+"/"));
+        testGrip();
         testPicker(prefs);
         std::cout<<"Brush dropdown, thumbnails, search, keyboard, click, recents, cancellation and library reload passed.\n";
     } catch (const std::exception &e) {

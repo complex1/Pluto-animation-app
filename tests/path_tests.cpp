@@ -141,6 +141,18 @@ void controls() {
     panel.sync();
 
     MotionHandles handles;
+    const QPointF freePoint(125,65);
+    CHECK(handles.cursor(session,{},freePoint)==Qt::SizeAllCursor);
+    for (int axis:{1,2}) {
+        CHECK(handles.begin(session,{},freePoint));
+        handles.move(session,freePoint+QPointF(12,24),true,true,true,axis);
+        const auto *preview=handles.preview(session);
+        CHECK(preview);
+        auto delta=point(preview->layers[0].motion,6)-point(session.row().motion,6);
+        CHECK(delta==(axis==1?QPointF(12,0):QPointF(0,24)));
+        handles.cancel();
+        CHECK(session.row().motion==camera.motion);
+    }
     // The start control is relative to the first pivot, not the current one.
     const auto original=session.project.doc;
     const QPointF start(280,120), end(320,120);

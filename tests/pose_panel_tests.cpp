@@ -153,6 +153,10 @@ void hostActions() {
     CHECK(s.before.size()==1);
     panel.seek(16);
     auto *sing=control<QAbstractButton>(panel,"Use pose Sing");
+    auto *pins=panel.favoriteBar();
+    control(panel,"Pin Sing")->click();
+    CHECK(!pins->isHidden() && control(*pins,"Apply Sing 10f → 8f · F25")->isEnabled());
+    CHECK(doc.layers[1].instance.time.size()==1);
     sing->click();
     CHECK(message.contains("25") && doc.layers[1].instance.time.size()==2);
     CHECK(actionFrame(s.row().instance,24)==2);

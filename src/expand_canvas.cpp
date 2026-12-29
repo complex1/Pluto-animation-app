@@ -18,6 +18,31 @@ struct Retiler {
     QSize size;
     QPoint shift;
     QMap<TileKey,QImage> cache;
+    QMap<qint64,QImage> masks{};
+
+    bool movePuppet(PuppetAnimation &rig) {
+        if (!rig.mask.isNull()) {
+            const auto key=rig.mask.cacheKey();
+            auto found=masks.constFind(key);
+            if (found==masks.cend()) {
+                auto mask=rig.mask.copy(QRect(-shift,size));
+                if (mask.isNull()) return false;
+                found=masks.insert(key,std::move(mask));
+            }
+            rig.mask=*found;
+        }
+        if (shift.isNull()) return true;
+        auto move=[](Track &track,int delta) {
+            track.base+=delta;
+            for (auto &key:track.keys) key.value+=delta;
+        };
+        for (auto &pin:rig.pins) {
+            pin.rest+=shift;
+            move(pin.x,shift.x());
+            move(pin.y,shift.y());
+        }
+        return true;
+    }
 
     bool rebuild(Surface &source) {
         Surface result;
@@ -31,8 +56,10 @@ struct Retiler {
                 result.tiles.insert(first,*it);
                 continue;
             }
-            for (int y=rect.top()/Edge;y<=rect.bottom()/Edge;++y)
-                for (int x=rect.left()/Edge;x<=rect.right()/Edge;++x)
+            const auto kept=rect.intersected(QRect({},size));
+            if (kept.isEmpty()) continue;
+            for (int y=kept.top()/Edge;y<=kept.bottom()/Edge;++y)
+                for (int x=kept.left()/Edge;x<=kept.right()/Edge;++x)
                     patches.insert(y*columns(size)+x);
         }
         for (int index:patches) {
@@ -84,9 +111,9 @@ void moveGeometry(Layer &row,QPointF delta) {
     if (row.vectorArt) {
         for (auto &shape:row.vectorArt->shapes) {
             shape.path.translate(delta);
-            if (shape.gradient) {
-                shape.gradient->start+=delta;
-                shape.gradient->end+=delta;
+            for (auto *gradient:{&shape.gradient,&shape.strokeGradient}) if (*gradient) {
+                (*gradient)->start+=delta;
+                (*gradient)->end+=delta;
             }
         }
         for (auto &track:row.morph) moveKeys(track,delta);
@@ -120,7 +147,7 @@ void movePivot(Layer &row,QPointF delta) {
     shift(row.motion.tracks[PivotY],delta.y());
 }
 
-bool expandScene(Scene &scene,Retiler &tiles,QPointF centerShift) {
+bool expandScene(Scene &scene,Retiler &tiles,QPointF centerShift,QPointF cameraPivot) {
     // Paths use stage coordinates. Point offsets are relative to their paths.
     if (!tiles.shift.isNull())
         for (auto &path:scene.spacing.paths)
@@ -133,10 +160,32 @@ bool expandScene(Scene &scene,Retiler &tiles,QPointF centerShift) {
     };
     for (int i=0;i<scene.layers.size();++i) {
         auto &row=scene.layers[i];
-        if (row.camera) continue;
+        if (row.camera) {movePivot(row,cameraPivot);continue;}
         for (auto &drawing:row.drawings)
-            for (auto &art:drawing.artwork)
+            for (auto &art:drawing.artwork) {
                 if (!tiles.rebuild(art.pixels)) return false;
+                const auto delta=QPointF(tiles.shift)-centerShift;
+                if (!art.instance.source.isEmpty()) {
+                    // Artwork symbols have no parent bind. Their source and
+                    // pivot both follow the page center, so compensate in
+                    // the host position channels, including every key.
+                    auto shift=[](Track &track,double offset) {
+                        track.base+=offset;
+                        for (auto &key:track.keys) key.value+=offset;
+                    };
+                    shift(art.motion.tracks[PositionX],delta.x());
+                    shift(art.motion.tracks[PositionY],delta.y());
+                } else if (art.animated() || art.graphic()) {
+                    auto sub=artworkLayer(art);
+                    if (art.graphic() && !tiles.shift.isNull()) {
+                        moveGeometry(sub,tiles.shift);
+                        setGraphic(art,sub);
+                    }
+                    movePivot(sub,delta);
+                    art.motion=std::move(sub.motion);
+                }
+                if (art.puppet && !tiles.movePuppet(*art.puppet)) return false;
+            }
         const auto local=origin(i),parent=origin(transformParent(scene,i));
         if (!local.isNull()) moveGeometry(row,local);
         movePivot(row,local-centerShift);
@@ -150,12 +199,8 @@ bool expandScene(Scene &scene,Retiler &tiles,QPointF centerShift) {
 }
 }
 
-bool expandCanvas(Document &doc,QMargins extra,QString &error) {
+static bool resizeStage(Document &doc,QMargins extra,QString &error) {
     error.clear();
-    if (extra.left()<0 || extra.right()<0 || extra.top()<0 || extra.bottom()<0 || extra.isNull()) {
-        error="Add pixels to at least one edge. Extending the canvas cannot crop existing artwork.";
-        return false;
-    }
     const qint64 width=qint64(doc.size.width())+extra.left()+extra.right();
     const qint64 height=qint64(doc.size.height())+extra.top()+extra.bottom();
     if (width>MaxCanvasDimension || height>MaxCanvasDimension ||
@@ -170,13 +215,22 @@ bool expandCanvas(Document &doc,QMargins extra,QString &error) {
     auto next=doc;
     next.size=QSize(int(width),int(height));
     Retiler tiles{next.size,{extra.left(),extra.top()},{}};
-    next.frameRect=doc.aperture().translated(tiles.shift);
+    const auto oldFrame=doc.aperture().translated(tiles.shift);
+    const auto output=oldFrame.intersected(QRect({},next.size));
+    if (output.isEmpty()) {
+        error="Keep at least part of the resting camera frame inside the canvas.";
+        return false;
+    }
+    next.frameRect=output==QRect({},next.size) ? QRect{} : output;
+    // Motion is evaluated around output center. Keep that pivot stationary
+    // in stage space even when a crop trims one side of an animated camera.
+    const auto cameraPivot=QRectF(oldFrame).center()-QRectF(output).center();
     next.extendTools(doc.size,extra);
     const QPointF centerShift((width-doc.size.width())*.5,(height-doc.size.height())*.5);
-    bool ok=expandScene(next,tiles,centerShift);
+    bool ok=expandScene(next,tiles,centerShift,cameraPivot);
     for (auto &scene:next.otherScenes) {
         if (!ok) break;
-        ok=expandScene(scene,tiles,centerShift);
+        ok=expandScene(scene,tiles,centerShift,cameraPivot);
     }
     if (!ok) {
         error="Could not resize the drawing tiles.";
@@ -189,5 +243,23 @@ bool expandCanvas(Document &doc,QMargins extra,QString &error) {
     if (!fitsStorage(next,error)) return false;
     doc=std::move(next);
     return true;
+}
+
+bool expandCanvas(Document &doc,QMargins extra,QString &error) {
+    if (extra.left()<0 || extra.right()<0 || extra.top()<0 || extra.bottom()<0 || extra.isNull()) {
+        error="Add pixels to at least one edge. Extending the canvas cannot crop existing artwork.";
+        return false;
+    }
+    return resizeStage(doc,extra,error);
+}
+
+bool cropCanvas(Document &doc,QMargins insets,QString &error) {
+    if (insets.isNull() || insets.left()<0 || insets.right()<0 || insets.top()<0 || insets.bottom()<0 ||
+        qint64(insets.left())+insets.right()>=doc.size.width() ||
+        qint64(insets.top())+insets.bottom()>=doc.size.height()) {
+        error="Remove pixels from at least one edge and leave a positive canvas size.";
+        return false;
+    }
+    return resizeStage(doc,-insets,error);
 }
 }

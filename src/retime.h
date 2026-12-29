@@ -39,6 +39,17 @@ struct TimingResult {
     QString error;
 };
 
+enum class ClipEdit { Move, LeftEdge, RightEdge, Split };
+struct TimelineClip {
+    ClipSpan span;
+    int earliest,latest;
+    bool operator==(const TimelineClip &) const = default;
+};
+std::optional<TimelineClip> timelineClip(const Document &doc,int row);
+QString clipSplitWarning(const Document &,int row,int frame);
+// Edges and moves take absolute frames. The right edge is exclusive.
+TimingResult retimeClip(const Document &doc,int row,ClipEdit edit,int frame);
+
 // Drag feedback and the final edit both use this transaction. Nothing is
 // published on failure, even when earlier rows in the batch were legal.
 TimingResult retime(const Document &doc, const QSet<int> &ids, TimingEdit edit,

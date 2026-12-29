@@ -1,6 +1,5 @@
 #include "qt_runtime.h"
-#include "ui_theme.h"
-#include <QPalette>
+#include "editor_palette.h"
 #include <QApplication>
 #include <QIcon>
 #include <QStyleFactory>
@@ -34,21 +33,6 @@ int main(int argc,char **argv) {
     app.setApplicationVersion(PLUTO_VERSION_STRING);
     app.setWindowIcon(QIcon(":/assets/brand/pluto-icon.png"));
     app.setStyle(QStyleFactory::create("Fusion"));
-    // Native popups and unstyled controls should match the editor even on a light desktop.
-    using namespace cel;
-    auto palette=app.palette();
-    palette.setColor(QPalette::Window,QColor(ui::panel));
-    palette.setColor(QPalette::Base,QColor(ui::well));
-    palette.setColor(QPalette::AlternateBase,QColor(ui::bar));
-    palette.setColor(QPalette::Button,QColor(ui::control));
-    palette.setColor(QPalette::Highlight,QColor(ui::selected));
-    palette.setColor(QPalette::HighlightedText,QColor(ui::onSelected));
-    palette.setColor(QPalette::PlaceholderText,QColor(ui::dim));
-    palette.setColor(QPalette::Link,QColor(ui::accent));
-    for (auto role : {QPalette::WindowText,QPalette::ButtonText,QPalette::Text}) {
-        palette.setColor(role,QColor(ui::text));
-        palette.setColor(QPalette::Disabled,role,QColor(ui::dim));
-    }
-    app.setPalette(palette);
+    cel::setEditorPalette(app);
     return runEditor(app);
 }

@@ -227,6 +227,14 @@ void inspector() {
     CHECK(!apply->isEnabled() && !panel.apply() && commits==1);
     choices->setCurrentIndex(choices->findData(-1));
     CHECK(apply->isEnabled());
+    auto *compare=panel.findChild<QComboBox *>("hierarchyCompare");
+    auto *poses=panel.findChild<QLabel *>("hierarchyPoses");
+    CHECK(compare && poses && compare->isEnabled());
+    for (int endpoint:{0,s.project.doc.length-1}) {
+        compare->setCurrentIndex(compare->findData(endpoint));
+        CHECK(poses->isVisible() && !poses->pixmap().isNull());
+        CHECK(s.target.frame==3 && s.row().parentId>0 && s.before.size()==1);
+    }
     apply->click();
     CHECK(commits==2 && s.row().parentId==-1 && s.history(true) && s.row().parentId>0);
 

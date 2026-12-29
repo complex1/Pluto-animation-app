@@ -15,9 +15,10 @@ public:
     void move(QPointF widgetPoint);
     void cancel();
     bool active() const {return !source.isNull();}
+    bool inside() const {return source.rect().contains(pixel);}
     bool secondary() const {return second;}
     QColor value() const {return sampled;}
-    void paint(QPainter &p,QSize widgetSize) const;
+    void paint(QPainter &p,QSize widgetSize,bool allVisible=true) const;
 private:
     QImage source;
     QTransform toImage;

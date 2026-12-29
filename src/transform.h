@@ -20,6 +20,7 @@ struct PixelClip {
     QSize canvas;
     QImage pixels;
     PixelSelection selection;
+    static std::optional<PixelClip> fromImage(const QImage &);
     PixelSelection mappedSelection(QSize size, const QTransform &matrix, bool bilinear) const;
 };
 
@@ -31,6 +32,16 @@ struct PixelLift {
     static std::optional<PixelLift> fromSurface(const Surface &, const PixelSelection &selection);
     bool placeInto(Surface &, const QTransform &, bool bilinear) const;
     std::optional<Document> preview(const Session &session, const QTransform &matrix, bool bilinear) const;
+};
+
+// A paste owns an unmodified destination and an independent target. Preview
+// and Apply use the same pixels without inserting a temporary history step.
+struct PastePlan {
+    Document base;
+    Selection destination;
+    QPoint offset;
+    static std::optional<PastePlan> prepare(const Session &, const PixelClip &, bool merge, bool duplicate=false);
+    std::optional<Document> preview(const PixelClip &, const QTransform &, bool bilinear) const;
 };
 
 bool transformPixels(Session &s, PixelSelection &selection, const QTransform &matrix, bool bilinear = true);

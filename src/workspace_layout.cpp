@@ -9,7 +9,7 @@
 namespace cel {
 
 QStringList workspaceTools() {
-    return {"Brush","Eraser","Fill","Shapes","Select","Magic wand","Transform pixels…","Liquify…",
+    return {"Brush","Eraser","Smudge","Fill","Shapes","Select","Magic wand","Transform pixels…","Liquify…",
             "Color picker","Pan","Text","Paths","Mesh deformation…",
             "Ruler toolbar","Navigator","Fit canvas"};
 }
@@ -29,6 +29,9 @@ QStringList filtered(const QStringList &ids,bool appendMissing) {
         if (fit>=0 && unused.removeOne("Navigator")) result.insert(fit,"Navigator");
         const auto fill=result.indexOf("Fill");
         if (fill>=0 && unused.removeOne("Shapes")) result.insert(fill+1,"Shapes");
+        // Anchor Smudge to Fill so Drawing keeps Color picker ahead of
+        // both tools. Preserve any explicit position in newer layouts.
+        if (fill>=0 && unused.removeOne("Smudge")) result.insert(fill,"Smudge");
         result.append(unused);
     }
     return result;
@@ -37,6 +40,8 @@ QStringList filtered(const QStringList &ids,bool appendMissing) {
 WorkspaceLayout normalize(WorkspaceLayout layout) {
     layout.inspectorWidth=std::clamp(layout.inspectorWidth,285,440);
     layout.timelineHeight=std::clamp(layout.timelineHeight,100,480);
+    layout.contextOpacity=std::clamp(layout.contextOpacity,0,100);
+    layout.cameraDarkness=std::clamp(layout.cameraDarkness,0,100);
     layout.navigatorWidth=std::clamp(layout.navigatorWidth,248,380);
     auto fraction=[](double value,double fallback) {
         return std::isfinite(value)?std::clamp(value,0.,1.):fallback;
@@ -55,6 +60,12 @@ QJsonObject encode(const WorkspaceLayout &layout) {
             {"hidden",QJsonArray::fromStringList(layout.hidden)},
             {"navigator",layout.navigator},{"navigatorFolded",layout.navigatorFolded},
             {"navigatorX",layout.navigatorPosition.x()},{"navigatorY",layout.navigatorPosition.y()},
+            {"light",layout.light},{"alwaysShade",layout.alwaysShade},{"cameraDarkness",layout.cameraDarkness},
+            {"contextOpacity",layout.contextOpacity},{"thumbnails",layout.thumbnails},
+            {"wrapOnions",layout.wrapOnions},{"linkOnions",layout.linkOnions},
+            {"autoKey",layout.autoKey},{"anchorFirst",layout.anchorFirst},{"manualFirst",layout.manualFirst},
+            {"summaryAlways",layout.summaryAlways},{"keyedOnly",layout.keyedOnly},
+            {"allKeyLayers",layout.allKeyLayers},{"selectedEffectOnly",layout.selectedEffectOnly},
             {"navigatorWidth",layout.navigatorWidth}};
 }
 
@@ -71,6 +82,20 @@ WorkspaceLayout decode(const QJsonObject &data,WorkspaceLayout base={}) {
     base.navigatorFolded=data["navigatorFolded"].toBool(base.navigatorFolded);
     base.navigatorPosition={data["navigatorX"].toDouble(base.navigatorPosition.x()),
                             data["navigatorY"].toDouble(base.navigatorPosition.y())};
+    base.autoKey=data["autoKey"].toBool(base.autoKey);
+    base.anchorFirst=data["anchorFirst"].toBool(base.anchorFirst);
+    base.manualFirst=data["manualFirst"].toBool(base.manualFirst);
+    base.summaryAlways=data["summaryAlways"].toBool(base.summaryAlways);
+    base.keyedOnly=data["keyedOnly"].toBool(base.keyedOnly);
+    base.allKeyLayers=data["allKeyLayers"].toBool(base.allKeyLayers);
+    base.selectedEffectOnly=data["selectedEffectOnly"].toBool(base.selectedEffectOnly);
+    base.light=data["light"].toBool(base.light);
+    base.alwaysShade=data["alwaysShade"].toBool(base.alwaysShade);
+    base.thumbnails=data["thumbnails"].toBool(base.thumbnails);
+    base.wrapOnions=data["wrapOnions"].toBool(base.wrapOnions);
+    base.linkOnions=data["linkOnions"].toBool(base.linkOnions);
+    base.contextOpacity=data["contextOpacity"].toInt(base.contextOpacity);
+    base.cameraDarkness=data["cameraDarkness"].toInt(base.cameraDarkness);
     base.navigatorWidth=data["navigatorWidth"].toInt(base.navigatorWidth);
     auto read=[](QJsonValue value,QStringList &ids) {
         if (!value.isArray()) return;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QWidget>
 #include <functional>
 
@@ -25,6 +26,7 @@ public:
     void queuePreview();
     void renderNow();
     bool cancel();
+    void forgetView();
     std::function<void()> closeRequested, placementChanged;
 
 protected:
@@ -46,6 +48,11 @@ private:
     QDoubleSpinBox *percent;
     QSpinBox *degrees;
     QTimer repaintTimer;
+    QElapsedTimer holding;
+    QPushButton *back;
+    std::function<void()> previous;
+    void fit();
+    void restorePrevious();
     bool folded=false, fittingBeforeDrag=false;
     QPointF position{1,0};
     int panelWidth=274;
