@@ -1,4 +1,4 @@
-// Pluto University lessons for the 1.31.0 desktop editor.
+// Pluto University lessons for the desktop editor.
 window.PLUTO_LESSONS = [
   {
     "id": "first-animation",
@@ -12,7 +12,7 @@ window.PLUTO_LESSONS = [
     "steps": [
       {
         "title": "Open the sunset scene",
-        "body": "Unzip Golden hour and choose File → Open folder in Pluto. Select the whole Golden hour.celproj folder. Choose File → Save as to keep a practice copy. Play with Space, pause and click frame 1 on the timeline ruler.",
+        "body": "Unzip Golden hour. In Home → Projects, choose Import copy… and select the whole Golden hour.celproj folder. Choose a name and destination for your practice copy. Play with Space, pause and click frame 1 on the timeline ruler.",
         "image": ""
       },
       {
@@ -379,7 +379,7 @@ window.PLUTO_LESSONS = [
       },
       {
         "title": "Adjust the rhythm",
-        "body": "With Position Y selected, go to frame 16 and change its outgoing easing to Hold. Step toward frame 20 to see the abrupt jump. Switch the same interval to Sine for a softer arrival. Drag the new Position Y diamond one frame later to delay the dip.",
+        "body": "Choose Motion → Property keyframes, select Position Y, go to frame 16 and change its outgoing easing to Hold. Step toward frame 20 to see the abrupt jump. Switch the same interval to Sine for a softer arrival. Drag the new Position Y diamond one frame later to delay the dip.",
         "image": ""
       },
       {
@@ -550,7 +550,7 @@ window.PLUTO_LESSONS = [
         "image": ""
       }
     ],
-    "tip": "One bone can belong to only one IK chain. Keep separate targets for the two legs and leave the shared hips outside both chains."
+    "tip": "If both chains reach the hips, give the planted leg Priority 1. Scrub the shot to check the shared joints. Pinning an ancestor gives that pin control of its own tip."
   },
   {
     "id": "mesh-deformation",
@@ -593,7 +593,7 @@ window.PLUTO_LESSONS = [
         "image": "docs/p7.2/compact-mesh.png"
       }
     ],
-    "tip": "Replace grid rebuilds the topology and removes existing vertex keys. Save a separate copy before changing the grid on an animated mesh."
+    "tip": "Try Replace grid with a slightly denser grid. Compare the original keyed points with the interpolated motion of new vertices. If the new grid exceeds the key budget, reduce its density."
   },
   {
     "id": "reusable-symbols",
@@ -840,12 +840,12 @@ window.PLUTO_LESSONS = [
       },
       {
         "title": "Compare transparent edges",
-        "body": "Switch the format to Transparent MOV. Alternate between black and white preview backgrounds and inspect the glow at the tail. Omit the scene color and hide painted background layers if your own scene needs a clear backdrop.",
+        "body": "Switch the format to Transparent video. Alternate between black and white preview backgrounds and inspect the glow at the tail. Omit the scene color and hide painted background layers if your own scene needs a clear backdrop.",
         "image": "docs/p6.9/mov-alpha.png"
       },
       {
         "title": "Choose the delivery format",
-        "body": "For compositing, use Transparent MOV with ProRes 4444 to keep the soft edges. For a small silent animation, switch to GIF and enable Loop forever. Adjust the alpha cutoff if the glow becomes a hard fringe. Check the preview again.",
+        "body": "For compositing, choose ProRes 4444 in MOV to keep the soft edges. To export a transparent WebM, use VP9 with alpha and check the glow in a player that supports it. For a small silent animation, switch to GIF and enable Loop forever. Adjust the alpha cutoff if the glow becomes a hard fringe. Check the preview again.",
         "image": ""
       },
       {
@@ -859,6 +859,6 @@ window.PLUTO_LESSONS = [
         "image": ""
       }
     ],
-    "tip": "An animated GIF has one transparent palette entry. A transparent MOV can keep intermediate opacity in the wings and tail. The preview backdrop helps inspect those edges and stays out of the file."
+    "tip": "An animated GIF has one transparent palette entry. A transparent MOV or WebM can keep intermediate opacity in the wings and tail. The preview backdrop helps inspect those edges and stays out of the file."
   }
 ];
